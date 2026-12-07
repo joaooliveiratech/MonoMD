@@ -1,0 +1,64 @@
+# Dependencies & Node / Vite
+node_modules/
+dist/
+dist-ssr/
+*.local
+.vite/
+coverage/
+
+# Rust & Tauri Build Artifacts
+src-tauri/target/
+src-tauri/gen/
+src-tauri/WixTools/
+*.rs.bk
+
+# Application Bundles & Archives
+*.app
+*.dmg
+*.pkg
+*.zip
+*.zip.sha256
+*.tar.gz
+*.dSYM/
+
+# macOS System Files
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+
+# Preserve Tauri app icons
+!src-tauri/icons/
+!src-tauri/icons/**
+
+# Editor & IDE
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# Environment, Secrets & Local State
+.env
+.env.*
+!.env.example
+state.json
+state.json.tmp
+
+# Logs, Scratch & Temporary Files
+*.log
+*.tmp
+*.bak
+*.orig
+*.mp4
+*.mov
+scratch/
+.clinerules
+.cursorrules
+.system_generated/
+.antigravity/

@@ -1,0 +1,26 @@
+export const en: Record<string, string> = {
+  "quick.placeholderSwitcher": "Open a note or type a name to create…",
+  "quick.placeholderCommands": "Run command…",
+  "quick.placeholderTemplateInsert": "Insert template from \"{folder}\" into the current note…",
+  "quick.placeholderTemplateNew": "Create new note from template (\"{folder}\")…",
+  "quick.placeholderSearch": "Search text across the whole Vault…",
+  "quick.createNote": "Create note “{name}”",
+  "quick.noTemplatesBefore": "No templates found in ",
+  "quick.noTemplatesAfter": ". Create notes in that folder (or adjust in Settings → Editor).",
+  "quick.insert": "Insert",
+  "quick.newNote": "New note",
+  "quick.noResults": "No results for “{query}”.",
+};
+export const pt: Record<string, string> = {
+  "quick.placeholderSwitcher": "Abrir nota ou digitar nome para criar…",
+  "quick.placeholderCommands": "Executar comando…",
+  "quick.placeholderTemplateInsert": "Inserir template de \"{folder}\" na nota atual…",
+  "quick.placeholderTemplateNew": "Criar nova nota a partir de template (\"{folder}\")…",
+  "quick.placeholderSearch": "Buscar texto em todo o Vault…",
+  "quick.createNote": "Criar nota “{name}”",
+  "quick.noTemplatesBefore": "Nenhum template encontrado em ",
+  "quick.noTemplatesAfter": ". Crie notas nessa pasta (ou ajuste em Configurações → Editor).",
+  "quick.insert": "Inserir",
+  "quick.newNote": "Nova nota",
+  "quick.noResults": "Nenhum resultado para “{query}”.",
+};

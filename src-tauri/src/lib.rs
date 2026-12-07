@@ -1,0 +1,878 @@
+mod cloud;
+mod git_sync;
+mod indexer;
+mod vault;
+
+use cloud::{
+    create_cloud_vault, delete_vault_folder, detect_cloud_providers, get_active_cloud_status,
+    migrate_vault_to_cloud, rename_vault_folder, reveal_in_file_manager, ActiveCloudStatus,
+    CloudProviderInfo,
+};
+use git_sync::{
+    detect_git_auth, get_git_status, git_commit_and_push, git_configure_remote,
+    git_create_and_connect_repo, git_init_repo, git_pull, git_set_author, git_start_browser_auth,
+    git_switch_account, git_test_connection, GitProviderAuth, GitStatus, GitSyncResult,
+};
+use indexer::{
+    build_vault_index, is_image_extension, parse_headings, search_vault_content,
+    update_wikilinks_for_rename, HeadingItem, SearchMatch, VaultIndex,
+};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
+use tauri::{AppHandle, Emitter, Runtime, State};
+use vault::{
+    copy_attachment_from_path, create_folder, create_note, default_vault_path, delete_entry,
+    ensure_starter_vault, get_note_mtime_ms, list_file_tree, read_note, rename_entry, safe_resolve,
+    save_attachment_bytes, write_note, FileNode, SavedAttachment,
+};
+
+struct ActiveVault(Arc<Mutex<Option<PathBuf>>>);
+struct MenuLanguage(Mutex<String>);
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn image_mime_type(ext: &str) -> &'static str {
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "avif" => "image/avif",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        _ => "application/octet-stream",
+    }
+}
+
+fn tr(lang: &str, en: &'static str, pt: &'static str) -> &'static str {
+    if lang == "pt" {
+        pt
+    } else {
+        en
+    }
+}
+
+fn build_app_menu<R: Runtime>(handle: &AppHandle<R>, lang: &str) -> tauri::Result<Menu<R>> {
+    let settings_item =
+        MenuItemBuilder::with_id("open-settings", tr(lang, "Settings…", "Configurações…"))
+            .accelerator("CmdOrCtrl+,")
+            .build(handle)?;
+
+    let app_menu = SubmenuBuilder::new(handle, "MonoMD")
+        .about(None)
+        .separator()
+        .item(&settings_item)
+        .separator()
+        .services()
+        .separator()
+        .hide()
+        .hide_others()
+        .show_all()
+        .separator()
+        .quit()
+        .build()?;
+
+    let new_note =
+        MenuItemBuilder::with_id("new-note", tr(lang, "New Note", "Nova Nota")).build(handle)?;
+    let daily_note = MenuItemBuilder::with_id(
+        "open-daily-note",
+        tr(lang, "Today's Daily Note", "Nota Diária de Hoje"),
+    )
+    .build(handle)?;
+    let insert_template = MenuItemBuilder::with_id(
+        "insert-template",
+        tr(lang, "Insert Template…", "Inserir Template…"),
+    )
+    .build(handle)?;
+    let new_from_template = MenuItemBuilder::with_id(
+        "new-from-template",
+        tr(
+            lang,
+            "New Note from Template…",
+            "Nova Nota a partir de Template…",
+        ),
+    )
+    .build(handle)?;
+    let new_folder = MenuItemBuilder::with_id("new-folder", tr(lang, "New Folder…", "Nova Pasta…"))
+        .build(handle)?;
+    let rename_note = MenuItemBuilder::with_id(
+        "rename-note",
+        tr(lang, "Rename Current Note…", "Renomear Nota Atual…"),
+    )
+    .build(handle)?;
+    let open_vault_item =
+        MenuItemBuilder::with_id("open-vault", tr(lang, "Open Vault…", "Abrir Vault…"))
+            .accelerator("CmdOrCtrl+O")
+            .build(handle)?;
+    let cloud_vault_item = MenuItemBuilder::with_id(
+        "open-cloud-settings",
+        tr(lang, "Cloud Vaults…", "Vaults na Nuvem…"),
+    )
+    .build(handle)?;
+    let git_commit_item = MenuItemBuilder::with_id(
+        "git-commit-push",
+        tr(lang, "Git: Commit & Push…", "Git: Commit e Enviar…"),
+    )
+    .build(handle)?;
+    let export_html_item = MenuItemBuilder::with_id(
+        "export-html",
+        tr(lang, "Export as Standalone HTML…", "Exportar como HTML Autocontido…"),
+    )
+    .build(handle)?;
+    let export_pdf_item = MenuItemBuilder::with_id(
+        "export-pdf",
+        tr(lang, "Export as PDF (Print)…", "Exportar como PDF (Imprimir)…"),
+    )
+    .build(handle)?;
+    let export_md_item = MenuItemBuilder::with_id(
+        "export-markdown",
+        tr(lang, "Export as Clean Markdown…", "Exportar como Markdown Limpo…"),
+    )
+    .build(handle)?;
+    let switcher_item =
+        MenuItemBuilder::with_id("open-switcher", "Quick Switcher…").build(handle)?;
+    let search_item = MenuItemBuilder::with_id(
+        "global-search",
+        tr(lang, "Global Vault Search…", "Busca Global no Vault…"),
+    )
+    .build(handle)?;
+    let close_tab_item =
+        MenuItemBuilder::with_id("close-tab", tr(lang, "Close Tab", "Fechar Aba")).build(handle)?;
+    let toggle_pin_tab_item = MenuItemBuilder::with_id(
+        "toggle-pin-tab",
+        tr(lang, "Pin / Unpin Tab", "Fixar / Desafixar Aba"),
+    )
+    .build(handle)?;
+    let close_other_tabs_item = MenuItemBuilder::with_id(
+        "close-other-tabs",
+        tr(lang, "Close Other Tabs", "Fechar Outras Abas"),
+    )
+    .build(handle)?;
+    let close_all_tabs_item = MenuItemBuilder::with_id(
+        "close-all-tabs",
+        tr(lang, "Close All Tabs", "Fechar Todas as Abas"),
+    )
+    .build(handle)?;
+
+    let file_menu = SubmenuBuilder::new(handle, tr(lang, "File", "Arquivo"))
+        .item(&new_note)
+        .item(&daily_note)
+        .item(&insert_template)
+        .item(&new_from_template)
+        .item(&new_folder)
+        .item(&rename_note)
+        .item(&open_vault_item)
+        .item(&cloud_vault_item)
+        .item(&git_commit_item)
+        .separator()
+        .item(&export_html_item)
+        .item(&export_pdf_item)
+        .item(&export_md_item)
+        .separator()
+        .item(&switcher_item)
+        .item(&search_item)
+        .separator()
+        .item(&toggle_pin_tab_item)
+        .item(&close_tab_item)
+        .item(&close_other_tabs_item)
+        .item(&close_all_tabs_item)
+        .build()?;
+
+    let cmd_palette =
+        MenuItemBuilder::with_id("open-commands", "Command Palette…").build(handle)?;
+
+    let edit_menu = SubmenuBuilder::new(handle, tr(lang, "Edit", "Editar"))
+        .undo()
+        .redo()
+        .separator()
+        .cut()
+        .copy()
+        .paste()
+        .select_all()
+        .separator()
+        .item(&cmd_palette)
+        .build()?;
+
+    let mode_live =
+        MenuItemBuilder::with_id("mode-live", tr(lang, "Live Mode", "Modo Live")).build(handle)?;
+    let mode_raw = MenuItemBuilder::with_id(
+        "mode-raw",
+        tr(
+            lang,
+            "Raw Mode (Plain Markdown)",
+            "Modo Raw (Markdown Puro)",
+        ),
+    )
+    .build(handle)?;
+    let mode_preview = MenuItemBuilder::with_id(
+        "mode-preview",
+        tr(
+            lang,
+            "Preview Mode (Read-only)",
+            "Modo Preview (Somente Leitura)",
+        ),
+    )
+    .build(handle)?;
+    let fold_all = MenuItemBuilder::with_id(
+        "fold-all",
+        tr(lang, "Collapse All Headings", "Retrair Todos os Títulos"),
+    )
+    .build(handle)?;
+    let unfold_all = MenuItemBuilder::with_id(
+        "unfold-all",
+        tr(lang, "Expand All Headings", "Expandir Todos os Títulos"),
+    )
+    .build(handle)?;
+    let toggle_left = MenuItemBuilder::with_id(
+        "toggle-left",
+        tr(lang, "Toggle Left Panel", "Alternar Painel Esquerdo"),
+    )
+    .build(handle)?;
+    let toggle_right = MenuItemBuilder::with_id(
+        "toggle-right",
+        tr(lang, "Toggle Right Panel", "Alternar Painel Direito"),
+    )
+    .build(handle)?;
+    let open_graph =
+        MenuItemBuilder::with_id("open-graph", tr(lang, "Global Graph", "Grafo Global"))
+            .build(handle)?;
+    let toggle_split = MenuItemBuilder::with_id(
+        "toggle-split",
+        tr(
+            lang,
+            "Toggle Split View (Side by Side)",
+            "Alternar Split View (Lado a Lado)",
+        ),
+    )
+    .build(handle)?;
+    let toggle_zen =
+        MenuItemBuilder::with_id("toggle-zen", tr(lang, "Zen Mode", "Modo Zen")).build(handle)?;
+    let toggle_focus_mode = MenuItemBuilder::with_id(
+        "toggle-focus-mode",
+        tr(lang, "Focus / Typewriter Mode", "Modo Foco / Typewriter"),
+    )
+    .build(handle)?;
+    let open_properties_table = MenuItemBuilder::with_id(
+        "open-properties-table",
+        tr(lang, "Properties / Notes Table…", "Tabela de Propriedades / Notas…"),
+    )
+    .build(handle)?;
+    let toggle_theme = MenuItemBuilder::with_id(
+        "toggle-theme",
+        tr(
+            lang,
+            "Toggle Light / Dark Theme",
+            "Alternar Tema Claro / Escuro",
+        ),
+    )
+    .build(handle)?;
+
+    let view_menu = SubmenuBuilder::new(handle, tr(lang, "View", "Visualizar"))
+        .item(&mode_live)
+        .item(&mode_raw)
+        .item(&mode_preview)
+        .separator()
+        .item(&fold_all)
+        .item(&unfold_all)
+        .separator()
+        .item(&toggle_left)
+        .item(&toggle_right)
+        .item(&toggle_split)
+        .item(&open_graph)
+        .item(&open_properties_table)
+        .item(&toggle_zen)
+        .item(&toggle_focus_mode)
+        .separator()
+        .item(&toggle_theme)
+        .build()?;
+
+    let window_menu = SubmenuBuilder::new(handle, tr(lang, "Window", "Janela"))
+        .minimize()
+        .maximize()
+        .fullscreen()
+        .separator()
+        .item(&PredefinedMenuItem::close_window(handle, None)?)
+        .build()?;
+
+    let shortcuts_help = MenuItemBuilder::with_id(
+        "open-shortcuts",
+        tr(lang, "Keyboard Shortcuts…", "Atalhos de Teclado…"),
+    )
+    .build(handle)?;
+    let help_menu = SubmenuBuilder::new(handle, tr(lang, "Help", "Ajuda"))
+        .item(&shortcuts_help)
+        .build()?;
+
+    let menu = MenuBuilder::new(handle)
+        .items(&[
+            &app_menu,
+            &file_menu,
+            &edit_menu,
+            &view_menu,
+            &window_menu,
+            &help_menu,
+        ])
+        .build()?;
+
+    Ok(menu)
+}
+
+#[tauri::command]
+fn set_menu_language(
+    app: AppHandle,
+    lang: String,
+    state: State<'_, MenuLanguage>,
+) -> Result<(), String> {
+    let lang = if lang.starts_with("pt") { "pt" } else { "en" }.to_string();
+    if let Ok(mut guard) = state.0.lock() {
+        *guard = lang.clone();
+    }
+    let menu = build_app_menu(&app, &lang).map_err(|e| e.to_string())?;
+    app.set_menu(menu).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn get_default_vault(
+    lang: Option<String>,
+    state: State<'_, ActiveVault>,
+) -> Result<String, String> {
+    let path = default_vault_path();
+    ensure_starter_vault(&path, lang.as_deref())?;
+    if let Ok(mut guard) = state.0.lock() {
+        *guard = Some(path.clone());
+    }
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn open_vault(
+    vault_path: String,
+    lang: Option<String>,
+    state: State<'_, ActiveVault>,
+) -> Result<String, String> {
+    let path = PathBuf::from(&vault_path);
+    ensure_starter_vault(&path, lang.as_deref())?;
+    if let Ok(mut guard) = state.0.lock() {
+        *guard = Some(path.clone());
+    }
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+async fn get_file_tree(vault_path: String) -> Result<Vec<FileNode>, String> {
+    tauri::async_runtime::spawn_blocking(move || list_file_tree(&PathBuf::from(vault_path)))
+        .await
+        .map_err(|e| format!("File tree task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn get_vault_index(vault_path: String) -> Result<VaultIndex, String> {
+    tauri::async_runtime::spawn_blocking(move || build_vault_index(&PathBuf::from(vault_path)))
+        .await
+        .map_err(|e| format!("Indexer task failed: {}", e))
+}
+
+#[tauri::command]
+async fn read_note_file(vault_path: String, rel_path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || read_note(&PathBuf::from(vault_path), &rel_path))
+        .await
+        .map_err(|e| format!("Read note task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn save_note_file(vault_path: String, rel_path: String, content: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        write_note(&PathBuf::from(vault_path), &rel_path, &content)
+    })
+    .await
+    .map_err(|e| format!("Save note task failed: {}", e))?
+}
+
+#[tauri::command]
+fn get_note_mtime(vault_path: String, rel_path: String) -> Result<u64, String> {
+    get_note_mtime_ms(&PathBuf::from(vault_path), &rel_path)
+}
+
+#[tauri::command]
+fn create_note_file(
+    vault_path: String,
+    rel_path: String,
+    initial_content: Option<String>,
+) -> Result<String, String> {
+    create_note(
+        &PathBuf::from(vault_path),
+        &rel_path,
+        initial_content.as_deref(),
+    )
+}
+
+#[tauri::command]
+fn create_vault_folder(vault_path: String, rel_path: String) -> Result<(), String> {
+    create_folder(&PathBuf::from(vault_path), &rel_path)
+}
+
+#[tauri::command]
+async fn rename_vault_entry(
+    vault_path: String,
+    old_rel: String,
+    new_rel: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = PathBuf::from(&vault_path);
+        let updated = rename_entry(&root, &old_rel, &new_rel)?;
+        if old_rel.ends_with(".md") && updated.ends_with(".md") {
+            let _ = update_wikilinks_for_rename(&root, &old_rel, &updated);
+        }
+        Ok(updated)
+    })
+    .await
+    .map_err(|e| format!("Rename task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn delete_vault_entry(vault_path: String, rel_path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        delete_entry(&PathBuf::from(vault_path), &rel_path)
+    })
+    .await
+    .map_err(|e| format!("Delete task failed: {}", e))?
+}
+
+#[tauri::command]
+fn get_note_headings(content: String) -> Vec<HeadingItem> {
+    parse_headings(&content)
+}
+
+#[tauri::command]
+async fn search_vault(vault_path: String, query: String) -> Result<Vec<SearchMatch>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        search_vault_content(&PathBuf::from(vault_path), &query, 100)
+    })
+    .await
+    .map_err(|e| format!("Search task failed: {}", e))
+}
+
+#[tauri::command]
+async fn list_cloud_providers(
+    active_vault_path: Option<String>,
+) -> Result<Vec<CloudProviderInfo>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        detect_cloud_providers(active_vault_path.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Cloud detection failed: {}", e))
+}
+
+#[tauri::command]
+async fn get_cloud_status(vault_path: String) -> Result<ActiveCloudStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || get_active_cloud_status(&vault_path))
+        .await
+        .map_err(|e| format!("Cloud status check failed: {}", e))
+}
+
+#[tauri::command]
+async fn create_cloud_vault_cmd(
+    provider_root: String,
+    vault_name: String,
+    lang: Option<String>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        create_cloud_vault(&provider_root, &vault_name, lang.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Cloud vault creation failed: {}", e))?
+}
+
+#[tauri::command]
+async fn migrate_vault_to_cloud_cmd(
+    source_vault: String,
+    provider_root: String,
+    vault_name: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        migrate_vault_to_cloud(&source_vault, &provider_root, &vault_name)
+    })
+    .await
+    .map_err(|e| format!("Cloud migration failed: {}", e))?
+}
+
+#[tauri::command]
+async fn rename_vault_folder_cmd(
+    vault_path: String,
+    new_name: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || rename_vault_folder(&vault_path, &new_name))
+        .await
+        .map_err(|e| format!("Vault rename failed: {}", e))?
+}
+
+#[tauri::command]
+async fn delete_vault_folder_cmd(vault_path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || delete_vault_folder(&vault_path))
+        .await
+        .map_err(|e| format!("Vault deletion failed: {}", e))?
+}
+
+#[tauri::command]
+fn reveal_in_file_manager_cmd(path: String) -> Result<(), String> {
+    reveal_in_file_manager(&path)
+}
+
+#[tauri::command]
+async fn detect_git_auth_cmd() -> Result<Vec<GitProviderAuth>, String> {
+    tauri::async_runtime::spawn_blocking(detect_git_auth)
+        .await
+        .map_err(|e| format!("Git auth detection failed: {}", e))
+}
+
+#[tauri::command]
+async fn git_switch_account_cmd(
+    provider: String,
+    username: String,
+    host: Option<String>,
+) -> Result<Vec<GitProviderAuth>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        git_switch_account(&provider, &username, host.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Git account switch failed: {}", e))?
+}
+
+#[tauri::command]
+async fn git_start_browser_auth_cmd(
+    provider: String,
+    suggested_repo_name: Option<String>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        git_start_browser_auth(&provider, suggested_repo_name.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Git browser auth failed: {}", e))?
+}
+
+#[tauri::command]
+async fn git_create_and_connect_repo_cmd(
+    vault_path: String,
+    provider: String,
+    repo_name: String,
+    is_private: bool,
+    branch: Option<String>,
+) -> Result<GitStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        git_create_and_connect_repo(
+            &PathBuf::from(vault_path),
+            &provider,
+            &repo_name,
+            is_private,
+            branch.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("Git repo creation failed: {}", e))?
+}
+
+#[tauri::command]
+async fn git_status_cmd(vault_path: String) -> Result<GitStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || get_git_status(&PathBuf::from(vault_path)))
+        .await
+        .map_err(|e| format!("Git status task failed: {}", e))
+}
+
+#[tauri::command]
+async fn git_init_cmd(vault_path: String, branch: Option<String>) -> Result<GitStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        git_init_repo(&PathBuf::from(vault_path), branch.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Git init task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn git_configure_remote_cmd(
+    vault_path: String,
+    remote_url: String,
+    branch: Option<String>,
+) -> Result<GitStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        git_configure_remote(&PathBuf::from(vault_path), &remote_url, branch.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Git remote config failed: {}", e))?
+}
+
+#[tauri::command]
+async fn git_set_author_cmd(
+    vault_path: String,
+    name: String,
+    email: String,
+    signing_key: Option<String>,
+) -> Result<GitStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        git_set_author(
+            &PathBuf::from(vault_path),
+            &name,
+            &email,
+            signing_key.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("Git author config failed: {}", e))?
+}
+
+#[tauri::command]
+async fn git_test_connection_cmd(vault_path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_test_connection(&PathBuf::from(vault_path)))
+        .await
+        .map_err(|e| format!("Git test task failed: {}", e))?
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn git_commit_push_cmd(
+    vault_path: String,
+    message: String,
+    push: bool,
+    pull_before_push: bool,
+    branch: Option<String>,
+    author_name: Option<String>,
+    author_email: Option<String>,
+    signing_key: Option<String>,
+) -> Result<GitSyncResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        git_commit_and_push(
+            &PathBuf::from(vault_path),
+            &message,
+            push,
+            pull_before_push,
+            branch.as_deref(),
+            author_name.as_deref(),
+            author_email.as_deref(),
+            signing_key.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("Git sync task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn git_pull_cmd(
+    vault_path: String,
+    branch: Option<String>,
+) -> Result<GitSyncResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        git_pull(&PathBuf::from(vault_path), branch.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Git pull task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn save_attachment_bytes_cmd(
+    vault_path: String,
+    attachments_folder: String,
+    filename: String,
+    bytes: Vec<u8>,
+) -> Result<SavedAttachment, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        save_attachment_bytes(
+            &PathBuf::from(vault_path),
+            &attachments_folder,
+            &filename,
+            &bytes,
+        )
+    })
+    .await
+    .map_err(|e| format!("Save attachment task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn copy_attachment_from_path_cmd(
+    vault_path: String,
+    attachments_folder: String,
+    source_path: String,
+) -> Result<SavedAttachment, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        copy_attachment_from_path(
+            &PathBuf::from(vault_path),
+            &attachments_folder,
+            &source_path,
+        )
+    })
+    .await
+    .map_err(|e| format!("Copy attachment task failed: {}", e))?
+}
+
+fn persisted_state_path() -> PathBuf {
+    dirs::data_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("com.joaooliveira.monomd")
+        .join("state.json")
+}
+
+#[tauri::command]
+fn read_persisted_state() -> Result<Option<String>, String> {
+    let path = persisted_state_path();
+    if !path.exists() {
+        return Ok(None);
+    }
+    std::fs::read_to_string(&path)
+        .map(Some)
+        .map_err(|e| format!("Failed to read persisted state: {}", e))
+}
+
+#[tauri::command]
+async fn write_export_file(target_path: String, content: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = PathBuf::from(&target_path);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create folder: {}", e))?;
+        }
+        crate::vault::write_atomic(&path, &content)
+            .map_err(|e| format!("Failed to write export file: {}", e))
+    })
+    .await
+    .map_err(|e| format!("Export task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn write_persisted_state(json: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = persisted_state_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, &json).map_err(|e| format!("Failed to write state: {}", e))?;
+        std::fs::rename(&tmp, &path).map_err(|e| format!("Failed to commit state: {}", e))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Write state task failed: {}", e))?
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let active_vault = Arc::new(Mutex::new(None::<PathBuf>));
+    let protocol_vault = active_vault.clone();
+
+    tauri::Builder::default()
+        .manage(ActiveVault(active_vault))
+        .manage(MenuLanguage(Mutex::new("en".to_string())))
+        .register_uri_scheme_protocol("vault-asset", move |_ctx, request| {
+            let uri = request.uri();
+            let raw_path = uri.path().trim_start_matches('/');
+            let decoded_rel = percent_decode(raw_path);
+            let vault_opt = protocol_vault.lock().ok().and_then(|g| g.clone());
+
+            let Some(vault_root) = vault_opt else {
+                return tauri::http::Response::builder()
+                    .status(404)
+                    .body(Vec::new())
+                    .unwrap();
+            };
+
+            let Ok(full_path) = safe_resolve(&vault_root, &decoded_rel) else {
+                return tauri::http::Response::builder()
+                    .status(403)
+                    .body(Vec::new())
+                    .unwrap();
+            };
+
+            let ext = full_path.extension().and_then(|s| s.to_str()).unwrap_or("");
+            if !is_image_extension(ext) {
+                return tauri::http::Response::builder()
+                    .status(403)
+                    .body(Vec::new())
+                    .unwrap();
+            }
+
+            match std::fs::read(&full_path) {
+                Ok(bytes) => tauri::http::Response::builder()
+                    .status(200)
+                    .header("Content-Type", image_mime_type(ext))
+                    .header("Cache-Control", "public, max-age=3600")
+                    .body(bytes)
+                    .unwrap(),
+                Err(_) => tauri::http::Response::builder()
+                    .status(404)
+                    .body(Vec::new())
+                    .unwrap(),
+            }
+        })
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let handle = app.handle();
+
+            app.set_menu(build_app_menu(handle, "en")?)?;
+
+            app.on_menu_event(|app_handle, event| {
+                let id = event.id().as_ref().to_string();
+                let _ = app_handle.emit("menu-action", id);
+            });
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_default_vault,
+            open_vault,
+            get_file_tree,
+            get_vault_index,
+            read_note_file,
+            save_note_file,
+            get_note_mtime,
+            create_note_file,
+            create_vault_folder,
+            rename_vault_entry,
+            delete_vault_entry,
+            get_note_headings,
+            search_vault,
+            save_attachment_bytes_cmd,
+            copy_attachment_from_path_cmd,
+            read_persisted_state,
+            write_persisted_state,
+            write_export_file,
+            set_menu_language,
+            list_cloud_providers,
+            get_cloud_status,
+            create_cloud_vault_cmd,
+            migrate_vault_to_cloud_cmd,
+            rename_vault_folder_cmd,
+            delete_vault_folder_cmd,
+            reveal_in_file_manager_cmd,
+            detect_git_auth_cmd,
+            git_switch_account_cmd,
+            git_start_browser_auth_cmd,
+            git_create_and_connect_repo_cmd,
+            git_status_cmd,
+            git_init_cmd,
+            git_configure_remote_cmd,
+            git_set_author_cmd,
+            git_test_connection_cmd,
+            git_commit_push_cmd,
+            git_pull_cmd,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running MonoMD");
+}

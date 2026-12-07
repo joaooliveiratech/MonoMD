@@ -1,0 +1,157 @@
+import { describe, expect, it } from "vitest";
+import { EditorSelection, EditorState, Text } from "@codemirror/state";
+import { codeFolding, foldEffect, unfoldEffect } from "@codemirror/language";
+import {
+  computeHeadingFoldRange,
+  detectFenceOpen,
+  findEnclosingCodeBlock,
+  findFrontmatterEndLine,
+  getFoldedHeadingLines,
+  isFenceClose,
+  isTrailingBlockLine,
+  parseFrontmatterLines,
+  pointerSelectingField,
+  setPointerSelectingEffect,
+  shouldRevealRange,
+} from "./livePreview";
+import { formatCodeBlock, highlightCodeToHtml } from "./codeUtils";
+
+describe("livePreview helpers", () => {
+  it("detects fenced code block open/close accurately", () => {
+    expect(detectFenceOpen("```json")).toEqual({ char: "`", len: 3, lang: "json" });
+    expect(detectFenceOpen("````md")).toEqual({ char: "`", len: 4, lang: "md" });
+    expect(detectFenceOpen("```inline`")).toBeNull();
+    expect(isFenceClose("```", "`", 3)).toBe(true);
+    expect(isFenceClose("```", "`", 4)).toBe(false);
+    expect(isFenceClose("``` extra", "`", 3)).toBe(false);
+  });
+
+  it("parses YAML frontmatter entries including tag lists", () => {
+    const doc = Text.of([
+      "---",
+      "Type: Prompt",
+      'Hub: "[[0 - Idez Index]]"',
+      "tags:",
+      "  - prompt",
+      "  - idez",
+      "---",
+      "",
+      "## Castle",
+    ]);
+    expect(findFrontmatterEndLine(doc)).toBe(7);
+    const entries = parseFrontmatterLines([
+      "Type: Prompt",
+      'Hub: "[[0 - Idez Index]]"',
+      "tags:",
+      "  - prompt",
+      "  - idez",
+    ]);
+    expect(entries).toEqual([
+      { key: "Type", values: ["Prompt"], isList: false },
+      { key: "Hub", values: ["[[0 - Idez Index]]"], isList: false },
+      { key: "tags", values: ["prompt", "idez"], isList: true },
+    ]);
+  });
+
+  it("computes heading fold ranges while skipping headings inside code blocks", () => {
+    const doc = Text.of([
+      "# Title",
+      "Intro",
+      "## Section A",
+      "```md",
+      "## Not a heading",
+      "```",
+      "Body A",
+      "",
+      "## Section B",
+      "Body B",
+    ]);
+
+    const secA = computeHeadingFoldRange(doc, 3);
+    expect(secA).toEqual({
+      from: doc.line(3).to,
+      to: doc.line(8).to,
+    });
+
+    // Line inside code fence should not fold
+    expect(computeHeadingFoldRange(doc, 5)).toBeNull();
+
+    // Top-level heading folds to end of document
+    const top = computeHeadingFoldRange(doc, 1);
+    expect(top).toEqual({
+      from: doc.line(1).to,
+      to: doc.line(10).to,
+    });
+  });
+
+  it("tracks folded heading line numbers across fold and unfold transactions", () => {
+    let state = EditorState.create({
+      doc: ["# Title", "Intro", "## A", "Body A", "## B", "Body B"].join("\n"),
+      extensions: [codeFolding()],
+    });
+
+    const rangeA = computeHeadingFoldRange(state.doc, 3)!;
+    const rangeB = computeHeadingFoldRange(state.doc, 5)!;
+    state = state.update({ effects: [foldEffect.of(rangeA), foldEffect.of(rangeB)] }).state;
+    expect(getFoldedHeadingLines(state)).toEqual([3, 5]);
+
+    state = state.update({ effects: [unfoldEffect.of(rangeA)] }).state;
+    expect(getFoldedHeadingLines(state)).toEqual([5]);
+  });
+
+  it("formats JSON and YAML code blocks and highlights YAML tokens", () => {
+    expect(formatCodeBlock('{"a":1,"b":[2,3]}', "json")).toBe(
+      '{\n  "a": 1,\n  "b": [\n    2,\n    3\n  ]\n}'
+    );
+    expect(formatCodeBlock("version:1\n  name:   test  ", "yaml")).toBe(
+      "version: 1\n  name:   test"
+    );
+    const html = highlightCodeToHtml("version: 1", "yaml");
+    expect(html).toContain('class="tok-prop"');
+    expect(html).toContain('class="tok-number"');
+  });
+
+  it("reveals syntax only on collapsed caret and never during drag or range selection", () => {
+    let state = EditorState.create({
+      doc: "Hello **world** and more",
+      extensions: [pointerSelectingField],
+      selection: EditorSelection.cursor(8), // inside **world** [6..15]
+    });
+
+    // Collapsed caret inside token reveals syntax
+    expect(shouldRevealRange(state, 6, 15)).toBe(true);
+    // Collapsed caret outside token does not reveal
+    expect(shouldRevealRange(state, 0, 5)).toBe(false);
+
+    // Non-empty range selection must NOT reveal syntax (prevents layout shift)
+    state = state.update({
+      selection: EditorSelection.range(0, 15),
+    }).state;
+    expect(shouldRevealRange(state, 6, 15)).toBe(false);
+
+    // Active pointer drag must NOT reveal syntax even if caret is collapsed
+    state = state.update({
+      selection: EditorSelection.cursor(8),
+      effects: setPointerSelectingEffect.of(true),
+    }).state;
+    expect(shouldRevealRange(state, 6, 15)).toBe(false);
+
+    // Releasing pointer with collapsed caret restores reveal
+    state = state.update({
+      effects: setPointerSelectingEffect.of(false),
+    }).state;
+    expect(shouldRevealRange(state, 6, 15)).toBe(true);
+  });
+
+  it("detects enclosing code blocks and trailing blocks at EOF", () => {
+    const docAtEof = Text.of(["p2p", "", "```json", '{"a": 1}', "```"]);
+    expect(findEnclosingCodeBlock(docAtEof, 1)).toBeNull();
+    expect(findEnclosingCodeBlock(docAtEof, 3)).toEqual({ openLine: 3, closeLine: 5 });
+    expect(findEnclosingCodeBlock(docAtEof, 4)).toEqual({ openLine: 3, closeLine: 5 });
+    expect(findEnclosingCodeBlock(docAtEof, 5)).toEqual({ openLine: 3, closeLine: 5 });
+    expect(isTrailingBlockLine(docAtEof)).toBe(true);
+
+    const docWithTrailingLine = Text.of(["```json", '{"a": 1}', "```", ""]);
+    expect(isTrailingBlockLine(docWithTrailingLine)).toBe(false);
+  });
+});

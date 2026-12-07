@@ -1,0 +1,371 @@
+import { invoke } from "@tauri-apps/api/core";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import { getLanguage, t } from "../i18n";
+import type {
+  ActiveCloudStatus,
+  CloudProviderInfo,
+  FileNode,
+  GitProviderAuth,
+  GitStatus,
+  GitSyncResult,
+  HeadingItem,
+  SearchMatch,
+  VaultIndex,
+} from "../types";
+
+export const isTauri = (): boolean =>
+  typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+export async function pickVaultFolder(): Promise<string | null> {
+  if (!isTauri()) return null;
+  const selected = await open({
+    directory: true,
+    multiple: false,
+    title: t("lib.vault.pickTitle"),
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function getDefaultVault(): Promise<string> {
+  return invoke<string>("get_default_vault", { lang: getLanguage() });
+}
+
+export async function openVault(vaultPath: string): Promise<string> {
+  return invoke<string>("open_vault", { vaultPath, lang: getLanguage() });
+}
+
+export async function getFileTree(vaultPath: string): Promise<FileNode[]> {
+  return invoke<FileNode[]>("get_file_tree", { vaultPath });
+}
+
+export async function getVaultIndex(vaultPath: string): Promise<VaultIndex> {
+  return invoke<VaultIndex>("get_vault_index", { vaultPath });
+}
+
+export async function readNoteFile(vaultPath: string, relPath: string): Promise<string> {
+  return invoke<string>("read_note_file", { vaultPath, relPath });
+}
+
+export async function saveNoteFile(
+  vaultPath: string,
+  relPath: string,
+  content: string
+): Promise<void> {
+  return invoke<void>("save_note_file", { vaultPath, relPath, content });
+}
+
+export async function getNoteMtime(vaultPath: string, relPath: string): Promise<number> {
+  return invoke<number>("get_note_mtime", { vaultPath, relPath });
+}
+
+export async function createNoteFile(
+  vaultPath: string,
+  relPath: string,
+  initialContent?: string
+): Promise<string> {
+  return invoke<string>("create_note_file", {
+    vaultPath,
+    relPath,
+    initialContent: initialContent ?? null,
+  });
+}
+
+export async function createVaultFolder(vaultPath: string, relPath: string): Promise<void> {
+  return invoke<void>("create_vault_folder", { vaultPath, relPath });
+}
+
+export async function renameVaultEntry(
+  vaultPath: string,
+  oldRel: string,
+  newRel: string
+): Promise<string> {
+  return invoke<string>("rename_vault_entry", { vaultPath, oldRel, newRel });
+}
+
+export async function deleteVaultEntry(vaultPath: string, relPath: string): Promise<void> {
+  return invoke<void>("delete_vault_entry", { vaultPath, relPath });
+}
+
+export async function getNoteHeadings(content: string): Promise<HeadingItem[]> {
+  return invoke<HeadingItem[]>("get_note_headings", { content });
+}
+
+export async function searchVault(vaultPath: string, query: string): Promise<SearchMatch[]> {
+  return invoke<SearchMatch[]>("search_vault", { vaultPath, query });
+}
+
+export interface SavedAttachment {
+  rel_path: string;
+  file_name: string;
+}
+
+export async function saveAttachmentBytes(
+  vaultPath: string,
+  attachmentsFolder: string,
+  filename: string,
+  bytes: Uint8Array
+): Promise<SavedAttachment> {
+  return invoke<SavedAttachment>("save_attachment_bytes_cmd", {
+    vaultPath,
+    attachmentsFolder,
+    filename,
+    bytes: Array.from(bytes),
+  });
+}
+
+export async function copyAttachmentFromPath(
+  vaultPath: string,
+  attachmentsFolder: string,
+  sourcePath: string
+): Promise<SavedAttachment> {
+  return invoke<SavedAttachment>("copy_attachment_from_path_cmd", {
+    vaultPath,
+    attachmentsFolder,
+    sourcePath,
+  });
+}
+
+export async function readPersistedState(): Promise<string | null> {
+  if (!isTauri()) return null;
+  try {
+    return await invoke<string | null>("read_persisted_state");
+  } catch {
+    return null;
+  }
+}
+
+export async function writePersistedState(json: string): Promise<void> {
+  if (!isTauri()) return;
+  try {
+    await invoke<void>("write_persisted_state", { json });
+  } catch {
+    // ignore disk write errors
+  }
+}
+
+export async function saveExportFile(
+  defaultFileName: string,
+  extension: "html" | "md",
+  filterName: string,
+  content: string
+): Promise<string | null> {
+  if (isTauri()) {
+    const selected = await save({
+      defaultPath: defaultFileName,
+      filters: [{ name: filterName, extensions: [extension] }],
+    });
+    if (typeof selected !== "string" || !selected) return null;
+    await invoke<void>("write_export_file", { targetPath: selected, content });
+    return selected;
+  }
+  // Browser / dev fallback
+  const blob = new Blob([content], {
+    type: extension === "html" ? "text/html;charset=utf-8" : "text/markdown;charset=utf-8",
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = defaultFileName;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return defaultFileName;
+}
+
+export async function listCloudProviders(
+  activeVaultPath?: string
+): Promise<CloudProviderInfo[]> {
+  if (!isTauri()) return [];
+  return invoke<CloudProviderInfo[]>("list_cloud_providers", {
+    activeVaultPath: activeVaultPath ?? null,
+  });
+}
+
+export async function getCloudStatus(vaultPath: string): Promise<ActiveCloudStatus> {
+  if (!isTauri()) {
+    return {
+      is_cloud: false,
+      provider_kind: "local",
+      provider_name: "Local",
+      root_path: null,
+      evicted_icloud_count: 0,
+    };
+  }
+  return invoke<ActiveCloudStatus>("get_cloud_status", { vaultPath });
+}
+
+export async function createCloudVault(
+  providerRoot: string,
+  vaultName: string
+): Promise<string> {
+  return invoke<string>("create_cloud_vault_cmd", {
+    providerRoot,
+    vaultName,
+    lang: getLanguage(),
+  });
+}
+
+export async function migrateVaultToCloud(
+  sourceVault: string,
+  providerRoot: string,
+  vaultName: string
+): Promise<string> {
+  return invoke<string>("migrate_vault_to_cloud_cmd", {
+    sourceVault,
+    providerRoot,
+    vaultName,
+  });
+}
+
+export async function renameVaultFolder(
+  vaultPath: string,
+  newName: string
+): Promise<string> {
+  return invoke<string>("rename_vault_folder_cmd", { vaultPath, newName });
+}
+
+export async function deleteVaultFolder(vaultPath: string): Promise<void> {
+  return invoke<void>("delete_vault_folder_cmd", { vaultPath });
+}
+
+export async function revealInFileManager(path: string): Promise<void> {
+  if (!isTauri()) return;
+  return invoke<void>("reveal_in_file_manager_cmd", { path });
+}
+
+export async function detectGitAuth(): Promise<GitProviderAuth[]> {
+  if (!isTauri()) return [];
+  return invoke<GitProviderAuth[]>("detect_git_auth_cmd");
+}
+
+export async function gitSwitchAccount(
+  provider: string,
+  username: string,
+  host?: string
+): Promise<GitProviderAuth[]> {
+  if (!isTauri()) return [];
+  return invoke<GitProviderAuth[]>("git_switch_account_cmd", {
+    provider,
+    username,
+    host: host ?? null,
+  });
+}
+
+export async function gitStartBrowserAuth(
+  provider: string,
+  suggestedRepoName?: string
+): Promise<string> {
+  return invoke<string>("git_start_browser_auth_cmd", {
+    provider,
+    suggestedRepoName: suggestedRepoName ?? null,
+  });
+}
+
+export async function gitCreateAndConnectRepo(
+  vaultPath: string,
+  provider: string,
+  repoName: string,
+  isPrivate: boolean,
+  branch?: string
+): Promise<GitStatus> {
+  return invoke<GitStatus>("git_create_and_connect_repo_cmd", {
+    vaultPath,
+    provider,
+    repoName,
+    isPrivate,
+    branch: branch ?? null,
+  });
+}
+
+export async function getGitStatus(vaultPath: string): Promise<GitStatus> {
+  if (!isTauri()) {
+    return {
+      git_available: false,
+      git_version: null,
+      is_repo: false,
+      branch: "main",
+      remote_url: null,
+      provider: "none",
+      has_remote: false,
+      changed_files: [],
+      ahead: 0,
+      behind: 0,
+      local_author_name: null,
+      local_author_email: null,
+      local_signing_key: null,
+      recent_commits: [],
+    };
+  }
+  return invoke<GitStatus>("git_status_cmd", { vaultPath });
+}
+
+export async function gitInitRepo(
+  vaultPath: string,
+  branch?: string
+): Promise<GitStatus> {
+  return invoke<GitStatus>("git_init_cmd", {
+    vaultPath,
+    branch: branch ?? null,
+  });
+}
+
+export async function gitConfigureRemote(
+  vaultPath: string,
+  remoteUrl: string,
+  branch?: string
+): Promise<GitStatus> {
+  return invoke<GitStatus>("git_configure_remote_cmd", {
+    vaultPath,
+    remoteUrl,
+    branch: branch ?? null,
+  });
+}
+
+export async function gitSetAuthor(
+  vaultPath: string,
+  name: string,
+  email: string,
+  signingKey?: string
+): Promise<GitStatus> {
+  return invoke<GitStatus>("git_set_author_cmd", {
+    vaultPath,
+    name,
+    email,
+    signingKey: signingKey ?? null,
+  });
+}
+
+export async function gitTestConnection(vaultPath: string): Promise<string> {
+  return invoke<string>("git_test_connection_cmd", { vaultPath });
+}
+
+export async function gitCommitAndPush(
+  vaultPath: string,
+  message: string,
+  push: boolean,
+  pullBeforePush: boolean,
+  branch?: string,
+  authorName?: string,
+  authorEmail?: string,
+  signingKey?: string
+): Promise<GitSyncResult> {
+  return invoke<GitSyncResult>("git_commit_push_cmd", {
+    vaultPath,
+    message,
+    push,
+    pullBeforePush,
+    branch: branch ?? null,
+    authorName: authorName ?? null,
+    authorEmail: authorEmail ?? null,
+    signingKey: signingKey ?? null,
+  });
+}
+
+export async function gitPull(
+  vaultPath: string,
+  branch?: string
+): Promise<GitSyncResult> {
+  return invoke<GitSyncResult>("git_pull_cmd", {
+    vaultPath,
+    branch: branch ?? null,
+  });
+}

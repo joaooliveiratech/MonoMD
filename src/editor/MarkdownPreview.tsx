@@ -1,0 +1,1187 @@
+import { forwardRef, memo, useDeferredValue, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import { detectFenceOpen, isFenceClose, parseFrontmatterLines } from "./livePreview";
+import { CODE_LANGUAGES, formatCodeBlock, highlightCodeToHtml } from "./codeUtils";
+import { buildCleanPreviewClipboardData } from "./previewCopy";
+import { renderMermaidSvg } from "./mermaidRenderer";
+import { isImageTarget, parseImageEmbedMeta, resolveImageSrc } from "../lib/vaultAssets";
+import {
+  parseTransclusionTarget,
+  renderTranscludedMarkdownToHtml,
+  type TransclusionLoader,
+  type TransclusionLoadResult,
+} from "../lib/transclusion";
+import {
+  executeDataviewQuery,
+  getNoteFieldValue,
+  parseQueryBlock,
+} from "../lib/dataview";
+import type { NoteMeta } from "../types";
+import { t, useLanguage } from "../i18n";
+
+export interface MarkdownPreviewHandle {
+  scrollToLine: (line: number) => void;
+  foldAll: () => void;
+  unfoldAll: () => void;
+}
+
+interface MarkdownPreviewProps {
+  notePath: string;
+  content: string;
+  notes: NoteMeta[];
+  assets: Record<string, string>;
+  foldedLines: number[];
+  autoFocus?: boolean;
+  onFoldedLinesChange: (lines: number[]) => void;
+  onUpdateContent?: (next: string) => void;
+  onFollowLink: (target: string) => void;
+  onClickTag: (tag: string) => void;
+  onOpenImage?: (src: string, alt: string) => void;
+  onOpenMermaid?: (svg: string, title: string) => void;
+  onHoverWikilink?: (target: string, rect: DOMRect, metaKey: boolean) => void;
+  onLeaveWikilink?: () => void;
+  onLoadTransclusion?: TransclusionLoader;
+}
+
+interface PreviewBlock {
+  id: string;
+  line: number;
+  headingLevel?: number;
+  mermaidCode?: string;
+  querySource?: string;
+  transclusion?: { rawTarget: string; pipeAlias?: string };
+  html: string;
+}
+
+function PreviewTransclusionBlock({
+  rawTarget,
+  pipeAlias,
+  line,
+  existingKeys,
+  assets,
+  notePath,
+  onLoadTransclusion,
+  onFollowLink,
+}: {
+  rawTarget: string;
+  pipeAlias?: string;
+  line: number;
+  existingKeys: Set<string>;
+  assets: Record<string, string>;
+  notePath: string;
+  onLoadTransclusion?: TransclusionLoader;
+  onFollowLink: (target: string) => void;
+}) {
+  useLanguage();
+  const parsed = useMemo(
+    () => parseTransclusionTarget(rawTarget, pipeAlias),
+    [rawTarget, pipeAlias]
+  );
+  const [result, setResult] = useState<TransclusionLoadResult | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    if (!onLoadTransclusion) {
+      setResult({
+        found: false,
+        sectionFound: false,
+        path: null,
+        noteName: parsed.noteName,
+        section: parsed.section,
+        markdown: "",
+      });
+      return;
+    }
+    setResult(null);
+    void onLoadTransclusion(rawTarget).then((res) => {
+      if (active) setResult(res);
+    });
+    return () => {
+      active = false;
+    };
+  }, [rawTarget, onLoadTransclusion, parsed.noteName, parsed.section]);
+
+  const renderedHtml = useMemo(() => {
+    if (!result || !result.found || (parsed.section && !result.sectionFound)) return null;
+    return renderTranscludedMarkdownToHtml(
+      result.markdown,
+      existingKeys,
+      assets,
+      result.path || notePath
+    );
+  }, [result, parsed.section, existingKeys, assets, notePath]);
+
+  return (
+    <div className="cm-md-transclusion" data-line={line}>
+      <div className="cm-md-transclusion-header" data-preview-ui="true">
+        <div className="cm-md-transclusion-title">
+          <span className="cm-md-transclusion-name">{parsed.alias || parsed.noteName}</span>
+          {parsed.section && (
+            <span className="cm-md-transclusion-section">#{parsed.section}</span>
+          )}
+        </div>
+        <div className="cm-md-code-actions">
+          <button
+            type="button"
+            className="cm-md-code-copy cm-md-transclusion-open"
+            onClick={() => onFollowLink(rawTarget)}
+            title={t("transclusion.openOriginalTitle", { target: rawTarget })}
+          >
+            {t("transclusion.openOriginal")}
+          </button>
+        </div>
+      </div>
+      <div className="cm-md-transclusion-body">
+        {result === null ? (
+          <div className="cm-md-transclusion-status">{t("transclusion.loading")}</div>
+        ) : !result.found ? (
+          <div className="cm-md-transclusion-status missing">
+            {t("transclusion.notFound", { target: parsed.noteName })}
+          </div>
+        ) : parsed.section && !result.sectionFound ? (
+          <div className="cm-md-transclusion-status missing">
+            {t("transclusion.sectionNotFound", {
+              section: parsed.section,
+              note: result.noteName,
+            })}
+          </div>
+        ) : renderedHtml ? (
+          <div dangerouslySetInnerHTML={{ __html: renderedHtml }} />
+        ) : (
+          <div className="cm-md-transclusion-status">{t("transclusion.empty")}</div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function PreviewQueryBlock({
+  source,
+  line,
+  notes,
+  onFollowLink,
+  onClickTag,
+}: {
+  source: string;
+  line: number;
+  notes: NoteMeta[];
+  onFollowLink: (target: string) => void;
+  onClickTag: (tag: string) => void;
+}) {
+  useLanguage();
+  const result = useMemo(() => {
+    const q = parseQueryBlock(source);
+    return executeDataviewQuery(notes, q);
+  }, [source, notes]);
+
+  return (
+    <div className="cm-md-query-card" data-line={line}>
+      <div className="cm-md-code-header cm-md-query-header" data-preview-ui="true">
+        <span className="cm-md-query-badge">
+          {t("dataview.queryHeader", { count: result.totalMatched })}
+        </span>
+      </div>
+      <div className="cm-md-query-body">
+        {result.notes.length === 0 ? (
+          <div className="cm-md-query-empty">{t("dataview.noResults")}</div>
+        ) : (
+          <table className="cm-md-table cm-md-query-table">
+            <thead>
+              <tr>
+                <th>{t("dataview.colNote")}</th>
+                {result.columns.map((col) => (
+                  <th key={col}>{col}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {result.notes.map((note) => (
+                <tr key={note.path}>
+                  <td>
+                    <button
+                      type="button"
+                      className="cm-md-query-note-link"
+                      onClick={() => onFollowLink(note.path.replace(/\.md$/i, ""))}
+                    >
+                      {note.name}
+                    </button>
+                  </td>
+                  {result.columns.map((col) => {
+                    if (col === "tags") {
+                      return (
+                        <td key={col}>
+                          {note.tags.slice(0, 4).map((tg) => (
+                            <span
+                              key={tg}
+                              className="cm-md-tag"
+                              onClick={() => onClickTag(tg)}
+                              style={{ marginRight: 4 }}
+                            >
+                              #{tg}
+                            </span>
+                          ))}
+                        </td>
+                      );
+                    }
+                    const val = getNoteFieldValue(note, col);
+                    if (val && (col === "status" || col === "priority")) {
+                      const slug = val.toLowerCase().replace(/[^a-z0-9]/g, "");
+                      return (
+                        <td key={col}>
+                          <span className={`dv-badge dv-${col}-${slug}`}>{val}</span>
+                        </td>
+                      );
+                    }
+                    return <td key={col}>{val || "—"}</td>;
+                  })}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function PreviewMermaidBlock({
+  code,
+  line,
+  onOpenMermaid,
+}: {
+  code: string;
+  line: number;
+  onOpenMermaid?: (svg: string, title: string) => void;
+}) {
+  const [svg, setSvg] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  useLanguage();
+
+  useEffect(() => {
+    let active = true;
+    setError(null);
+    void renderMermaidSvg(code).then((res) => {
+      if (!active) return;
+      if ("svg" in res) {
+        setSvg(res.svg);
+      } else {
+        setSvg(null);
+        setError(res.error);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [code]);
+
+  return (
+    <div className="cm-md-mermaid-card" data-line={line}>
+      <div className="cm-md-code-header cm-md-mermaid-header" data-preview-ui="true">
+        <span className="cm-md-mermaid-badge">Mermaid</span>
+        <div className="cm-md-code-actions">
+          {svg && onOpenMermaid && (
+            <button
+              type="button"
+              className="cm-md-code-copy"
+              onClick={() => onOpenMermaid(svg, t("preview.mermaidTitle"))}
+              title={t("preview.openLightbox")}
+            >
+              {t("preview.enlarge")}
+            </button>
+          )}
+          <button
+            type="button"
+            className={`cm-md-code-copy ${copied ? "copied" : ""}`}
+            onClick={() => {
+              navigator.clipboard?.writeText(code);
+              setCopied(true);
+              setTimeout(() => setCopied(false), 1200);
+            }}
+          >
+            {copied ? t("preview.copied") : t("preview.copy")}
+          </button>
+        </div>
+      </div>
+      <div
+        className="cm-md-mermaid-body"
+        onClick={() => {
+          if (svg && onOpenMermaid) onOpenMermaid(svg, t("preview.mermaidTitle"));
+        }}
+      >
+        {svg ? (
+          <div dangerouslySetInnerHTML={{ __html: svg }} />
+        ) : error ? (
+          <div className="cm-md-mermaid-error">{t("preview.mermaidError", { error })}</div>
+        ) : (
+          <div className="cm-md-mermaid-loading">{t("preview.mermaidRendering")}</div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function unescapeHtml(text: string): string {
+  return text
+    .replace(/&quot;/g, '"')
+    .replace(/&gt;/g, ">")
+    .replace(/&lt;/g, "<")
+    .replace(/&amp;/g, "&");
+}
+
+function normalizeKey(s: string): string {
+  return s.split("#")[0].trim().replace(/\.md$/i, "").toLowerCase();
+}
+
+interface InlineRenderContext {
+  existingKeys: Set<string>;
+  assets: Record<string, string>;
+  notePath: string;
+}
+
+function renderImageHtml(
+  rawTarget: string,
+  alt: string,
+  ctx: InlineRenderContext,
+  width?: number
+): string {
+  const resolved = resolveImageSrc(rawTarget, ctx.assets, ctx.notePath);
+  if (!resolved) {
+    return `<span class="cm-md-image-missing">${escapeHtml(t("preview.imageNotFound", { target: rawTarget }))}</span>`;
+  }
+  const widthStyle = width ? ` style="width:${width}px"` : "";
+  return `<span class="cm-md-image-wrap"><img class="cm-md-image" loading="lazy" decoding="async" src="${escapeHtml(resolved)}" alt="${escapeHtml(alt)}" data-lightbox-src="${escapeHtml(resolved)}" data-lightbox-alt="${escapeHtml(alt)}"${widthStyle} /></span>`;
+}
+
+function renderInline(raw: string, ctx: InlineRenderContext): string {
+  const codeTokens: string[] = [];
+  let text = raw.replace(/`([^`\n]+)`/g, (_m, code) => {
+    const idx = codeTokens.length;
+    codeTokens.push(`<code class="cm-md-inline-code">${escapeHtml(code)}</code>`);
+    return `\u0000CODE${idx}\u0000`;
+  });
+
+  text = escapeHtml(text);
+
+  // Obsidian image embeds: ![[cover.webp]] or ![[cover.webp|400]]
+  text = text.replace(
+    /!\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]/g,
+    (full, target, pipe) => {
+      const rawTarget = unescapeHtml(target).trim();
+      if (!isImageTarget(rawTarget)) return full;
+      const meta = parseImageEmbedMeta(rawTarget, pipe ? unescapeHtml(pipe) : undefined);
+      return renderImageHtml(meta.target, meta.alt, ctx, meta.width);
+    }
+  );
+
+  // Standard Markdown images: ![alt](src) (remote or local vault path)
+  text = text.replace(
+    /!\[([^\]]*)\]\(([^)\n]+)\)/g,
+    (_m, alt, src) => {
+      const rawSrc = unescapeHtml(src).trim();
+      const altText = unescapeHtml(alt) || rawSrc;
+      return renderImageHtml(rawSrc, altText, ctx);
+    }
+  );
+
+  // Wikilinks: [[Target]] or [[Target#Heading|Alias]]
+  text = text.replace(/\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]/g, (_m, target, alias) => {
+    const rawTarget = unescapeHtml(target).trim();
+    const noteTarget = rawTarget.split("#")[0].trim();
+    const label = (alias || target).trim();
+    const exists = ctx.existingKeys.has(normalizeKey(noteTarget));
+    const cls = exists ? "cm-md-wikilink" : "cm-md-wikilink cm-md-wikilink-ghost";
+    return `<span class="${cls}" data-wikilink="${escapeHtml(rawTarget)}">${label}</span>`;
+  });
+
+  text = text.replace(
+    /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g,
+    (_m, label, url) =>
+      `<a class="cm-md-link" href="${url}" data-external-url="${url}">${label}</a>`
+  );
+
+  text = text.replace(/\*\*\*([^*\n]+)\*\*\*/g, `<strong class="cm-md-bold"><em class="cm-md-italic">$1</em></strong>`);
+  text = text.replace(/\*\*([^*\n]+)\*\*/g, `<strong class="cm-md-bold">$1</strong>`);
+  text = text.replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, `<em class="cm-md-italic">$1</em>`);
+  text = text.replace(/~~([^~\n]+)~~/g, `<del class="cm-md-strike">$1</del>`);
+  text = text.replace(/==([^=\n]+)==/g, `<mark class="cm-md-highlight">$1</mark>`);
+
+  text = text.replace(
+    /(^|[\s(])(#[A-Za-zÀ-ÿ0-9][A-Za-zÀ-ÿ0-9_\-/]*)/g,
+    (_m, pre, tag) =>
+      `${pre}<span class="cm-md-tag" data-tag="${tag.slice(1).toLowerCase()}">${tag}</span>`
+  );
+
+  text = text.replace(/\u0000CODE(\d+)\u0000/g, (_m, idx) => codeTokens[Number(idx)] || "");
+  return text;
+}
+
+function splitTableRow(line: string): string[] {
+  let trimmed = line.trim();
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
+  return trimmed.split("|").map((c) => c.trim());
+}
+
+function isTableSep(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes("|")) return false;
+  const cells = splitTableRow(trimmed);
+  return cells.length > 0 && cells.every((c) => /^:?-{3,}:?$/.test(c));
+}
+
+function parseAligns(line: string): string[] {
+  return splitTableRow(line).map((c) => {
+    const l = c.startsWith(":");
+    const r = c.endsWith(":");
+    if (l && r) return "center";
+    if (r) return "right";
+    return "left";
+  });
+}
+
+function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock[] {
+  const lines = md.split(/\r?\n/);
+  const blocks: PreviewBlock[] = [];
+  let i = 0;
+
+  // 0. YAML Frontmatter at line 0
+  if (lines.length >= 3 && lines[0].trim() === "---") {
+    let closeIdx = -1;
+    const maxScan = Math.min(lines.length, 120);
+    for (let k = 1; k < maxScan; k++) {
+      const t = lines[k].trim();
+      if (t === "---" || t === "...") {
+        closeIdx = k;
+        break;
+      }
+    }
+    if (closeIdx > 0) {
+      const entries = parseFrontmatterLines(lines.slice(1, closeIdx));
+      if (entries.length > 0) {
+        const rowsHtml = entries
+          .map((entry) => {
+            const isTags = entry.key.toLowerCase() === "tags";
+            let valHtml = "";
+            if (isTags) {
+              valHtml = entry.values
+                .map((v) => {
+                  const clean = v.replace(/^#/, "").trim();
+                  return clean
+                    ? `<span class="cm-md-tag" data-tag="${escapeHtml(clean.toLowerCase())}">#${escapeHtml(clean)}</span>`
+                    : "";
+                })
+                .join("");
+            } else if (entry.isList) {
+              valHtml = entry.values
+                .map((v) => `<span class="cm-md-fm-chip">${renderInline(v, ctx)}</span>`)
+                .join("");
+            } else {
+              valHtml = renderInline(entry.values[0] || "", ctx);
+            }
+            return `<div class="cm-md-fm-row"><span class="cm-md-fm-key">${escapeHtml(entry.key)}</span><div class="cm-md-fm-val">${valHtml}</div></div>`;
+          })
+          .join("");
+        blocks.push({
+          id: "fm-1",
+          line: 1,
+          html: `<div class="cm-md-frontmatter"><div class="cm-md-fm-header" data-preview-ui="true"><span class="cm-md-fm-title">${escapeHtml(t("preview.properties"))}</span></div><div class="cm-md-fm-grid">${rowsHtml}</div></div>`,
+        });
+      }
+      i = closeIdx + 1;
+    }
+  }
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    const lineNo = i + 1;
+
+    if (!trimmed) {
+      i++;
+      continue;
+    }
+
+    // Fenced code block
+    const fenceOpen = detectFenceOpen(line);
+    if (fenceOpen) {
+      const startLineNo = lineNo;
+      const body: string[] = [];
+      i++;
+      while (i < lines.length && !isFenceClose(lines[i], fenceOpen.char, fenceOpen.len)) {
+        body.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      const rawCode = body.join("\n");
+      const currentLang = (fenceOpen.lang || "text").toLowerCase();
+      if (currentLang === "mermaid") {
+        blocks.push({
+          id: `mermaid-${startLineNo}`,
+          line: startLineNo,
+          mermaidCode: rawCode,
+          html: "",
+        });
+        continue;
+      }
+      if (currentLang === "query" || currentLang === "dataview") {
+        blocks.push({
+          id: `query-${startLineNo}`,
+          line: startLineNo,
+          querySource: rawCode,
+          html: "",
+        });
+        continue;
+      }
+      const highlighted = highlightCodeToHtml(rawCode, currentLang);
+      const langOptions = CODE_LANGUAGES.includes(
+        currentLang as (typeof CODE_LANGUAGES)[number]
+      )
+        ? [...CODE_LANGUAGES]
+        : [currentLang, ...CODE_LANGUAGES];
+      const optionsHtml = langOptions
+        .map(
+          (l) =>
+            `<option value="${escapeHtml(l)}"${l === currentLang ? " selected" : ""}>${escapeHtml(l)}</option>`
+        )
+        .join("");
+
+      const codeClassAttr =
+        currentLang && currentLang !== "text"
+          ? ` class="language-${escapeHtml(currentLang)}"`
+          : "";
+
+      blocks.push({
+        id: `code-${startLineNo}`,
+        line: startLineNo,
+        html:
+          `<div class="preview-codeblock" data-line="${startLineNo}" data-code-start="${startLineNo}" data-code-lang="${escapeHtml(currentLang)}">` +
+          `<div class="cm-md-code-header" data-preview-ui="true">` +
+          `<select class="cm-md-code-lang-select" data-code-lang-select="${startLineNo}" title="${escapeHtml(t("preview.selectLanguage"))}">${optionsHtml}</select>` +
+          `<div class="cm-md-code-actions">` +
+          `<button type="button" class="cm-md-code-copy" data-format-btn="${startLineNo}" title="${escapeHtml(t("preview.formatCodeTitle"))}">${escapeHtml(t("preview.format"))}</button>` +
+          `<button type="button" class="cm-md-code-copy" data-copy-btn="true">${escapeHtml(t("preview.copy"))}</button>` +
+          `</div></div>` +
+          `<pre><code${codeClassAttr}>${highlighted}</code></pre></div>`,
+      });
+      continue;
+    }
+
+    // Standalone note/section transclusion ![[Note]] or ![[Note#Section]]
+    const transMatch = /^!\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]$/.exec(trimmed);
+    if (transMatch && !isImageTarget(transMatch[1])) {
+      blocks.push({
+        id: `trans-${lineNo}`,
+        line: lineNo,
+        transclusion: {
+          rawTarget: transMatch[1].trim(),
+          pipeAlias: transMatch[2]?.trim(),
+        },
+        html: "",
+      });
+      i++;
+      continue;
+    }
+
+    // Horizontal rule
+    if (/^(\s*[-*_]\s*){3,}$/.test(line)) {
+      blocks.push({
+        id: `hr-${lineNo}`,
+        line: lineNo,
+        html: `<hr class="cm-md-hr" data-line="${lineNo}" />`,
+      });
+      i++;
+      continue;
+    }
+
+    // Heading
+    const hMatch = /^(#{1,6})\s+(.+?)\s*$/.exec(line);
+    if (hMatch) {
+      const lvl = hMatch[1].length;
+      blocks.push({
+        id: `h-${lineNo}`,
+        line: lineNo,
+        headingLevel: lvl,
+        html: renderInline(hMatch[2], ctx),
+      });
+      i++;
+      continue;
+    }
+
+    // Table
+    if (trimmed.includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+      const headers = splitTableRow(line);
+      const aligns = parseAligns(lines[i + 1]);
+      i += 2;
+      const bodyRows: string[][] = [];
+      while (i < lines.length && lines[i].trim().includes("|") && lines[i].trim() !== "") {
+        bodyRows.push(splitTableRow(lines[i]));
+        i++;
+      }
+      const ths = headers
+        .map(
+          (h, idx) =>
+            `<th style="text-align:${aligns[idx] || "left"}">${renderInline(h, ctx)}</th>`
+        )
+        .join("");
+      const trs = bodyRows
+        .map((row) => {
+          const tds = headers
+            .map(
+              (_h, idx) =>
+                `<td style="text-align:${aligns[idx] || "left"}">${renderInline(row[idx] || "", ctx)}</td>`
+            )
+            .join("");
+          return `<tr>${tds}</tr>`;
+        })
+        .join("");
+      blocks.push({
+        id: `tbl-${lineNo}`,
+        line: lineNo,
+        html: `<div class="cm-md-table-wrap" data-line="${lineNo}"><table class="cm-md-table"><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></div>`,
+      });
+      continue;
+    }
+
+    // Callout or Blockquote
+    if (trimmed.startsWith(">")) {
+      const calloutMatch =
+        /^>\s*\[!(NOTE|TIP|WARNING|IMPORTANT|INFO|CAUTION)\]\s*(.*)$/i.exec(trimmed);
+      const qLines: string[] = [];
+      if (calloutMatch) {
+        const kind = calloutMatch[1].toLowerCase();
+        if (calloutMatch[2]) qLines.push(calloutMatch[2]);
+        i++;
+        while (i < lines.length && lines[i].trim().startsWith(">")) {
+          qLines.push(lines[i].trim().replace(/^>\s?/, ""));
+          i++;
+        }
+        blocks.push({
+          id: `callout-${lineNo}`,
+          line: lineNo,
+          html:
+            `<div class="preview-callout cm-md-callout-${kind}" data-line="${lineNo}">` +
+            `<div class="preview-callout-title">${calloutMatch[1].toUpperCase()}</div>` +
+            `<p>${qLines.map((l) => renderInline(l, ctx)).join("<br/>")}</p></div>`,
+        });
+      } else {
+        while (i < lines.length && lines[i].trim().startsWith(">")) {
+          qLines.push(lines[i].trim().replace(/^>\s?/, ""));
+          i++;
+        }
+        blocks.push({
+          id: `quote-${lineNo}`,
+          line: lineNo,
+          html: `<blockquote class="preview-quote" data-line="${lineNo}">${qLines
+            .map((l) => renderInline(l, ctx))
+            .join("<br/>")}</blockquote>`,
+        });
+      }
+      continue;
+    }
+
+    // Task list / Unordered list
+    if (/^\s*[-*+]\s+/.test(line)) {
+      const items: string[] = [];
+      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+        const taskM = /^\s*[-*+]\s+\[([ xX])\]\s*(.*)$/.exec(lines[i]);
+        if (taskM) {
+          const checked = taskM[1].toLowerCase() === "x";
+          items.push(
+            `<li class="preview-task-item ${checked ? "done" : ""}">` +
+              `<input type="checkbox" disabled ${checked ? "checked" : ""} class="cm-md-checkbox" />` +
+              `<span>${renderInline(taskM[2], ctx)}</span></li>`
+          );
+        } else {
+          const contentText = lines[i].replace(/^\s*[-*+]\s+/, "");
+          items.push(`<li>${renderInline(contentText, ctx)}</li>`);
+        }
+        i++;
+      }
+      blocks.push({
+        id: `ul-${lineNo}`,
+        line: lineNo,
+        html: `<ul class="preview-list" data-line="${lineNo}">${items.join("")}</ul>`,
+      });
+      continue;
+    }
+
+    // Ordered list
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const items: string[] = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        const contentText = lines[i].replace(/^\s*\d+\.\s+/, "");
+        items.push(`<li>${renderInline(contentText, ctx)}</li>`);
+        i++;
+      }
+      blocks.push({
+        id: `ol-${lineNo}`,
+        line: lineNo,
+        html: `<ol class="preview-olist" data-line="${lineNo}">${items.join("")}</ol>`,
+      });
+      continue;
+    }
+
+    // Paragraph
+    const paraLines: string[] = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() !== "" &&
+      !/^(#{1,6}\s|>|\s*[-*+]\s|\s*\d+\.\s|(\s*[-*_]\s*){3,}$)/.test(lines[i]) &&
+      !detectFenceOpen(lines[i])
+    ) {
+      if (lines[i].includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+        break;
+      }
+      paraLines.push(lines[i]);
+      i++;
+    }
+    blocks.push({
+      id: `p-${lineNo}`,
+      line: lineNo,
+      html: `<p class="preview-p" data-line="${lineNo}">${paraLines
+        .map((l) => renderInline(l, ctx))
+        .join("<br/>")}</p>`,
+    });
+  }
+
+  return blocks;
+}
+
+export const MarkdownPreview = memo(forwardRef<MarkdownPreviewHandle, MarkdownPreviewProps>(
+  function MarkdownPreview(
+    {
+      notePath,
+      content,
+      notes,
+      assets,
+      foldedLines,
+      autoFocus = true,
+      onFoldedLinesChange,
+      onUpdateContent,
+      onFollowLink,
+      onClickTag,
+      onOpenImage,
+      onOpenMermaid,
+      onHoverWikilink,
+      onLeaveWikilink,
+      onLoadTransclusion,
+    },
+    ref
+  ) {
+    const lang = useLanguage();
+    const containerRef = useRef<HTMLDivElement | null>(null);
+    const collapsedHeadings = useMemo(() => new Set<number>(foldedLines), [foldedLines]);
+
+    useEffect(() => {
+      if (autoFocus) {
+        containerRef.current?.focus({ preventScroll: true });
+      }
+    }, [autoFocus]);
+
+    const existingKeys = useMemo(() => {
+      const set = new Set<string>();
+      for (const n of notes) {
+        set.add(n.name.toLowerCase());
+        set.add(n.path.replace(/\.md$/i, "").toLowerCase());
+      }
+      return set;
+    }, [notes]);
+
+    const deferredContent = useDeferredValue(content);
+    const blocks = useMemo(
+      () => parseMarkdownBlocks(deferredContent, { existingKeys, assets, notePath }),
+      [deferredContent, existingKeys, assets, notePath, lang]
+    );
+
+    useImperativeHandle(ref, () => ({
+      scrollToLine(line: number) {
+        if (foldedLines.some((hLine) => hLine < line)) {
+          onFoldedLinesChange(foldedLines.filter((hLine) => hLine >= line));
+        }
+        setTimeout(() => {
+          const container = containerRef.current;
+          if (!container) return;
+          let target = container.querySelector(`[data-line="${line}"]`);
+          if (!target) {
+            // Fall back to the nearest preceding block that covers this line
+            const all = container.querySelectorAll<HTMLElement>("[data-line]");
+            let bestLine = -1;
+            for (const el of all) {
+              const elLine = Number(el.getAttribute("data-line"));
+              if (Number.isFinite(elLine) && elLine <= line && elLine > bestLine) {
+                bestLine = elLine;
+                target = el;
+              }
+            }
+          }
+          if (target) {
+            target.scrollIntoView({ behavior: "smooth", block: "center" });
+          }
+        }, 20);
+      },
+      foldAll() {
+        const all = blocks
+          .filter((b) => b.headingLevel !== undefined)
+          .map((b) => b.line);
+        onFoldedLinesChange(all);
+      },
+      unfoldAll() {
+        onFoldedLinesChange([]);
+      },
+    }));
+
+    const toggleHeading = (line: number) => {
+      const next = new Set(foldedLines);
+      if (next.has(line)) next.delete(line);
+      else next.add(line);
+      onFoldedLinesChange(Array.from(next).sort((a, b) => a - b));
+    };
+
+    const updateFenceBlock = (
+      startLineNo: number,
+      opts: { newLang?: string; format?: boolean }
+    ) => {
+      if (!onUpdateContent) return;
+      const lines = content.split(/\r?\n/);
+      const idx = startLineNo - 1;
+      if (idx < 0 || idx >= lines.length) return;
+      const open = detectFenceOpen(lines[idx]);
+      if (!open) return;
+
+      let closeIdx = idx + 1;
+      while (closeIdx < lines.length && !isFenceClose(lines[closeIdx], open.char, open.len)) {
+        closeIdx++;
+      }
+      if (closeIdx >= lines.length) return;
+
+      const indentMatch = /^(\s*)/.exec(lines[idx]);
+      const prefix = (indentMatch ? indentMatch[1] : "") + open.char.repeat(open.len);
+
+      if (opts.newLang !== undefined) {
+        const cleanLang = opts.newLang === "text" ? "" : opts.newLang;
+        lines[idx] = `${prefix}${cleanLang}`;
+      }
+
+      if (opts.format) {
+        const body = lines.slice(idx + 1, closeIdx).join("\n");
+        const lang = opts.newLang ?? open.lang;
+        const formatted = formatCodeBlock(body, lang || "text");
+        lines.splice(idx + 1, closeIdx - (idx + 1), ...formatted.split(/\r?\n/));
+      }
+
+      onUpdateContent(lines.join("\n"));
+    };
+
+    const handleChange = (e: React.ChangeEvent<HTMLDivElement>) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      const lineAttr = target.getAttribute("data-code-lang-select");
+      if (lineAttr && target instanceof HTMLSelectElement) {
+        updateFenceBlock(Number(lineAttr), { newLang: target.value });
+      }
+    };
+
+    const handleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+
+      const formatBtn = target.closest("[data-format-btn]") as HTMLElement | null;
+      if (formatBtn) {
+        const startLine = Number(formatBtn.getAttribute("data-format-btn"));
+        if (startLine > 0) {
+          updateFenceBlock(startLine, { format: true });
+          formatBtn.textContent = t("preview.formatted");
+          formatBtn.classList.add("copied");
+          setTimeout(() => {
+            formatBtn.textContent = t("preview.format");
+            formatBtn.classList.remove("copied");
+          }, 1200);
+        }
+        return;
+      }
+
+      const copyBtn = target.closest("[data-copy-btn]") as HTMLElement | null;
+      if (copyBtn) {
+        const codeBlock = copyBtn.closest(".preview-codeblock");
+        const codeText = codeBlock?.querySelector("pre code")?.textContent || "";
+        navigator.clipboard?.writeText(codeText);
+        copyBtn.textContent = t("preview.copied");
+        copyBtn.classList.add("copied");
+        setTimeout(() => {
+          copyBtn.textContent = t("preview.copy");
+          copyBtn.classList.remove("copied");
+        }, 1200);
+        return;
+      }
+
+      const imgEl = target.closest("[data-lightbox-src]") as HTMLElement | null;
+      if (imgEl && onOpenImage) {
+        const src = imgEl.getAttribute("data-lightbox-src");
+        const alt = imgEl.getAttribute("data-lightbox-alt") || "";
+        if (src) {
+          e.preventDefault();
+          onOpenImage(src, alt);
+        }
+        return;
+      }
+
+      const wikiEl = target.closest("[data-wikilink]") as HTMLElement | null;
+      if (wikiEl) {
+        const targetName = wikiEl.getAttribute("data-wikilink");
+        if (targetName) {
+          e.preventDefault();
+          onFollowLink(targetName);
+        }
+        return;
+      }
+
+      const tagEl = target.closest("[data-tag]") as HTMLElement | null;
+      if (tagEl) {
+        const tag = tagEl.getAttribute("data-tag");
+        if (tag) {
+          e.preventDefault();
+          onClickTag(tag);
+        }
+        return;
+      }
+
+      const linkEl = target.closest("[data-external-url]") as HTMLElement | null;
+      if (linkEl) {
+        const url = linkEl.getAttribute("data-external-url");
+        if (url) {
+          e.preventDefault();
+          window.open(url, "_blank", "noopener,noreferrer");
+        }
+      }
+    };
+
+    // Determine visibility of each block based on collapsed headings
+    let hiddenUnderLevel: number | null = null;
+    const rendered: React.ReactNode[] = [];
+
+    for (let idx = 0; idx < blocks.length; idx++) {
+      const b = blocks[idx];
+      if (b.headingLevel !== undefined) {
+        if (hiddenUnderLevel !== null && b.headingLevel <= hiddenUnderLevel) {
+          hiddenUnderLevel = null;
+        }
+        if (hiddenUnderLevel !== null) {
+          continue;
+        }
+        const isCollapsed = collapsedHeadings.has(b.line);
+        const hasChildren =
+          idx + 1 < blocks.length &&
+          (blocks[idx + 1].headingLevel === undefined ||
+            blocks[idx + 1].headingLevel! > b.headingLevel);
+
+        const Tag = `h${b.headingLevel}` as "h1" | "h2" | "h3" | "h4" | "h5" | "h6";
+        rendered.push(
+          <Tag
+            key={b.id}
+            className={`preview-heading preview-h${b.headingLevel} ${isCollapsed ? "is-collapsed" : ""}`}
+            data-line={b.line}
+          >
+            {hasChildren && (
+              <button
+                type="button"
+                className={`cm-md-heading-fold ${isCollapsed ? "is-folded" : ""}`}
+                data-preview-ui="true"
+                onClick={() => toggleHeading(b.line)}
+                title={isCollapsed ? t("preview.expandSection") : t("preview.collapseSection")}
+                aria-label={isCollapsed ? t("preview.expandSection") : t("preview.collapseSection")}
+              >
+                <svg
+                  width="13"
+                  height="13"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <polyline points={isCollapsed ? "9 18 15 12 9 6" : "6 9 12 15 18 9"} />
+                </svg>
+              </button>
+            )}
+            <span dangerouslySetInnerHTML={{ __html: b.html }} />
+            {isCollapsed && (
+              <button
+                type="button"
+                className="cm-md-fold-placeholder"
+                data-preview-ui="true"
+                onClick={() => toggleHeading(b.line)}
+                title={t("preview.clickExpandSection")}
+              >
+                ···
+              </button>
+            )}
+          </Tag>
+        );
+
+        if (isCollapsed) {
+          hiddenUnderLevel = b.headingLevel;
+        }
+      } else {
+        if (hiddenUnderLevel !== null) continue;
+        if (b.mermaidCode !== undefined) {
+          rendered.push(
+            <PreviewMermaidBlock
+              key={b.id}
+              code={b.mermaidCode}
+              line={b.line}
+              onOpenMermaid={onOpenMermaid}
+            />
+          );
+        } else if (b.querySource !== undefined) {
+          rendered.push(
+            <PreviewQueryBlock
+              key={b.id}
+              source={b.querySource}
+              line={b.line}
+              notes={notes}
+              onFollowLink={onFollowLink}
+              onClickTag={onClickTag}
+            />
+          );
+        } else if (b.transclusion !== undefined) {
+          rendered.push(
+            <PreviewTransclusionBlock
+              key={b.id}
+              rawTarget={b.transclusion.rawTarget}
+              pipeAlias={b.transclusion.pipeAlias}
+              line={b.line}
+              existingKeys={existingKeys}
+              assets={assets}
+              notePath={notePath}
+              onLoadTransclusion={onLoadTransclusion}
+              onFollowLink={onFollowLink}
+            />
+          );
+        } else {
+          rendered.push(
+            <div key={b.id} dangerouslySetInnerHTML={{ __html: b.html }} />
+          );
+        }
+      }
+    }
+
+    const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+      const el = containerRef.current;
+      if (!el) return;
+      const target = e.target as HTMLElement | null;
+      if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      if (e.key === "ArrowDown" || e.key === "j") {
+        e.preventDefault();
+        el.scrollBy({ top: 72, behavior: "smooth" });
+      } else if (e.key === "ArrowUp" || e.key === "k") {
+        e.preventDefault();
+        el.scrollBy({ top: -72, behavior: "smooth" });
+      } else if (e.key === "PageDown" || (e.key === " " && !e.shiftKey)) {
+        e.preventDefault();
+        el.scrollBy({ top: el.clientHeight * 0.8, behavior: "smooth" });
+      } else if (e.key === "PageUp" || (e.key === " " && e.shiftKey)) {
+        e.preventDefault();
+        el.scrollBy({ top: -el.clientHeight * 0.8, behavior: "smooth" });
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        el.scrollTo({ top: 0, behavior: "smooth" });
+      } else if (e.key === "End") {
+        e.preventDefault();
+        el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+      } else if (e.key === "]" || e.key === "[") {
+        e.preventDefault();
+        const headingsEls = Array.from(el.querySelectorAll<HTMLElement>(".preview-heading"));
+        if (headingsEls.length === 0) return;
+        const curTop = el.scrollTop + 28;
+        if (e.key === "]") {
+          const next = headingsEls.find((h) => h.offsetTop > curTop + 4);
+          if (next) next.scrollIntoView({ behavior: "smooth", block: "start" });
+        } else {
+          const prevs = headingsEls.filter((h) => h.offsetTop < curTop - 24);
+          const prev = prevs[prevs.length - 1];
+          if (prev) prev.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      }
+    };
+
+    const handleMouseOver = (e: React.MouseEvent<HTMLDivElement>) => {
+      if (!onHoverWikilink) return;
+      const target = e.target as HTMLElement | null;
+      const wikiEl = target?.closest("[data-wikilink]") as HTMLElement | null;
+      if (wikiEl) {
+        const targetName = wikiEl.getAttribute("data-wikilink");
+        if (targetName) {
+          onHoverWikilink(targetName, wikiEl.getBoundingClientRect(), e.metaKey || e.ctrlKey);
+        }
+      }
+    };
+
+    const handleMouseOut = (e: React.MouseEvent<HTMLDivElement>) => {
+      if (!onLeaveWikilink) return;
+      const target = e.target as HTMLElement | null;
+      const wikiEl = target?.closest("[data-wikilink]") as HTMLElement | null;
+      if (wikiEl) {
+        const related = e.relatedTarget as HTMLElement | null;
+        if (!related || !wikiEl.contains(related)) {
+          onLeaveWikilink();
+        }
+      }
+    };
+
+    const handleCopy = (e: React.ClipboardEvent<HTMLDivElement>) => {
+      const container = containerRef.current;
+      if (!container || !e.clipboardData) return;
+      const target = e.target as HTMLElement | null;
+      if (target && ["INPUT", "TEXTAREA"].includes(target.tagName)) return;
+
+      const selection = window.getSelection();
+      if (!selection || selection.isCollapsed || selection.rangeCount === 0) return;
+
+      const wrapper = document.createElement("div");
+      let hasSelectionInPreview = false;
+      for (let i = 0; i < selection.rangeCount; i++) {
+        const range = selection.getRangeAt(i);
+        if (
+          container.contains(range.commonAncestorContainer) ||
+          range.intersectsNode(container)
+        ) {
+          hasSelectionInPreview = true;
+          wrapper.appendChild(range.cloneContents());
+        }
+      }
+      if (!hasSelectionInPreview) return;
+
+      const { html, text } = buildCleanPreviewClipboardData(wrapper);
+      e.clipboardData.setData("text/html", html);
+      e.clipboardData.setData("text/plain", text);
+      e.preventDefault();
+    };
+
+    return (
+      <div
+        ref={containerRef}
+        tabIndex={0}
+        className="preview-readonly"
+        onClick={handleClick}
+        onChange={handleChange}
+        onCopy={handleCopy}
+        onKeyDown={handleKeyDown}
+        onMouseOver={handleMouseOver}
+        onMouseOut={handleMouseOut}
+      >
+        <div className="preview-inner">{rendered}</div>
+      </div>
+    );
+  }
+));

@@ -1,0 +1,193 @@
+export interface FileNode {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  children: FileNode[];
+}
+
+export interface NoteMeta {
+  path: string;
+  name: string;
+  folder: string;
+  outgoing_links: string[];
+  tags: string[];
+  word_count: number;
+  frontmatter?: Record<string, string[]>;
+}
+
+export interface BacklinkItem {
+  source_path: string;
+  source_name: string;
+  line: number;
+  snippet: string;
+}
+
+export interface HeadingItem {
+  level: number;
+  text: string;
+  line: number;
+}
+
+export interface GraphNode {
+  id: string;
+  label: string;
+  exists: boolean;
+  link_count: number;
+  tags: string[];
+}
+
+export interface GraphEdge {
+  source: string;
+  target: string;
+}
+
+export interface VaultIndex {
+  notes: NoteMeta[];
+  backlinks: Record<string, BacklinkItem[]>;
+  tags: Record<string, string[]>;
+  graph_nodes: GraphNode[];
+  graph_edges: GraphEdge[];
+  assets: Record<string, string>;
+}
+
+export interface SearchMatch {
+  path: string;
+  name: string;
+  line: number;
+  snippet: string;
+}
+
+export type EditorMode = "live" | "raw" | "preview";
+export type ThemeMode =
+  | "dark"
+  | "oled"
+  | "nord"
+  | "catppuccin"
+  | "dracula"
+  | "solarized-dark"
+  | "light"
+  | "sepia";
+export type EditorFontFamily = "sans" | "serif" | "mono";
+export type FocusZone = "sidebar" | "editor" | "right";
+
+export interface CloudProviderInfo {
+  id: string;
+  kind: string;
+  name: string;
+  root_path: string;
+  available: boolean;
+  is_active: boolean;
+  suggested_vault_path: string;
+  existing_vaults: string[];
+}
+
+export interface ActiveCloudStatus {
+  is_cloud: boolean;
+  provider_kind: string;
+  provider_name: string;
+  root_path: string | null;
+  evicted_icloud_count: number;
+}
+
+export interface GitFileChange {
+  status: string;
+  path: string;
+}
+
+export interface GitCommitInfo {
+  hash: string;
+  message: string;
+  date: string;
+}
+
+export interface GitStatus {
+  git_available: boolean;
+  git_version: string | null;
+  is_repo: boolean;
+  branch: string;
+  remote_url: string | null;
+  provider: string;
+  has_remote: boolean;
+  changed_files: GitFileChange[];
+  ahead: number;
+  behind: number;
+  local_author_name: string | null;
+  local_author_email: string | null;
+  local_signing_key: string | null;
+  recent_commits: GitCommitInfo[];
+}
+
+export interface GitSyncResult {
+  committed: boolean;
+  pushed: boolean;
+  pulled: boolean;
+  commit_hash: string | null;
+  summary: string;
+}
+
+export interface RemoteRepoItem {
+  name: string;
+  full_name: string;
+  url: string;
+  is_private: boolean;
+}
+
+export interface GitAccountInfo {
+  username: string;
+  host: string;
+  active: boolean;
+  protocol: string | null;
+}
+
+export interface GitProviderAuth {
+  provider: string;
+  cli_installed: boolean;
+  authenticated: boolean;
+  username: string | null;
+  protocol: string | null;
+  author_name: string | null;
+  author_email: string | null;
+  signing_keys: string[];
+  suggested_signing_key: string | null;
+  accounts: GitAccountInfo[];
+  repos: RemoteRepoItem[];
+}
+
+export interface GitSyncProfile {
+  provider: string;
+  username: string;
+  host: string;
+  authorName: string;
+  authorEmail: string;
+  signingKey?: string;
+}
+
+export interface GitSyncLogEntry {
+  id: string;
+  timestamp: string;
+  action: "push" | "pull" | "commit" | "auto" | "create";
+  status: "ok" | "error";
+  summary: string;
+  commitHash?: string | null;
+  author?: string | null;
+}
+
+export type GitAutoSyncSchedule = "off" | "interval" | "daily" | "weekly";
+
+export interface CloudSyncConfig {
+  cloudSafeMode: boolean;
+  cloudAutoSaveMs: number;
+  watchExternalChanges: boolean;
+}
+
+export interface GitSyncConfig {
+  schedule: GitAutoSyncSchedule;
+  intervalMinutes: number;
+  dailyTime: string; // "HH:MM"
+  weeklyDay: number; // 0 (Sun) .. 6 (Sat)
+  weeklyTime: string; // "HH:MM"
+  pullBeforePush: boolean;
+  commitTemplate: string;
+  defaultBranch: string;
+  profile: GitSyncProfile | null;
+}
