@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Command, FileCode2, FilePlus, FileText, Search } from "lucide-react";
+import { Clock, Command, FileCode2, FilePlus, FileText, Replace, Search, Star } from "lucide-react";
 import { fuzzyFilter } from "../lib/fuzzy";
 import { t, useLanguage } from "../i18n";
-import type { NoteMeta, SearchMatch } from "../types";
+import type { NoteMeta, ReplaceResult, SearchMatch, SearchOptions } from "../types";
 
 export interface PaletteCommand {
   id: string;
@@ -22,10 +22,14 @@ export type ModalKind =
 interface QuickModalProps {
   kind: ModalKind;
   notes: NoteMeta[];
+  allTags?: string[];
+  bookmarks?: string[];
+  recentNotes?: string[];
   templateNotes?: NoteMeta[];
   templatesFolder?: string;
   commands: PaletteCommand[];
-  onSearchVault: (query: string) => Promise<SearchMatch[]>;
+  onSearchVault: (options: SearchOptions) => Promise<SearchMatch[]>;
+  onReplaceInVault?: (options: SearchOptions, replacement: string) => Promise<ReplaceResult>;
   onSelectNote: (relPath: string, line?: number) => void;
   onCreateNoteByName: (name: string) => void;
   onSelectTemplate?: (templateNote: NoteMeta, mode: "insert" | "new") => void;
@@ -35,10 +39,14 @@ interface QuickModalProps {
 export function QuickModal({
   kind,
   notes,
+  allTags = [],
+  bookmarks = [],
+  recentNotes = [],
   templateNotes = [],
   templatesFolder = "99 - Templates",
   commands,
   onSearchVault,
+  onReplaceInVault,
   onSelectNote,
   onCreateNoteByName,
   onSelectTemplate,
@@ -48,14 +56,34 @@ export function QuickModal({
   const [query, setQuery] = useState("");
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [searchResults, setSearchResults] = useState<SearchMatch[]>([]);
+  const [searchError, setSearchError] = useState<string | null>(null);
   const [isSearching, setIsSearching] = useState(false);
+  const [useRegex, setUseRegex] = useState(false);
+  const [caseSensitive, setCaseSensitive] = useState(false);
+  const [folderFilter, setFolderFilter] = useState("");
+  const [tagFilter, setTagFilter] = useState("");
+  const [showReplace, setShowReplace] = useState(false);
+  const [replaceText, setReplaceText] = useState("");
+  const [confirmReplace, setConfirmReplace] = useState(false);
+  const [replaceStatus, setReplaceStatus] = useState<string | null>(null);
   const resultsRef = useRef<HTMLDivElement | null>(null);
+
+  const folders = useMemo(() => {
+    const set = new Set<string>();
+    for (const n of notes) {
+      if (n.folder) set.add(n.folder);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [notes]);
 
   useEffect(() => {
     setQuery("");
     setSelectedIdx(0);
     setSearchResults([]);
+    setSearchError(null);
     setIsSearching(false);
+    setConfirmReplace(false);
+    setReplaceStatus(null);
   }, [kind]);
 
   useEffect(() => {
@@ -69,15 +97,25 @@ export function QuickModal({
   useEffect(() => {
     if (kind !== "search") return;
     const trimmed = query.trim();
+    setConfirmReplace(false);
+    setReplaceStatus(null);
     if (!trimmed) {
       setSearchResults([]);
+      setSearchError(null);
       setIsSearching(false);
       return;
     }
     let active = true;
     setIsSearching(true);
+    setSearchError(null);
     const timer = setTimeout(() => {
-      onSearchVault(trimmed)
+      onSearchVault({
+        query: trimmed,
+        regex: useRegex,
+        case_sensitive: caseSensitive,
+        folder: folderFilter || null,
+        tag: tagFilter || null,
+      })
         .then((res) => {
           if (active) {
             setSearchResults(res);
@@ -85,9 +123,10 @@ export function QuickModal({
             setIsSearching(false);
           }
         })
-        .catch(() => {
+        .catch((err) => {
           if (active) {
             setSearchResults([]);
+            setSearchError(String(err));
             setIsSearching(false);
           }
         });
@@ -96,15 +135,42 @@ export function QuickModal({
       active = false;
       clearTimeout(timer);
     };
-  }, [kind, query, onSearchVault]);
+  }, [kind, query, useRegex, caseSensitive, folderFilter, tagFilter, onSearchVault]);
+
+  const bookmarkSet = useMemo(() => new Set(bookmarks), [bookmarks]);
+  const recentSet = useMemo(() => new Set(recentNotes), [recentNotes]);
 
   const switcherItems = useMemo(() => {
     if (kind !== "switcher") return [];
-    const filtered = fuzzyFilter(notes, query, (n) => `${n.name} ${n.folder}`).map(
+    const trimmed = query.trim();
+    if (!trimmed) {
+      // Empty state: prioritize Bookmarks, then Recent Notes, then remaining notes
+      const byPath = new Map(notes.map((n) => [n.path, n]));
+      const ordered: NoteMeta[] = [];
+      const seen = new Set<string>();
+      for (const p of bookmarks) {
+        const hit = byPath.get(p);
+        if (hit && !seen.has(hit.path)) {
+          ordered.push(hit);
+          seen.add(hit.path);
+        }
+      }
+      for (const p of recentNotes) {
+        const hit = byPath.get(p);
+        if (hit && !seen.has(hit.path)) {
+          ordered.push(hit);
+          seen.add(hit.path);
+        }
+      }
+      for (const n of notes) {
+        if (!seen.has(n.path)) ordered.push(n);
+      }
+      return ordered;
+    }
+    return fuzzyFilter(notes, query, (n) => `${n.name} ${n.folder}`).map(
       (r) => r.item
     );
-    return filtered;
-  }, [kind, notes, query]);
+  }, [kind, notes, query, bookmarks, recentNotes]);
 
   const commandItems = useMemo(() => {
     if (kind !== "commands") return [];
@@ -205,6 +271,7 @@ export function QuickModal({
           )}
           <input
             autoFocus
+            className="quick-input"
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);
@@ -213,24 +280,176 @@ export function QuickModal({
             onKeyDown={handleKeyDown}
             placeholder={placeholderText}
           />
+          {kind === "search" && (
+            <div className="quick-search-toggles">
+              <button
+                type="button"
+                className={`quick-toggle-btn ${caseSensitive ? "active" : ""}`}
+                onClick={() => setCaseSensitive((v) => !v)}
+                title={t("search.caseSensitive")}
+              >
+                Aa
+              </button>
+              <button
+                type="button"
+                className={`quick-toggle-btn ${useRegex ? "active" : ""}`}
+                onClick={() => setUseRegex((v) => !v)}
+                title={t("search.regex")}
+              >
+                .*
+              </button>
+              {onReplaceInVault && (
+                <button
+                  type="button"
+                  className={`quick-toggle-btn ${showReplace ? "active" : ""}`}
+                  onClick={() => setShowReplace((v) => !v)}
+                  title={t("search.toggleReplace")}
+                >
+                  <Replace size={12} />
+                </button>
+              )}
+            </div>
+          )}
           <kbd className="kbd-hint">ESC</kbd>
         </div>
+
+        {kind === "search" && (
+          <div className="quick-search-bar">
+            <select
+              className="dataview-select quick-filter-select"
+              value={folderFilter}
+              onChange={(e) => setFolderFilter(e.target.value)}
+              aria-label={t("dataview.filterFolder")}
+            >
+              <option value="">{t("dataview.allFolders")}</option>
+              {folders.map((f) => (
+                <option key={f} value={f}>
+                  {f}
+                </option>
+              ))}
+            </select>
+            <select
+              className="dataview-select quick-filter-select"
+              value={tagFilter}
+              onChange={(e) => setTagFilter(e.target.value)}
+              aria-label={t("dataview.filterTag")}
+            >
+              <option value="">{t("dataview.allTags")}</option>
+              {allTags.map((tg) => (
+                <option key={tg} value={tg}>
+                  #{tg}
+                </option>
+              ))}
+            </select>
+            {trimmedQuery && !isSearching && !searchError && (
+              <span className="quick-match-count">
+                {t("search.matchCount", { count: searchResults.length })}
+              </span>
+            )}
+          </div>
+        )}
+
+        {kind === "search" && showReplace && onReplaceInVault && (
+          <div className="quick-replace-row">
+            <input
+              type="text"
+              className="quick-replace-input"
+              value={replaceText}
+              onChange={(e) => {
+                setReplaceText(e.target.value);
+                setConfirmReplace(false);
+              }}
+              placeholder={t("search.replacePlaceholder")}
+            />
+            {!confirmReplace ? (
+              <button
+                type="button"
+                className="btn-secondary history-confirm-btn"
+                disabled={!trimmedQuery || searchResults.length === 0}
+                onClick={() => setConfirmReplace(true)}
+              >
+                {t("search.replaceAll")}
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="btn-danger history-confirm-btn"
+                  onClick={async () => {
+                    try {
+                      const res = await onReplaceInVault(
+                        {
+                          query: trimmedQuery,
+                          regex: useRegex,
+                          case_sensitive: caseSensitive,
+                          folder: folderFilter || null,
+                          tag: tagFilter || null,
+                        },
+                        replaceText
+                      );
+                      setConfirmReplace(false);
+                      setReplaceStatus(
+                        t("search.replacedSummary", {
+                          count: res.replacements,
+                          files: res.files_updated,
+                        })
+                      );
+                      const refreshed = await onSearchVault({
+                        query: trimmedQuery,
+                        regex: useRegex,
+                        case_sensitive: caseSensitive,
+                        folder: folderFilter || null,
+                        tag: tagFilter || null,
+                      });
+                      setSearchResults(refreshed);
+                    } catch (err) {
+                      setSearchError(String(err));
+                    }
+                  }}
+                >
+                  {t("search.confirmReplace")}
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary history-confirm-btn"
+                  onClick={() => setConfirmReplace(false)}
+                >
+                  {t("app.dialog.cancel")}
+                </button>
+              </>
+            )}
+          </div>
+        )}
+
+        {kind === "search" && replaceStatus && (
+          <div className="quick-replace-status">{replaceStatus}</div>
+        )}
 
         <div className="quick-results" ref={resultsRef}>
           {kind === "switcher" && (
             <>
-              {switcherItems.map((note, idx) => (
-                <button
-                  key={note.path}
-                  className={`quick-row ${idx === selectedIdx ? "active" : ""}`}
-                  onMouseEnter={() => setSelectedIdx(idx)}
-                  onClick={() => executeIndex(idx)}
-                >
-                  <FileText size={14} />
-                  <span className="quick-title truncate">{note.name}</span>
-                  {note.folder && <span className="quick-meta">{note.folder}</span>}
-                </button>
-              ))}
+              {switcherItems.map((note, idx) => {
+                const isBm = bookmarkSet.has(note.path);
+                const isRec = !isBm && recentSet.has(note.path);
+                return (
+                  <button
+                    key={note.path}
+                    className={`quick-row ${idx === selectedIdx ? "active" : ""}`}
+                    onMouseEnter={() => setSelectedIdx(idx)}
+                    onClick={() => executeIndex(idx)}
+                  >
+                    {isBm ? (
+                      <Star size={14} className="bookmark-star-filled" />
+                    ) : isRec && !trimmedQuery ? (
+                      <Clock size={14} className="muted-icon" />
+                    ) : (
+                      <FileText size={14} />
+                    )}
+                    <span className="quick-title truncate">{note.name}</span>
+                    {note.folder && <span className="quick-meta">{note.folder}</span>}
+                  </button>
+                );
+              })}
               {canCreateNew && (
                 <button
                   className={`quick-row ${selectedIdx === switcherItems.length ? "active" : ""}`}
@@ -286,7 +505,12 @@ export function QuickModal({
 
           {kind === "search" && (
             <>
-              {trimmedQuery && !isSearching && searchResults.length === 0 && (
+              {searchError && (
+                <div className="empty-hint" style={{ padding: "14px 12px", color: "var(--danger)" }}>
+                  {searchError}
+                </div>
+              )}
+              {trimmedQuery && !isSearching && !searchError && searchResults.length === 0 && (
                 <div className="empty-hint" style={{ padding: "14px 12px" }}>
                   {t("quick.noResults", { query: trimmedQuery })}
                 </div>

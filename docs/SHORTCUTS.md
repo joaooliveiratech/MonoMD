@@ -8,9 +8,9 @@ All workspace and editor shortcuts in MonoMD can be customized under **Settings 
 
 | Action | Default Shortcut (macOS) |
 | :--- | :--- |
-| Quick Switcher (open or create note) | `⌘P` |
+| Quick Switcher (Bookmarks, Recents & Create) | `⌘P` |
 | Command Palette | `⌘K` |
-| Global Vault Search | `⌘⇧F` |
+| Global Vault Search & Replace (Regex / Case) | `⌘⇧F` |
 | Properties / Notes Table (Dataview) | `⌘⇧P` |
 | Toggle Focus / Typewriter Mode | `⌘⇧Y` |
 | Toggle Zen Mode | `⌘⇧Z` |
@@ -33,6 +33,12 @@ All workspace and editor shortcuts in MonoMD can be customized under **Settings 
 | Open Vault… | `⌘O` |
 | Settings | `⌘,` |
 
+### Command Palette Power Actions (`⌘K`)
+- **Open Vault Tasks Aggregator** — Global checklist view with direct toggle
+- **Open Note Version History (Git)** — Per-note commit diffs & 1-click restore
+- **Manage Orphan Attachments** — Find and move unreferenced images to Trash
+- **Export as Standalone HTML / PDF / Clean Markdown**
+
 ---
 
 ## Formatting & Markdown Insertion
@@ -52,7 +58,7 @@ All workspace and editor shortcuts in MonoMD can be customized under **Settings 
 
 ---
 
-## Multi-Cursor & Line Editing
+## Multi-Cursor, Line Editing & Modal Keymaps
 
 | Action | Default Shortcut |
 | :--- | :--- |
@@ -62,8 +68,14 @@ All workspace and editor shortcuts in MonoMD can be customized under **Settings 
 | Delete Line | `⌘⇧K` |
 | Move Line Up / Down | `⌥↑` / `⌥↓` |
 | Copy Line Up / Down | `⇧⌥↑` / `⇧⌥↓` |
-| Follow Wikilink Under Cursor | `⌘↵` |
+| Follow Wikilink / Block Ref (`#^id`) Under Cursor | `⌘↵` |
 | Focus Floating Selection Toolbar | `⌘.` |
+
+### Optional Vim & Emacs Modes
+Under **Settings → Editor → Editor Keybindings Mode**:
+- **Default:** Standard macOS / CodeMirror 6 bindings.
+- **Vim:** Full modal Vim emulation powered by `@replit/codemirror-vim` (loaded on demand).
+- **Emacs:** Essential Emacs cursor & kill bindings (`Ctrl-A/E/F/B/N/P/D/K/V/G`, `Alt-F/B/D/V`).
 
 ---
 
@@ -79,8 +91,8 @@ Type `/` at the start of any line in Live or Raw mode:
 | `/callout` | Callout block (`> [!NOTE]`) |
 | `/code` | Fenced code block |
 | `/mermaid` | Offline Mermaid flowchart template |
-| `/table` | Markdown table |
+| `/table` | Inline-editable Markdown table |
 | `/hr` | Horizontal divider (`---`) |
 | `/link` | Wikilink (`[[]]`) |
-| `/embed` | Note transclusion (`![[]]`) |
+| `/embed` | Note / section / block transclusion (`![[]]`) |
 | `/query` | Interactive Dataview `query` table block |

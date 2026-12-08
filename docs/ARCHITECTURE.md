@@ -1,6 +1,6 @@
 # MonoMD — Architecture
 
-MonoMD is built on **Tauri 2 (Rust)** for native desktop performance and sandboxed filesystem access, paired with **React 19**, **TypeScript**, and **CodeMirror 6** for a responsive, extensible Markdown editing experience.
+MonoMD is built on **Tauri 2 (Rust)** for native desktop performance and sandboxed filesystem access, paired with **React 19**, **TypeScript**, and **CodeMirror 6** for a fast, extensible, 100% offline Markdown editing experience.
 
 ---
 
@@ -8,55 +8,69 @@ MonoMD is built on **Tauri 2 (Rust)** for native desktop performance and sandbox
 
 ```text
 MonoMD/
-├── src/                        # React 19 + TypeScript frontend
-│   ├── App.tsx                 # Workspace shell, tabs, split view, shortcuts, export & state persistence
-│   ├── styles.css              # Design tokens, 8 themes, 7 accents, focus mode, transclusion & dataview UI
-│   ├── types.ts                # TypeScript interfaces mirroring Rust IPC structs
+├── src/                           # React 19 + TypeScript frontend
+│   ├── App.tsx                    # Workspace shell, tabs, split view + sync scroll, shortcuts, persistence
+│   ├── styles.css                 # Modular stylesheet entry point
+│   ├── styles/
+│   │   ├── tokens.css             # Design scale tokens, 8 themes, 7 accents, scrollbars
+│   │   ├── layout.css             # Topbar, tabs, docks, bookmarks, breadcrumbs, empty state, vault switcher
+│   │   ├── editor.css             # CodeMirror 6, Live Preview, interactive frontmatter/tables, KaTeX, footnotes
+│   │   ├── modals.css             # QuickModal, PropertiesTable, Tasks, NoteHistory, Orphans, Calendar, Graph
+│   │   └── sync.css               # Cloud/Git Sync UI, motion, contrast & accessible focus rings
+│   ├── types.ts                   # TypeScript interfaces mirroring Rust IPC structs
 │   ├── components/
-│   │   ├── DockPanel.tsx       # Left/right configurable docks (Files, Tags, Backlinks, Outline, Graph)
-│   │   ├── GraphView.tsx       # Force-directed HTML5 Canvas knowledge graph
-│   │   ├── PropertiesTableModal.tsx # Interactive Dataview / Properties table modal
-│   │   ├── QuickModal.tsx      # Quick Switcher, Command Palette, Global Search, Template Picker
-│   │   ├── SettingsModal.tsx   # Appearance, typography, folders, layout, shortcuts, cloud & git sync
-│   │   ├── SyncSettingsTabs.tsx# Cloud Vault & Git Sync configuration panels
-│   │   ├── GitCommitModal.tsx  # Commit, push, pull & sync history modal
-│   │   └── WikilinkHoverPreview.tsx # Hover preview popover for [[wikilinks]]
+│   │   ├── DockPanel.tsx          # Configurable docks, Quick Vault Switcher, DnD tree, Bookmarks, Unlinked Mentions
+│   │   ├── GraphView.tsx          # Spatial-hashed O(N) Canvas graph with ambient motion, magnetism & edge pulses
+│   │   ├── QuickModal.tsx         # Quick Switcher (Bookmarks/Recents), Command Palette, Regex Search & Replace
+│   │   ├── PropertiesTableModal.tsx # Multi-filter Dataview table with column picker & keyboard navigation
+│   │   ├── TasksModal.tsx         # Global vault tasks aggregator with direct 1-click checkbox toggle
+│   │   ├── DailyCalendarPopover.tsx # Monthly mini-calendar popover for Daily Notes
+│   │   ├── NoteHistoryModal.tsx   # Per-note Git commit history, visual diff & 1-click restore
+│   │   ├── OrphanAttachmentsModal.tsx # Unreferenced vault asset manager with OS Trash cleanup
+│   │   ├── SettingsModal.tsx      # Appearance, typography, editor keymap (Default/Vim/Emacs), folders, shortcuts
+│   │   ├── SyncSettingsTabs.tsx   # Cloud Vault & Git Sync configuration panels
+│   │   ├── GitCommitModal.tsx     # Commit, push, pull & sync history modal
+│   │   └── WikilinkHoverPreview.tsx # Rich Markdown hover preview popover for [[wikilinks]]
 │   ├── editor/
-│   │   ├── MarkdownEditor.tsx  # CodeMirror 6 wrapper, multi-cursor, selection toolbar, image paste
-│   │   ├── MarkdownPreview.tsx # Read-only rendered view (Mermaid, Transclusion, Query blocks)
-│   │   ├── livePreview.ts      # Incremental Live Preview decorations, widgets, folding, autocomplete
-│   │   ├── focusMode.ts        # Focus / Typewriter centering, paragraph dimming, reading time
-│   │   ├── codeUtils.ts        # Offline syntax highlighting & code formatting helpers
-│   │   ├── mermaidRenderer.ts  # Offline Mermaid diagram-to-SVG renderer
-│   │   └── previewCopy.ts      # Clean rich-text & plain-text copy helpers
+│   │   ├── MarkdownEditor.tsx     # CodeMirror 6 wrapper, dynamic Vim/Emacs compartment, scroll sync, multi-cursor
+│   │   ├── MarkdownPreview.tsx    # Memoized read-only view (KaTeX, Mermaid, Transclusion, Query, Footnotes)
+│   │   ├── livePreview.ts         # Single-pass block & inline Live Preview, interactive frontmatter & tables
+│   │   ├── keybindingModes.ts     # Lazy-loaded Vim (@replit/codemirror-vim) & native Emacs keymaps
+│   │   ├── mathRenderer.ts        # 100% offline cached KaTeX renderer
+│   │   ├── focusMode.ts           # Focus / Typewriter centering, paragraph dimming, reading time
+│   │   ├── codeUtils.ts           # Offline syntax highlighting & code formatting helpers
+│   │   ├── mermaidRenderer.ts     # Lazy-loaded offline Mermaid diagram-to-SVG renderer
+│   │   └── previewCopy.ts         # Clean rich-text & plain-text copy helpers
 │   ├── lib/
-│   │   ├── dataview.ts         # Query block parser & VaultIndex filter/sort execution engine
-│   │   ├── transclusion.ts     # Note/section extraction & safe inline Markdown rendering
-│   │   ├── exportNote.ts       # Offline standalone HTML, native Print-to-PDF, and Clean Markdown export
-│   │   ├── vaultApi.ts         # Typed Tauri invoke() IPC bridge
-│   │   ├── settings.ts         # Settings schema, themes, shortcuts, workspace persistence
-│   │   ├── tabs.ts             # Tab ordering, pinning & close logic
-│   │   ├── templates.ts        # Daily note paths & {{variable}} expansion
-│   │   ├── fuzzy.ts            # Fuzzy matcher for switcher, commands, and templates
-│   │   └── vaultAssets.ts      # vault-asset:// URI resolution for local images
-│   └── i18n/                   # Bilingual EN / PT-BR localization dictionaries & parity tests
+│   │   ├── frontmatter.ts         # Typed YAML frontmatter inference & safe serializer
+│   │   ├── dataview.ts            # Query block parser & VaultIndex filter/sort execution engine
+│   │   ├── transclusion.ts        # Note, heading (#Heading) & block (#^id) extraction & rendering
+│   │   ├── exportNote.ts          # Lazy-loaded standalone HTML, Print-to-PDF & Clean Markdown export
+│   │   ├── vaultApi.ts            # Typed Tauri invoke() IPC bridge
+│   │   ├── settings.ts            # Settings schema, themes, shortcuts, workspace persistence
+│   │   ├── tabs.ts                # Tab ordering, pinning & close logic
+│   │   ├── templates.ts           # Daily note paths & {{variable}} expansion
+│   │   ├── fuzzy.ts               # Fuzzy matcher for switcher, commands, and templates
+│   │   └── vaultAssets.ts         # vault-asset:// URI resolution for local images
+│   └── i18n/                      # Bilingual EN / PT-BR localization dictionaries & parity tests
 │
-└── src-tauri/                  # Rust + Tauri 2 backend
+└── src-tauri/                     # Rust + Tauri 2 backend (release LTO + strip)
     └── src/
-        ├── lib.rs              # Tauri IPC commands, native menu, vault-asset:// URI protocol, export I/O
-        ├── vault.rs            # Sandboxed filesystem I/O, path traversal guards, atomic writes, attachments
-        ├── indexer.rs          # Vault walker, frontmatter/wikilink/tag/heading parser, backlinks & graph
-        ├── cloud.rs            # Cloud drive detection & safe vault migration
-        └── git_sync.rs         # Local/remote Git orchestration & provider CLI detection
+        ├── lib.rs                 # Tauri IPC commands, VaultIndexState (RwLock), async ETag vault-asset://
+        ├── vault.rs               # Sandboxed filesystem I/O, safe_resolve, atomic writes, OS Trash deletion
+        ├── indexer.rs             # In-RAM VaultCache, incremental upsert/remove, RAM search/replace, tasks, mentions, orphans
+        ├── cloud.rs               # Fast active cloud root matcher & safe cloud vault migration
+        └── git_sync.rs            # Porcelain-v2 Git status, local config batching, per-note history/diff/restore
 ```
 
 ---
 
-## Core Engineering Invariants
+## Core Engineering & Performance Invariants
 
-1. **Zero Telemetry & 100% Offline:** No analytics, remote fonts, CDN scripts, or outbound telemetry calls. Mermaid diagrams, syntax highlighting, Dataview queries, transclusions, and HTML/PDF exports execute completely locally.
-2. **Vault Sandboxing (`vault::safe_resolve`):** Every vault-relative path passed from the frontend is canonicalized and verified to remain strictly inside the active vault root, rejecting `..` traversal, absolute paths, and symlink escapes.
-3. **Custom `vault-asset://` Protocol:** Local vault images are served directly from Rust with strict extension allow-listing (`png`, `jpg`, `jpeg`, `gif`, `webp`, `svg`, `avif`, `bmp`, `ico`), never exposing arbitrary filesystem paths to the WebView.
-4. **Atomic Persistence:** Both Markdown notes and application state (`state.json.tmp` → `state.json`) use atomic write-and-rename semantics to prevent partial writes or corruption during cloud sync.
-5. **Incremental Editor Performance:** CodeMirror 6 Live Preview caches block descriptors (`blockLivePreviewField`) so cursor movement never re-scans the document, and Focus Mode decorates only `view.visibleRanges`.
-6. **Bilingual Parity:** Automated Vitest tests (`src/i18n/index.test.ts`) enforce 100% key parity between English (`en`) and Brazilian Portuguese (`pt`) dictionaries.
+1. **Zero Telemetry & 100% Offline:** No analytics, remote fonts, CDN scripts, or outbound telemetry calls. KaTeX math, Mermaid diagrams, syntax highlighting, Dataview queries, transclusions, and HTML/PDF exports execute completely locally.
+2. **In-RAM `VaultCache` (`RwLock<Option<VaultCache>>`):** Note saves, creations, deletions, task toggles, and mention linkings update the cached index incrementally in RAM without full-disk re-walks. Global search, regex search, unlinked mentions, task aggregation, and orphan detection run directly in RAM (`< 1 ms`).
+3. **Vault Sandboxing (`vault::safe_resolve`):** Every vault-relative path passed from the frontend is canonicalized and verified to remain strictly inside the active vault root, rejecting `..` traversal, absolute paths, and symlink escapes.
+4. **Async `vault-asset://` Protocol with ETag Validation:** Local vault images are served asynchronously via `register_asynchronous_uri_scheme_protocol` + `spawn_blocking` with strict image extension allow-listing and `ETag` / `304 Not Modified` validation so overwritten images never serve stale cache.
+5. **Safe Deletion & Atomic Persistence:** Notes and application state (`state.json.tmp` → `state.json`) use atomic write-and-rename semantics. Deleting notes, folders, or orphan attachments moves them to macOS Trash via Finder (`osascript`) with safe fallback.
+6. **CodeMirror 6 & React Performance:** Single-pass document structure & block parsing in `livePreview.ts`, `eq()` on all widgets, ref-stabilized IPC callbacks, `React.memo` on preview blocks, `React.lazy` on heavy modals/views, and Vite `manualChunks`.
+7. **Bilingual Parity & Theme Contrast:** Automated Vitest suites enforce 100% EN/PT-BR key parity (`src/i18n/index.test.ts`) and WCAG contrast ratios across all 8 themes (`src/lib/themeContrast.test.ts`).

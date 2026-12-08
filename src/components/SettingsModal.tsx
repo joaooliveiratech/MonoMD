@@ -411,7 +411,13 @@ export function SettingsModal({
 
   return (
     <div className="modal-backdrop settings-backdrop" onMouseDown={onClose}>
-      <div className="settings-modal" onMouseDown={(e) => e.stopPropagation()}>
+      <div
+        className="settings-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t("app.status.config")}
+        onMouseDown={(e) => e.stopPropagation()}
+      >
         <div className="settings-sidebar">
           <div className="settings-brand">MonoMD</div>
 
@@ -1273,6 +1279,26 @@ export function SettingsModal({
                         onClick={() => onChange((p) => ({ ...p, defaultMode: m }))}
                       >
                         {m === "live" ? "Live" : m === "raw" ? "Raw" : "Preview"}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-title">{t("settings.keymapMode.title")}</div>
+                    <div className="setting-sub">
+                      {t("settings.keymapMode.sub")}
+                    </div>
+                  </div>
+                  <div className="segmented-inline">
+                    {(["default", "vim", "emacs"] as const).map((km) => (
+                      <button
+                        key={km}
+                        className={(settings.editorKeymap || "default") === km ? "active" : ""}
+                        onClick={() => onChange((p) => ({ ...p, editorKeymap: km }))}
+                      >
+                        {km === "default" ? t("settings.keymapMode.default") : km === "vim" ? "Vim" : "Emacs"}
                       </button>
                     ))}
                   </div>

@@ -22,6 +22,54 @@ export interface BacklinkItem {
   snippet: string;
 }
 
+export interface UnlinkedMention {
+  source_path: string;
+  source_name: string;
+  line: number;
+  matched_text: string;
+  snippet: string;
+}
+
+export interface TaskItem {
+  path: string;
+  name: string;
+  folder: string;
+  line: number;
+  text: string;
+  done: boolean;
+  tags: string[];
+  due_date: string | null;
+}
+
+export interface SearchOptions {
+  query: string;
+  regex?: boolean;
+  case_sensitive?: boolean;
+  folder?: string | null;
+  tag?: string | null;
+  max_results?: number;
+}
+
+export interface ReplaceResult {
+  files_updated: number;
+  replacements: number;
+  updated_paths: string[];
+}
+
+export interface OrphanAttachment {
+  rel_path: string;
+  file_name: string;
+  size_bytes: number;
+}
+
+export interface NoteVersionEntry {
+  full_hash: string;
+  short_hash: string;
+  message: string;
+  date: string;
+  author: string;
+}
+
 export interface HeadingItem {
   level: number;
   text: string;

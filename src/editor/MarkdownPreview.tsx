@@ -3,6 +3,7 @@ import { detectFenceOpen, isFenceClose, parseFrontmatterLines } from "./livePrev
 import { CODE_LANGUAGES, formatCodeBlock, highlightCodeToHtml } from "./codeUtils";
 import { buildCleanPreviewClipboardData } from "./previewCopy";
 import { renderMermaidSvg } from "./mermaidRenderer";
+import { INLINE_MATH_RE, renderMathBlock, renderMathInline } from "./mathRenderer";
 import { isImageTarget, parseImageEmbedMeta, resolveImageSrc } from "../lib/vaultAssets";
 import {
   parseTransclusionTarget,
@@ -20,6 +21,7 @@ import { t, useLanguage } from "../i18n";
 
 export interface MarkdownPreviewHandle {
   scrollToLine: (line: number) => void;
+  setScrollRatio: (ratio: number) => void;
   foldAll: () => void;
   unfoldAll: () => void;
 }
@@ -40,6 +42,7 @@ interface MarkdownPreviewProps {
   onHoverWikilink?: (target: string, rect: DOMRect, metaKey: boolean) => void;
   onLeaveWikilink?: () => void;
   onLoadTransclusion?: TransclusionLoader;
+  onScrollRatioChange?: (ratio: number) => void;
 }
 
 interface PreviewBlock {
@@ -52,7 +55,7 @@ interface PreviewBlock {
   html: string;
 }
 
-function PreviewTransclusionBlock({
+const PreviewTransclusionBlock = memo(function PreviewTransclusionBlock({
   rawTarget,
   pipeAlias,
   line,
@@ -152,9 +155,9 @@ function PreviewTransclusionBlock({
       </div>
     </div>
   );
-}
+});
 
-function PreviewQueryBlock({
+const PreviewQueryBlock = memo(function PreviewQueryBlock({
   source,
   line,
   notes,
@@ -241,9 +244,9 @@ function PreviewQueryBlock({
       </div>
     </div>
   );
-}
+});
 
-function PreviewMermaidBlock({
+const PreviewMermaidBlock = memo(function PreviewMermaidBlock({
   code,
   line,
   onOpenMermaid,
@@ -318,7 +321,7 @@ function PreviewMermaidBlock({
       </div>
     </div>
   );
-}
+});
 
 function escapeHtml(text: string): string {
   return text
@@ -368,6 +371,14 @@ function renderInline(raw: string, ctx: InlineRenderContext): string {
     return `\u0000CODE${idx}\u0000`;
   });
 
+  if (text.includes("$")) {
+    text = text.replace(new RegExp(INLINE_MATH_RE.source, "g"), (_m, tex) => {
+      const idx = codeTokens.length;
+      codeTokens.push(`<span class="cm-md-math-inline">${renderMathInline(tex)}</span>`);
+      return `\u0000CODE${idx}\u0000`;
+    });
+  }
+
   text = escapeHtml(text);
 
   // Obsidian image embeds: ![[cover.webp]] or ![[cover.webp|400]]
@@ -405,6 +416,13 @@ function renderInline(raw: string, ctx: InlineRenderContext): string {
     /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g,
     (_m, label, url) =>
       `<a class="cm-md-link" href="${url}" data-external-url="${url}">${label}</a>`
+  );
+
+  // Footnote references: [^id]
+  text = text.replace(
+    /\[\^([A-Za-z0-9_-]+)\]/g,
+    (_m, id) =>
+      `<sup class="cm-md-footnote-ref" id="fnref-${id}"><a href="#fn-${id}">[${id}]</a></sup>`
   );
 
   text = text.replace(/\*\*\*([^*\n]+)\*\*\*/g, `<strong class="cm-md-bold"><em class="cm-md-italic">$1</em></strong>`);
@@ -450,6 +468,13 @@ function parseAligns(line: string): string[] {
 function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock[] {
   const lines = md.split(/\r?\n/);
   const blocks: PreviewBlock[] = [];
+  const footnotes: { id: string; text: string; line: number }[] = [];
+  const keyCounts = new Map<string, number>();
+  const nextId = (prefix: string): string => {
+    const n = keyCounts.get(prefix) || 0;
+    keyCounts.set(prefix, n + 1);
+    return `${prefix}-${n}`;
+  };
   let i = 0;
 
   // 0. YAML Frontmatter at line 0
@@ -524,7 +549,7 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
       const currentLang = (fenceOpen.lang || "text").toLowerCase();
       if (currentLang === "mermaid") {
         blocks.push({
-          id: `mermaid-${startLineNo}`,
+          id: nextId("mermaid"),
           line: startLineNo,
           mermaidCode: rawCode,
           html: "",
@@ -533,7 +558,7 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
       }
       if (currentLang === "query" || currentLang === "dataview") {
         blocks.push({
-          id: `query-${startLineNo}`,
+          id: nextId("query"),
           line: startLineNo,
           querySource: rawCode,
           html: "",
@@ -559,7 +584,7 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
           : "";
 
       blocks.push({
-        id: `code-${startLineNo}`,
+        id: nextId("code"),
         line: startLineNo,
         html:
           `<div class="preview-codeblock" data-line="${startLineNo}" data-code-start="${startLineNo}" data-code-lang="${escapeHtml(currentLang)}">` +
@@ -574,14 +599,55 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
       continue;
     }
 
+    // Block Math $$...$$ (single-line or multi-line)
+    if (trimmed.startsWith("$$")) {
+      const singleMath = /^\$\$(.+?)\$\$$/.exec(trimmed);
+      if (singleMath && singleMath[1].trim()) {
+        blocks.push({
+          id: nextId("math"),
+          line: lineNo,
+          html: `<div class="cm-md-math-block" data-line="${lineNo}">${renderMathBlock(singleMath[1].trim())}</div>`,
+        });
+        i++;
+        continue;
+      }
+      if (trimmed === "$$") {
+        const startLineNo = lineNo;
+        const mathBody: string[] = [];
+        let scan = i + 1;
+        while (scan < lines.length && lines[scan].trim() !== "$$") {
+          mathBody.push(lines[scan]);
+          scan++;
+        }
+        if (scan < lines.length && mathBody.length > 0) {
+          blocks.push({
+            id: nextId("math"),
+            line: startLineNo,
+            html: `<div class="cm-md-math-block" data-line="${startLineNo}">${renderMathBlock(mathBody.join("\n").trim())}</div>`,
+          });
+          i = scan + 1;
+          continue;
+        }
+      }
+    }
+
+    // Footnote definition: [^id]: text
+    const fnDefMatch = /^\[\^([A-Za-z0-9_-]+)\]:\s*(.+)$/.exec(trimmed);
+    if (fnDefMatch) {
+      footnotes.push({ id: fnDefMatch[1], text: fnDefMatch[2].trim(), line: lineNo });
+      i++;
+      continue;
+    }
+
     // Standalone note/section transclusion ![[Note]] or ![[Note#Section]]
     const transMatch = /^!\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]$/.exec(trimmed);
     if (transMatch && !isImageTarget(transMatch[1])) {
+      const rawTarget = transMatch[1].trim();
       blocks.push({
-        id: `trans-${lineNo}`,
+        id: nextId(`trans-${rawTarget}`),
         line: lineNo,
         transclusion: {
-          rawTarget: transMatch[1].trim(),
+          rawTarget,
           pipeAlias: transMatch[2]?.trim(),
         },
         html: "",
@@ -593,7 +659,7 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
     // Horizontal rule
     if (/^(\s*[-*_]\s*){3,}$/.test(line)) {
       blocks.push({
-        id: `hr-${lineNo}`,
+        id: nextId("hr"),
         line: lineNo,
         html: `<hr class="cm-md-hr" data-line="${lineNo}" />`,
       });
@@ -606,7 +672,7 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
     if (hMatch) {
       const lvl = hMatch[1].length;
       blocks.push({
-        id: `h-${lineNo}`,
+        id: nextId(`h${lvl}`),
         line: lineNo,
         headingLevel: lvl,
         html: renderInline(hMatch[2], ctx),
@@ -643,7 +709,7 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
         })
         .join("");
       blocks.push({
-        id: `tbl-${lineNo}`,
+        id: nextId("tbl"),
         line: lineNo,
         html: `<div class="cm-md-table-wrap" data-line="${lineNo}"><table class="cm-md-table"><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></div>`,
       });
@@ -664,7 +730,7 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
           i++;
         }
         blocks.push({
-          id: `callout-${lineNo}`,
+          id: nextId("callout"),
           line: lineNo,
           html:
             `<div class="preview-callout cm-md-callout-${kind}" data-line="${lineNo}">` +
@@ -677,7 +743,7 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
           i++;
         }
         blocks.push({
-          id: `quote-${lineNo}`,
+          id: nextId("quote"),
           line: lineNo,
           html: `<blockquote class="preview-quote" data-line="${lineNo}">${qLines
             .map((l) => renderInline(l, ctx))
@@ -706,7 +772,7 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
         i++;
       }
       blocks.push({
-        id: `ul-${lineNo}`,
+        id: nextId("ul"),
         line: lineNo,
         html: `<ul class="preview-list" data-line="${lineNo}">${items.join("")}</ul>`,
       });
@@ -722,7 +788,7 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
         i++;
       }
       blocks.push({
-        id: `ol-${lineNo}`,
+        id: nextId("ol"),
         line: lineNo,
         html: `<ol class="preview-olist" data-line="${lineNo}">${items.join("")}</ol>`,
       });
@@ -744,11 +810,25 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
       i++;
     }
     blocks.push({
-      id: `p-${lineNo}`,
+      id: nextId("p"),
       line: lineNo,
       html: `<p class="preview-p" data-line="${lineNo}">${paraLines
-        .map((l) => renderInline(l, ctx))
+        .map((l) => renderInline(l.replace(/\s+\^[A-Za-z0-9_-]+\s*$/, ""), ctx))
         .join("<br/>")}</p>`,
+    });
+  }
+
+  if (footnotes.length > 0) {
+    const itemsHtml = footnotes
+      .map(
+        (fn) =>
+          `<li id="fn-${escapeHtml(fn.id)}" data-line="${fn.line}"><span class="preview-fn-id">[^${escapeHtml(fn.id)}]</span> ${renderInline(fn.text, ctx)}</li>`
+      )
+      .join("");
+    blocks.push({
+      id: "footnotes-section",
+      line: footnotes[0].line,
+      html: `<section class="preview-footnotes"><hr class="cm-md-hr" /><ol class="preview-footnotes-list">${itemsHtml}</ol></section>`,
     });
   }
 
@@ -773,6 +853,7 @@ export const MarkdownPreview = memo(forwardRef<MarkdownPreviewHandle, MarkdownPr
       onHoverWikilink,
       onLeaveWikilink,
       onLoadTransclusion,
+      onScrollRatioChange,
     },
     ref
   ) {
@@ -826,6 +907,12 @@ export const MarkdownPreview = memo(forwardRef<MarkdownPreviewHandle, MarkdownPr
             target.scrollIntoView({ behavior: "smooth", block: "center" });
           }
         }, 20);
+      },
+      setScrollRatio(ratio: number) {
+        const el = containerRef.current;
+        if (!el) return;
+        const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+        el.scrollTop = Math.max(0, Math.min(1, ratio)) * maxScroll;
       },
       foldAll() {
         const all = blocks
@@ -1179,6 +1266,12 @@ export const MarkdownPreview = memo(forwardRef<MarkdownPreviewHandle, MarkdownPr
         onKeyDown={handleKeyDown}
         onMouseOver={handleMouseOver}
         onMouseOut={handleMouseOut}
+        onScroll={(e) => {
+          if (!onScrollRatioChange) return;
+          const el = e.currentTarget;
+          const maxScroll = el.scrollHeight - el.clientHeight;
+          onScrollRatioChange(maxScroll > 0 ? el.scrollTop / maxScroll : 0);
+        }}
       >
         <div className="preview-inner">{rendered}</div>
       </div>

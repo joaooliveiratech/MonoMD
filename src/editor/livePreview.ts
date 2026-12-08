@@ -27,13 +27,19 @@ import { tags as t } from "@lezer/highlight";
 import { CompletionContext, CompletionResult } from "@codemirror/autocomplete";
 import { CODE_LANGUAGES, formatCodeBlock } from "./codeUtils";
 import { renderMermaidSvg } from "./mermaidRenderer";
+import { INLINE_MATH_RE, renderMathBlock, renderMathInline } from "./mathRenderer";
 import { isImageTarget, parseImageEmbedMeta, resolveImageSrc } from "../lib/vaultAssets";
+import {
+  inferFrontmatterFieldKind,
+  serializeFrontmatterBlock,
+} from "../lib/frontmatter";
 import {
   parseTransclusionTarget,
   renderTranscludedMarkdownToHtml,
   type TransclusionLoader,
 } from "../lib/transclusion";
 import {
+  collectVaultPropertyKeys,
   executeDataviewQuery,
   getNoteFieldValue,
   parseQueryBlock,
@@ -548,6 +554,7 @@ class FrontmatterWidget extends WidgetType {
   constructor(
     readonly entries: FrontmatterEntry[],
     readonly existingKeys: Set<string>,
+    readonly vaultPropertyKeys: string[],
     readonly notesVersion: number
   ) {
     super();
@@ -560,16 +567,32 @@ class FrontmatterWidget extends WidgetType {
     );
   }
 
+  private commitEntries(view: EditorView, nextEntries: FrontmatterEntry[]) {
+    const doc = view.state.doc;
+    const fmEnd = findFrontmatterEndLine(doc);
+    if (!fmEnd) return;
+    const endLine = doc.line(fmEnd);
+    const serialized = serializeFrontmatterBlock(nextEntries);
+    view.dispatch({
+      changes: { from: 0, to: endLine.to, insert: serialized },
+    });
+  }
+
   toDOM(view: EditorView): HTMLElement {
     const card = document.createElement("div");
-    card.className = "cm-md-frontmatter";
+    card.className = "cm-md-frontmatter cm-md-frontmatter-interactive";
 
     const header = document.createElement("div");
     header.className = "cm-md-fm-header";
-    header.innerHTML = `<span class="cm-md-fm-title"></span><span class="cm-md-fm-edit"></span>`;
-    header.querySelector(".cm-md-fm-title")!.textContent = tr("editor.properties");
-    header.querySelector(".cm-md-fm-edit")!.textContent = tr("editor.editYaml");
-    header.onmousedown = (e) => {
+    const titleSpan = document.createElement("span");
+    titleSpan.className = "cm-md-fm-title";
+    titleSpan.textContent = tr("editor.properties");
+
+    const editYamlBtn = document.createElement("button");
+    editYamlBtn.type = "button";
+    editYamlBtn.className = "cm-md-fm-edit-btn";
+    editYamlBtn.textContent = tr("editor.editYaml");
+    editYamlBtn.onmousedown = (e) => {
       e.preventDefault();
       e.stopPropagation();
       view.dispatch({
@@ -578,12 +601,16 @@ class FrontmatterWidget extends WidgetType {
       });
       view.focus();
     };
+    header.appendChild(titleSpan);
+    header.appendChild(editYamlBtn);
     card.appendChild(header);
 
     const grid = document.createElement("div");
     grid.className = "cm-md-fm-grid";
 
-    for (const entry of this.entries) {
+    const commit = (next: FrontmatterEntry[]) => this.commitEntries(view, next);
+
+    this.entries.forEach((entry, idx) => {
       const row = document.createElement("div");
       row.className = "cm-md-fm-row";
 
@@ -595,47 +622,250 @@ class FrontmatterWidget extends WidgetType {
       const valEl = document.createElement("div");
       valEl.className = "cm-md-fm-val";
 
-      const isTagsKey = entry.key.toLowerCase() === "tags";
-      if (isTagsKey) {
-        for (const v of entry.values) {
-          const cleanTag = v.replace(/^#/, "").trim();
-          if (!cleanTag) continue;
-          const pill = document.createElement("span");
-          pill.className = "cm-md-tag";
-          pill.setAttribute("data-tag", cleanTag.toLowerCase());
-          pill.textContent = `#${cleanTag}`;
-          valEl.appendChild(pill);
-        }
-      } else if (entry.isList) {
-        for (const v of entry.values) {
+      const kind = inferFrontmatterFieldKind(entry);
+
+      if (kind === "tags" || kind === "list") {
+        const isTags = kind === "tags";
+        for (let vIdx = 0; vIdx < entry.values.length; vIdx++) {
+          const rawV = entry.values[vIdx];
+          const clean = isTags ? rawV.replace(/^#/, "").trim() : rawV.trim();
+          if (!clean) continue;
+
           const chip = document.createElement("span");
-          chip.className = "cm-md-fm-chip";
-          chip.innerHTML = renderInlineMarkdownToHtml(v, this.existingKeys);
+          chip.className = isTags ? "cm-md-tag cm-md-fm-editable-chip" : "cm-md-fm-chip cm-md-fm-editable-chip";
+          if (isTags) chip.setAttribute("data-tag", clean.toLowerCase());
+
+          const txt = document.createElement("span");
+          if (isTags) {
+            txt.textContent = `#${clean}`;
+          } else {
+            txt.innerHTML = renderInlineMarkdownToHtml(clean, this.existingKeys);
+          }
+          chip.appendChild(txt);
+
+          const rmChip = document.createElement("button");
+          rmChip.type = "button";
+          rmChip.className = "cm-md-fm-chip-rm";
+          rmChip.textContent = "×";
+          rmChip.title = tr("editor.fmRemoveValue");
+          rmChip.onmousedown = (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const next = this.entries.map((ent, i) =>
+              i === idx
+                ? { ...ent, values: ent.values.filter((_, vi) => vi !== vIdx), isList: true }
+                : ent
+            );
+            commit(next);
+          };
+          chip.appendChild(rmChip);
           valEl.appendChild(chip);
         }
+
+        const addChipInput = document.createElement("input");
+        addChipInput.type = "text";
+        addChipInput.className = "cm-md-fm-chip-input";
+        addChipInput.placeholder = isTags ? "+ tag" : "+";
+        addChipInput.onmousedown = (e) => e.stopPropagation();
+        addChipInput.onkeydown = (e) => {
+          e.stopPropagation();
+          if (e.key === "Enter") {
+            e.preventDefault();
+            const v = addChipInput.value.replace(/^#/, "").trim();
+            if (!v) return;
+            addChipInput.value = "";
+            const next = this.entries.map((ent, i) =>
+              i === idx
+                ? { ...ent, values: [...ent.values, v], isList: true }
+                : ent
+            );
+            commit(next);
+          }
+        };
+        valEl.appendChild(addChipInput);
+      } else if (kind === "boolean") {
+        const checked = (entry.values[0] || "").trim().toLowerCase() === "true";
+        const label = document.createElement("label");
+        label.className = "cm-md-fm-bool";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.className = "cm-md-checkbox";
+        cb.checked = checked;
+        cb.onmousedown = (e) => e.stopPropagation();
+        cb.onchange = (e) => {
+          e.stopPropagation();
+          const next = this.entries.map((ent, i) =>
+            i === idx ? { ...ent, values: [cb.checked ? "true" : "false"], isList: false } : ent
+          );
+          commit(next);
+        };
+        const boolTxt = document.createElement("span");
+        boolTxt.textContent = checked ? "true" : "false";
+        label.appendChild(cb);
+        label.appendChild(boolTxt);
+        valEl.appendChild(label);
+      } else if (kind === "date") {
+        const input = document.createElement("input");
+        input.type = "date";
+        input.className = "cm-md-fm-input cm-md-fm-date";
+        input.value = (entry.values[0] || "").trim();
+        input.onmousedown = (e) => e.stopPropagation();
+        input.onchange = (e) => {
+          e.stopPropagation();
+          const next = this.entries.map((ent, i) =>
+            i === idx ? { ...ent, values: [input.value], isList: false } : ent
+          );
+          commit(next);
+        };
+        valEl.appendChild(input);
       } else {
-        valEl.innerHTML = renderInlineMarkdownToHtml(
-          entry.values[0] || "",
-          this.existingKeys
-        );
+        const input = document.createElement("input");
+        input.type = "text";
+        input.className = "cm-md-fm-input";
+        input.value = entry.values[0] || "";
+        input.placeholder = "—";
+        const commitText = () => {
+          const val = input.value;
+          if (val === (entry.values[0] || "")) return;
+          const next = this.entries.map((ent, i) =>
+            i === idx ? { ...ent, values: [val], isList: false } : ent
+          );
+          commit(next);
+        };
+        input.onmousedown = (e) => e.stopPropagation();
+        input.onblur = commitText;
+        input.onkeydown = (e) => {
+          e.stopPropagation();
+          if (e.key === "Enter") {
+            e.preventDefault();
+            input.blur();
+          } else if (e.key === "Escape") {
+            input.value = entry.values[0] || "";
+            input.blur();
+          }
+        };
+        valEl.appendChild(input);
       }
 
+      const rmRowBtn = document.createElement("button");
+      rmRowBtn.type = "button";
+      rmRowBtn.className = "cm-md-fm-row-rm";
+      rmRowBtn.textContent = "×";
+      rmRowBtn.title = tr("editor.fmRemoveProperty");
+      rmRowBtn.onmousedown = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const next = this.entries.filter((_, i) => i !== idx);
+        commit(next);
+      };
+
       row.appendChild(valEl);
+      row.appendChild(rmRowBtn);
       grid.appendChild(row);
-    }
+    });
 
     card.appendChild(grid);
-    card.onmousedown = (e) => {
-      const target = e.target as HTMLElement | null;
-      if (target?.closest("[data-wikilink], [data-tag], a")) return;
+
+    // Footer: "+ Add property" with datalist autocomplete of existing vault keys
+    const footer = document.createElement("div");
+    footer.className = "cm-md-fm-footer";
+
+    const addBtn = document.createElement("button");
+    addBtn.type = "button";
+    addBtn.className = "cm-md-fm-add-btn";
+    addBtn.textContent = `+ ${tr("editor.fmAddProperty")}`;
+
+    const addForm = document.createElement("div");
+    addForm.className = "cm-md-fm-add-form";
+    addForm.style.display = "none";
+
+    const listId = `monomd-fm-keys-${Math.random().toString(36).slice(2, 8)}`;
+    const datalist = document.createElement("datalist");
+    datalist.id = listId;
+    const existingPropSet = new Set(this.entries.map((e) => e.key.toLowerCase()));
+    const suggestions = Array.from(
+      new Set(["tags", "status", "priority", "date", "aliases", ...this.vaultPropertyKeys])
+    ).filter((k) => !existingPropSet.has(k.toLowerCase()));
+    for (const key of suggestions) {
+      const opt = document.createElement("option");
+      opt.value = key;
+      datalist.appendChild(opt);
+    }
+
+    const keyInput = document.createElement("input");
+    keyInput.type = "text";
+    keyInput.className = "cm-md-fm-input cm-md-fm-new-key";
+    keyInput.setAttribute("list", listId);
+    keyInput.placeholder = tr("editor.fmKeyPlaceholder");
+
+    const valInput = document.createElement("input");
+    valInput.type = "text";
+    valInput.className = "cm-md-fm-input cm-md-fm-new-val";
+    valInput.placeholder = tr("editor.fmValuePlaceholder");
+
+    const confirmAdd = () => {
+      const k = keyInput.value.trim();
+      if (!k) return;
+      const v = valInput.value.trim();
+      const isList = k.toLowerCase() === "tags" || k.toLowerCase() === "aliases";
+      const values = isList
+        ? v
+            .split(",")
+            .map((s) => s.replace(/^#/, "").trim())
+            .filter(Boolean)
+        : [v];
+      commit([...this.entries, { key: k, values, isList }]);
+    };
+
+    const confirmBtn = document.createElement("button");
+    confirmBtn.type = "button";
+    confirmBtn.className = "cm-md-fm-confirm-btn";
+    confirmBtn.textContent = tr("editor.fmAddConfirm");
+    confirmBtn.onmousedown = (e) => {
       e.preventDefault();
       e.stopPropagation();
-      view.dispatch({
-        selection: { anchor: 0 },
-        effects: setPointerSelectingEffect.of(false),
-      });
-      view.focus();
+      confirmAdd();
     };
+
+    keyInput.onmousedown = (e) => e.stopPropagation();
+    valInput.onmousedown = (e) => e.stopPropagation();
+    keyInput.onkeydown = (e) => {
+      e.stopPropagation();
+      if (e.key === "Enter") {
+        e.preventDefault();
+        valInput.focus();
+      } else if (e.key === "Escape") {
+        addForm.style.display = "none";
+        addBtn.style.display = "";
+      }
+    };
+    valInput.onkeydown = (e) => {
+      e.stopPropagation();
+      if (e.key === "Enter") {
+        e.preventDefault();
+        confirmAdd();
+      } else if (e.key === "Escape") {
+        addForm.style.display = "none";
+        addBtn.style.display = "";
+      }
+    };
+
+    addForm.appendChild(datalist);
+    addForm.appendChild(keyInput);
+    addForm.appendChild(valInput);
+    addForm.appendChild(confirmBtn);
+
+    addBtn.onmousedown = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      addBtn.style.display = "none";
+      addForm.style.display = "flex";
+      setTimeout(() => keyInput.focus(), 0);
+    };
+
+    footer.appendChild(addBtn);
+    footer.appendChild(addForm);
+    card.appendChild(footer);
 
     return card;
   }
@@ -646,6 +876,54 @@ class FrontmatterWidget extends WidgetType {
       return false;
     }
     return true;
+  }
+}
+
+class MathBlockWidget extends WidgetType {
+  constructor(readonly tex: string) {
+    super();
+  }
+
+  eq(other: MathBlockWidget): boolean {
+    return other.tex === this.tex;
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const wrap = document.createElement("div");
+    wrap.className = "cm-md-math-block";
+    wrap.innerHTML = renderMathBlock(this.tex);
+    wrap.onmousedown = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const pos = view.posAtDOM(wrap);
+      view.dispatch({
+        selection: { anchor: pos },
+        effects: setPointerSelectingEffect.of(false),
+      });
+      view.focus();
+    };
+    return wrap;
+  }
+
+  ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+class MathInlineWidget extends WidgetType {
+  constructor(readonly tex: string) {
+    super();
+  }
+
+  eq(other: MathInlineWidget): boolean {
+    return other.tex === this.tex;
+  }
+
+  toDOM(): HTMLElement {
+    const span = document.createElement("span");
+    span.className = "cm-md-math-inline";
+    span.innerHTML = renderMathInline(this.tex);
+    return span;
   }
 }
 
@@ -686,6 +964,10 @@ class CheckboxWidget extends WidgetType {
 }
 
 class BulletWidget extends WidgetType {
+  eq(): boolean {
+    return true;
+  }
+
   toDOM(): HTMLElement {
     const span = document.createElement("span");
     span.className = "cm-md-bullet";
@@ -695,6 +977,10 @@ class BulletWidget extends WidgetType {
 }
 
 class HrWidget extends WidgetType {
+  eq(): boolean {
+    return true;
+  }
+
   toDOM(): HTMLElement {
     const hr = document.createElement("hr");
     hr.className = "cm-md-hr";
@@ -798,7 +1084,6 @@ class ImageWidget extends WidgetType {
 class CodeHeaderWidget extends WidgetType {
   constructor(
     readonly lang: string,
-    readonly codeBody: string,
     readonly fencePrefix: string
   ) {
     super();
@@ -807,7 +1092,6 @@ class CodeHeaderWidget extends WidgetType {
   eq(other: CodeHeaderWidget): boolean {
     return (
       other.lang === this.lang &&
-      other.codeBody === this.codeBody &&
       other.fencePrefix === this.fencePrefix
     );
   }
@@ -897,7 +1181,26 @@ class CodeHeaderWidget extends WidgetType {
     copyBtn.onmousedown = (e) => {
       e.preventDefault();
       e.stopPropagation();
-      navigator.clipboard?.writeText(this.codeBody);
+      const pos = view.posAtDOM(bar);
+      const doc = view.state.doc;
+      const startLine = doc.lineAt(pos);
+      const fenceOpen = detectFenceOpen(startLine.text);
+      let rawBody = "";
+      if (fenceOpen) {
+        let endLineNo = startLine.number + 1;
+        while (
+          endLineNo <= doc.lines &&
+          !isFenceClose(doc.line(endLineNo).text, fenceOpen.char, fenceOpen.len)
+        ) {
+          endLineNo++;
+        }
+        if (endLineNo <= doc.lines && startLine.number + 1 < endLineNo) {
+          const bodyFrom = doc.line(startLine.number + 1).from;
+          const bodyTo = doc.line(endLineNo - 1).to;
+          rawBody = doc.sliceString(bodyFrom, bodyTo);
+        }
+      }
+      navigator.clipboard?.writeText(rawBody);
       copyBtn.textContent = tr("editor.copied");
       copyBtn.classList.add("copied");
       setTimeout(() => {
@@ -919,6 +1222,10 @@ class CodeHeaderWidget extends WidgetType {
 }
 
 class CodeFooterWidget extends WidgetType {
+  eq(): boolean {
+    return true;
+  }
+
   toDOM(view: EditorView): HTMLElement {
     const cap = document.createElement("div");
     cap.className = "cm-md-code-footer";
@@ -1364,6 +1671,40 @@ function tablesEqual(a: ParsedTable, b: ParsedTable): boolean {
   return true;
 }
 
+function serializeMarkdownTable(table: ParsedTable): string {
+  const colCount = table.headers.length;
+  const esc = (cell: string) => cell.replace(/\r?\n/g, " ").replace(/\|/g, "\\|").trim();
+  const headerLine = `| ${table.headers.map(esc).join(" | ")} |`;
+  const sepLine = `| ${Array.from({ length: colCount }, (_, idx) => {
+    const a = table.alignments[idx] || "left";
+    if (a === "center") return ":---:";
+    if (a === "right") return "---:";
+    return "---";
+  }).join(" | ")} |`;
+  const bodyLines = table.rows.map(
+    (row) =>
+      `| ${Array.from({ length: colCount }, (_, idx) => esc(row[idx] || "")).join(" | ")} |`
+  );
+  return [headerLine, sepLine, ...bodyLines].join("\n");
+}
+
+function findTableRangeAtPos(doc: Text, pos: number): { from: number; to: number } | null {
+  const startLine = doc.lineAt(pos);
+  if (!startLine.text.trim().includes("|")) return null;
+  if (startLine.number + 1 > doc.lines || !isTableSeparator(doc.line(startLine.number + 1).text)) {
+    return null;
+  }
+  let endLineNo = startLine.number + 1;
+  let scan = startLine.number + 2;
+  while (scan <= doc.lines) {
+    const rowLine = doc.line(scan);
+    if (!rowLine.text.trim().includes("|") || rowLine.text.trim() === "") break;
+    endLineNo = scan;
+    scan++;
+  }
+  return { from: startLine.from, to: doc.line(endLineNo).to };
+}
+
 class TableWidget extends WidgetType {
   constructor(
     readonly table: ParsedTable,
@@ -1380,12 +1721,126 @@ class TableWidget extends WidgetType {
     );
   }
 
+  private commitTable(view: EditorView, wrap: HTMLElement, nextTable: ParsedTable) {
+    const pos = view.posAtDOM(wrap);
+    const range = findTableRangeAtPos(view.state.doc, pos);
+    if (!range) return;
+    const serialized = serializeMarkdownTable(nextTable);
+    view.dispatch({
+      changes: { from: range.from, to: range.to, insert: serialized },
+    });
+  }
+
   toDOM(view: EditorView): HTMLElement {
     const wrap = document.createElement("div");
-    wrap.className = "cm-md-table-wrap";
+    wrap.className = "cm-md-table-wrap cm-md-table-live";
+
+    const toolbar = document.createElement("div");
+    toolbar.className = "cm-md-table-toolbar";
+
+    const addRowBtn = document.createElement("button");
+    addRowBtn.type = "button";
+    addRowBtn.className = "cm-md-table-btn";
+    addRowBtn.textContent = "+ Row";
+    addRowBtn.onmousedown = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const emptyRow = this.table.headers.map(() => "");
+      this.commitTable(view, wrap, {
+        headers: [...this.table.headers],
+        alignments: [...this.table.alignments],
+        rows: [...this.table.rows.map((r) => [...r]), emptyRow],
+      });
+    };
+
+    const addColBtn = document.createElement("button");
+    addColBtn.type = "button";
+    addColBtn.className = "cm-md-table-btn";
+    addColBtn.textContent = "+ Col";
+    addColBtn.onmousedown = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.commitTable(view, wrap, {
+        headers: [...this.table.headers, "Column"],
+        alignments: [...this.table.alignments, "left"],
+        rows: this.table.rows.map((r) => [...r, ""]),
+      });
+    };
+
+    const rawBtn = document.createElement("button");
+    rawBtn.type = "button";
+    rawBtn.className = "cm-md-table-btn";
+    rawBtn.textContent = "MD";
+    rawBtn.title = "Edit raw Markdown table";
+    rawBtn.onmousedown = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const pos = view.posAtDOM(wrap);
+      view.dispatch({
+        selection: { anchor: pos },
+        effects: setPointerSelectingEffect.of(false),
+      });
+      view.focus();
+    };
+
+    toolbar.appendChild(addRowBtn);
+    toolbar.appendChild(addColBtn);
+    toolbar.appendChild(rawBtn);
+    wrap.appendChild(toolbar);
+
+    const scroller = document.createElement("div");
+    scroller.className = "cm-md-table-scroll";
 
     const tableEl = document.createElement("table");
     tableEl.className = "cm-md-table";
+
+    const startInlineCellEdit = (
+      cellEl: HTMLTableCellElement,
+      rawValue: string,
+      onSave: (nextVal: string) => void
+    ) => {
+      if (cellEl.dataset.editing === "true") return;
+      cellEl.dataset.editing = "true";
+      const prevHtml = cellEl.innerHTML;
+      const input = document.createElement("input");
+      input.type = "text";
+      input.className = "cm-md-table-cell-input";
+      input.value = rawValue;
+
+      let finished = false;
+      const finish = (commit: boolean) => {
+        if (finished) return;
+        finished = true;
+        delete cellEl.dataset.editing;
+        const val = input.value;
+        if (commit && val !== rawValue) {
+          onSave(val);
+        } else {
+          cellEl.innerHTML = prevHtml;
+        }
+      };
+
+      input.onmousedown = (ev) => ev.stopPropagation();
+      input.onblur = () => finish(true);
+      input.onkeydown = (ev) => {
+        ev.stopPropagation();
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          finish(true);
+        } else if (ev.key === "Escape") {
+          ev.preventDefault();
+          finish(false);
+        } else if (ev.key === "Tab") {
+          ev.preventDefault();
+          finish(true);
+        }
+      };
+
+      cellEl.innerHTML = "";
+      cellEl.appendChild(input);
+      input.focus();
+      input.select();
+    };
 
     const thead = document.createElement("thead");
     const trHead = document.createElement("tr");
@@ -1395,15 +1850,18 @@ class TableWidget extends WidgetType {
       th.innerHTML = renderInlineMarkdownToHtml(cell, this.existingKeys);
       th.onmousedown = (e) => {
         const target = e.target as HTMLElement | null;
-        if (target?.closest("[data-wikilink], [data-tag], a")) return;
+        if (target?.closest("[data-wikilink], [data-tag], a, input")) return;
         e.preventDefault();
         e.stopPropagation();
-        const pos = view.posAtDOM(wrap);
-        view.dispatch({
-          selection: { anchor: pos },
-          effects: setPointerSelectingEffect.of(false),
+        startInlineCellEdit(th, cell, (nextVal) => {
+          const nextHeaders = [...this.table.headers];
+          nextHeaders[idx] = nextVal;
+          this.commitTable(view, wrap, {
+            headers: nextHeaders,
+            alignments: [...this.table.alignments],
+            rows: this.table.rows.map((r) => [...r]),
+          });
         });
-        view.focus();
       };
       trHead.appendChild(th);
     });
@@ -1415,28 +1873,34 @@ class TableWidget extends WidgetType {
       const tr = document.createElement("tr");
       this.table.headers.forEach((_h, cIdx) => {
         const td = document.createElement("td");
+        const cellRaw = row[cIdx] || "";
         td.style.textAlign = this.table.alignments[cIdx] || "left";
-        td.innerHTML = renderInlineMarkdownToHtml(row[cIdx] || "", this.existingKeys);
+        td.innerHTML = renderInlineMarkdownToHtml(cellRaw, this.existingKeys);
         td.onmousedown = (e) => {
           const target = e.target as HTMLElement | null;
-          if (target?.closest("[data-wikilink], [data-tag], a")) return;
+          if (target?.closest("[data-wikilink], [data-tag], a, input")) return;
           e.preventDefault();
           e.stopPropagation();
-          const pos = view.posAtDOM(wrap);
-          const startLineNo = view.state.doc.lineAt(pos).number;
-          const targetLineNo = Math.min(view.state.doc.lines, startLineNo + 2 + rIdx);
-          view.dispatch({
-            selection: { anchor: view.state.doc.line(targetLineNo).from },
-            effects: setPointerSelectingEffect.of(false),
+          startInlineCellEdit(td, cellRaw, (nextVal) => {
+            const nextRows = this.table.rows.map((r) => [...r]);
+            while (nextRows[rIdx].length < this.table.headers.length) {
+              nextRows[rIdx].push("");
+            }
+            nextRows[rIdx][cIdx] = nextVal;
+            this.commitTable(view, wrap, {
+              headers: [...this.table.headers],
+              alignments: [...this.table.alignments],
+              rows: nextRows,
+            });
           });
-          view.focus();
         };
         tr.appendChild(td);
       });
       tbody.appendChild(tr);
     });
     tableEl.appendChild(tbody);
-    wrap.appendChild(tableEl);
+    scroller.appendChild(tableEl);
+    wrap.appendChild(scroller);
     return wrap;
   }
 
@@ -1452,13 +1916,13 @@ class TableWidget extends WidgetType {
 type BlockDescriptor =
   | { kind: "frontmatter"; from: number; to: number; entries: FrontmatterEntry[] }
   | { kind: "mermaid"; from: number; to: number; code: string }
+  | { kind: "math"; from: number; to: number; tex: string }
   | { kind: "query"; from: number; to: number; source: string }
   | {
       kind: "code-header";
       from: number;
       to: number;
       lang: string;
-      codeBody: string;
       fencePrefix: string;
     }
   | { kind: "code-footer"; from: number; to: number }
@@ -1481,39 +1945,54 @@ type BlockDescriptor =
     }
   | { kind: "hr"; from: number; to: number };
 
+interface FenceSpan {
+  startLine: number;
+  endLine: number; // doc.lines + 1 if unclosed
+}
+
+interface DocStructureCache {
+  fmEnd: number | null;
+  fences: FenceSpan[];
+}
+
 interface BlockPreviewState {
   descriptors: BlockDescriptor[];
+  structure: DocStructureCache;
   revealMask: string;
   decorations: DecorationSet;
 }
 
-function parseBlockDescriptors(state: EditorState): BlockDescriptor[] {
-  const mode = state.field(editorModeField);
-  if (mode !== "live") return [];
-
+function parseDocumentBlocksAndStructure(state: EditorState): {
+  descriptors: BlockDescriptor[];
+  structure: DocStructureCache;
+} {
+  const isLive = state.field(editorModeField) === "live";
   const { assets, notePath } = state.field(vaultAssetsField);
   const doc = state.doc;
   const descriptors: BlockDescriptor[] = [];
+  const fences: FenceSpan[] = [];
 
   let lineNo = 1;
 
   // 0. YAML Frontmatter at top of note
   const fmEnd = findFrontmatterEndLine(doc);
   if (fmEnd) {
-    const startLine = doc.line(1);
-    const endLine = doc.line(fmEnd);
-    const rawLines: string[] = [];
-    for (let ln = 2; ln < fmEnd; ln++) {
-      rawLines.push(doc.line(ln).text);
-    }
-    const entries = parseFrontmatterLines(rawLines);
-    if (entries.length > 0) {
-      descriptors.push({
-        kind: "frontmatter",
-        from: startLine.from,
-        to: endLine.to,
-        entries,
-      });
+    if (isLive) {
+      const startLine = doc.line(1);
+      const endLine = doc.line(fmEnd);
+      const rawLines: string[] = [];
+      for (let ln = 2; ln < fmEnd; ln++) {
+        rawLines.push(doc.line(ln).text);
+      }
+      const entries = parseFrontmatterLines(rawLines);
+      if (entries.length > 0) {
+        descriptors.push({
+          kind: "frontmatter",
+          from: startLine.from,
+          to: endLine.to,
+          entries,
+        });
+      }
     }
     lineNo = fmEnd + 1;
   }
@@ -1524,9 +2003,14 @@ function parseBlockDescriptors(state: EditorState): BlockDescriptor[] {
     const trimmed = text.trim();
 
     // 1. Fenced code block
-    const fenceOpen = detectFenceOpen(text);
+    const firstCh = trimmed[0];
+    const fenceOpen = firstCh === "`" || firstCh === "~" ? detectFenceOpen(text) : null;
     if (fenceOpen) {
       const startLine = line;
+      const langLow = fenceOpen.lang.toLowerCase();
+      const isMermaid = isLive && langLow === "mermaid";
+      const isQuery = isLive && (langLow === "query" || langLow === "dataview");
+      const collectBody = isMermaid || isQuery;
       let endLineNo = lineNo + 1;
       const bodyLines: string[] = [];
 
@@ -1535,51 +2019,96 @@ function parseBlockDescriptors(state: EditorState): BlockDescriptor[] {
         if (isFenceClose(cur.text, fenceOpen.char, fenceOpen.len)) {
           break;
         }
-        bodyLines.push(cur.text);
+        if (collectBody) {
+          bodyLines.push(cur.text);
+        }
         endLineNo++;
       }
 
       const hasClosing = endLineNo <= doc.lines;
-      const endLine = hasClosing ? doc.line(endLineNo) : doc.line(doc.lines);
-      const langLow = fenceOpen.lang.toLowerCase();
-      const isMermaid = langLow === "mermaid";
-      const isQuery = langLow === "query" || langLow === "dataview";
+      fences.push({
+        startLine: lineNo,
+        endLine: hasClosing ? endLineNo : doc.lines + 1,
+      });
 
-      if (hasClosing && isMermaid) {
-        descriptors.push({
-          kind: "mermaid",
-          from: startLine.from,
-          to: endLine.to,
-          code: bodyLines.join("\n"),
-        });
-      } else if (hasClosing && isQuery) {
-        descriptors.push({
-          kind: "query",
-          from: startLine.from,
-          to: endLine.to,
-          source: bodyLines.join("\n"),
-        });
-      } else if (hasClosing) {
-        const indentMatch = /^(\s*)/.exec(startLine.text);
-        const fencePrefix =
-          (indentMatch ? indentMatch[1] : "") + fenceOpen.char.repeat(fenceOpen.len);
-        descriptors.push({
-          kind: "code-header",
-          from: startLine.from,
-          to: startLine.to,
-          lang: fenceOpen.lang,
-          codeBody: bodyLines.join("\n"),
-          fencePrefix,
-        });
-        descriptors.push({
-          kind: "code-footer",
-          from: endLine.from,
-          to: endLine.to,
-        });
+      if (isLive && hasClosing) {
+        const endLine = doc.line(endLineNo);
+        if (isMermaid) {
+          descriptors.push({
+            kind: "mermaid",
+            from: startLine.from,
+            to: endLine.to,
+            code: bodyLines.join("\n"),
+          });
+        } else if (isQuery) {
+          descriptors.push({
+            kind: "query",
+            from: startLine.from,
+            to: endLine.to,
+            source: bodyLines.join("\n"),
+          });
+        } else {
+          const indentMatch = /^(\s*)/.exec(startLine.text);
+          const fencePrefix =
+            (indentMatch ? indentMatch[1] : "") + fenceOpen.char.repeat(fenceOpen.len);
+          descriptors.push({
+            kind: "code-header",
+            from: startLine.from,
+            to: startLine.to,
+            lang: fenceOpen.lang,
+            fencePrefix,
+          });
+          descriptors.push({
+            kind: "code-footer",
+            from: endLine.from,
+            to: endLine.to,
+          });
+        }
       }
 
       lineNo = endLineNo + 1;
       continue;
+    }
+
+    if (!isLive) {
+      lineNo++;
+      continue;
+    }
+
+    // 1b. Block Math $$...$$ (single-line or multi-line)
+    if (trimmed.startsWith("$$")) {
+      const singleLineMatch = /^\$\$(.+?)\$\$$/.exec(trimmed);
+      if (singleLineMatch && singleLineMatch[1].trim()) {
+        descriptors.push({
+          kind: "math",
+          from: line.from,
+          to: line.to,
+          tex: singleLineMatch[1].trim(),
+        });
+        lineNo++;
+        continue;
+      }
+      if (trimmed === "$$") {
+        const startLine = line;
+        let endLineNo = lineNo + 1;
+        const mathLines: string[] = [];
+        while (endLineNo <= doc.lines) {
+          const cur = doc.line(endLineNo);
+          if (cur.text.trim() === "$$") break;
+          mathLines.push(cur.text);
+          endLineNo++;
+        }
+        if (endLineNo <= doc.lines && mathLines.length > 0) {
+          descriptors.push({
+            kind: "math",
+            from: startLine.from,
+            to: doc.line(endLineNo).to,
+            tex: mathLines.join("\n").trim(),
+          });
+          lineNo = endLineNo + 1;
+          continue;
+        }
+      }
     }
 
     // 2. Markdown Table: header row + separator row + 0..N body rows
@@ -1672,7 +2201,7 @@ function parseBlockDescriptors(state: EditorState): BlockDescriptor[] {
     lineNo++;
   }
 
-  return descriptors;
+  return { descriptors, structure: { fmEnd, fences } };
 }
 
 function computeBlockRevealMask(
@@ -1708,7 +2237,12 @@ function materializeBlockDecorations(
         ranges.push(
           Decoration.replace({
             block: true,
-            widget: new FrontmatterWidget(d.entries, existingKeys, notesVersion),
+            widget: new FrontmatterWidget(
+              d.entries,
+              existingKeys,
+              collectVaultPropertyKeys(vaultNotes),
+              notesVersion
+            ),
           }).range(d.from, d.to)
         );
         break;
@@ -1717,6 +2251,14 @@ function materializeBlockDecorations(
           Decoration.replace({
             block: true,
             widget: new MermaidWidget(d.code),
+          }).range(d.from, d.to)
+        );
+        break;
+      case "math":
+        ranges.push(
+          Decoration.replace({
+            block: true,
+            widget: new MathBlockWidget(d.tex),
           }).range(d.from, d.to)
         );
         break;
@@ -1732,7 +2274,7 @@ function materializeBlockDecorations(
         ranges.push(
           Decoration.replace({
             block: true,
-            widget: new CodeHeaderWidget(d.lang, d.codeBody, d.fencePrefix),
+            widget: new CodeHeaderWidget(d.lang, d.fencePrefix),
           }).range(d.from, d.to)
         );
         break;
@@ -1797,10 +2339,11 @@ function materializeBlockDecorations(
  */
 const blockLivePreviewField = StateField.define<BlockPreviewState>({
   create(state) {
-    const descriptors = parseBlockDescriptors(state);
+    const { descriptors, structure } = parseDocumentBlocksAndStructure(state);
     const revealMask = computeBlockRevealMask(state, descriptors);
     return {
       descriptors,
+      structure,
       revealMask,
       decorations: materializeBlockDecorations(state, descriptors, revealMask),
     };
@@ -1826,10 +2369,11 @@ const blockLivePreviewField = StateField.define<BlockPreviewState>({
     }
 
     if (needsReparse) {
-      const descriptors = parseBlockDescriptors(tr.state);
+      const { descriptors, structure } = parseDocumentBlocksAndStructure(tr.state);
       const revealMask = computeBlockRevealMask(tr.state, descriptors);
       return {
         descriptors,
+        structure,
         revealMask,
         decorations: materializeBlockDecorations(tr.state, descriptors, revealMask),
       };
@@ -1839,6 +2383,7 @@ const blockLivePreviewField = StateField.define<BlockPreviewState>({
       const revealMask = computeBlockRevealMask(tr.state, value.descriptors);
       return {
         descriptors: value.descriptors,
+        structure: value.structure,
         revealMask,
         decorations: materializeBlockDecorations(
           tr.state,
@@ -1858,6 +2403,7 @@ const blockLivePreviewField = StateField.define<BlockPreviewState>({
       if (nextMask === value.revealMask) return value;
       return {
         descriptors: value.descriptors,
+        structure: value.structure,
         revealMask: nextMask,
         decorations: materializeBlockDecorations(
           tr.state,
@@ -1872,52 +2418,30 @@ const blockLivePreviewField = StateField.define<BlockPreviewState>({
   provide: (f) => EditorView.decorations.from(f, (s) => s.decorations),
 });
 
-interface FenceSpan {
-  startLine: number;
-  endLine: number; // doc.lines + 1 if unclosed
-}
+const INLINE_SYNTAX_CHAR_RE = /[*_`~=\[!#>$\\-]/;
 
-interface DocStructureCache {
-  fmEnd: number | null;
-  fences: FenceSpan[];
-}
-
-function parseDocStructure(doc: Text): DocStructureCache {
-  const fmEnd = findFrontmatterEndLine(doc);
-  const fences: FenceSpan[] = [];
-  let active: { char: string; len: number; startLine: number } | null = null;
-  const startLn = (fmEnd ?? 0) + 1;
-  for (let ln = startLn; ln <= doc.lines; ln++) {
-    const text = doc.line(ln).text;
-    if (active) {
-      if (isFenceClose(text, active.char, active.len)) {
-        fences.push({ startLine: active.startLine, endLine: ln });
-        active = null;
-      }
-    } else {
-      const ch = text.trimStart()[0];
-      if (ch === "`" || ch === "~") {
-        const open = detectFenceOpen(text);
-        if (open) {
-          active = { char: open.char, len: open.len, startLine: ln };
+function getSelectionLineSignature(state: EditorState): {
+  key: string;
+  hasInlineSyntax: boolean;
+} {
+  const doc = state.doc;
+  const parts: string[] = [];
+  let hasInlineSyntax = false;
+  for (const r of state.selection.ranges) {
+    const startLn = doc.lineAt(r.from).number;
+    const endLn = r.to === r.from ? startLn : doc.lineAt(r.to).number;
+    parts.push(`${startLn}:${endLn}`);
+    if (!hasInlineSyntax) {
+      for (let ln = startLn; ln <= endLn; ln++) {
+        if (INLINE_SYNTAX_CHAR_RE.test(doc.line(ln).text)) {
+          hasInlineSyntax = true;
+          break;
         }
       }
     }
   }
-  if (active) {
-    fences.push({ startLine: active.startLine, endLine: doc.lines + 1 });
-  }
-  return { fmEnd, fences };
+  return { key: parts.join(","), hasInlineSyntax };
 }
-
-const docStructureField = StateField.define<DocStructureCache>({
-  create(state) {
-    return parseDocStructure(state.doc);
-  },
-  update(value, tr) {
-    return tr.docChanged ? parseDocStructure(tr.state.doc) : value;
-  },
-});
 
 /**
  * ViewPlugin for single-line, heading fold toggles & inline Live Preview decorations.
@@ -1925,9 +2449,11 @@ const docStructureField = StateField.define<DocStructureCache>({
 const inlineLivePreviewPlugin = ViewPlugin.fromClass(
   class {
     decorations: DecorationSet;
+    lastSelectionLineKey: string;
 
     constructor(view: EditorView) {
       this.decorations = this.buildDecorations(view);
+      this.lastSelectionLineKey = getSelectionLineSignature(view.state).key;
     }
 
     update(update: ViewUpdate) {
@@ -1951,6 +2477,7 @@ const inlineLivePreviewPlugin = ViewPlugin.fromClass(
 
       if (update.docChanged || update.viewportChanged || hasStructuralEffect) {
         this.decorations = this.buildDecorations(update.view);
+        this.lastSelectionLineKey = getSelectionLineSignature(update.state).key;
         return;
       }
 
@@ -1960,6 +2487,19 @@ const inlineLivePreviewPlugin = ViewPlugin.fromClass(
       }
 
       if (update.selectionSet || pointerToggled) {
+        // In raw mode, cursor movement never changes inline decorations
+        if (update.state.field(editorModeField) !== "live") {
+          return;
+        }
+        const sig = getSelectionLineSignature(update.state);
+        if (
+          !pointerToggled &&
+          sig.key === this.lastSelectionLineKey &&
+          !sig.hasInlineSyntax
+        ) {
+          return;
+        }
+        this.lastSelectionLineKey = sig.key;
         this.decorations = this.buildDecorations(update.view);
       }
     }
@@ -1972,7 +2512,7 @@ const inlineLivePreviewPlugin = ViewPlugin.fromClass(
       const decos: Range<Decoration>[] = [];
       const doc = state.doc;
 
-      const { fmEnd, fences } = state.field(docStructureField);
+      const { fmEnd, fences } = state.field(blockLivePreviewField).structure;
 
       // Determine visible line window for inline decoration optimization
       const visFromLine = Math.max(1, doc.lineAt(view.viewport.from).number - 8);
@@ -2042,7 +2582,8 @@ const inlineLivePreviewPlugin = ViewPlugin.fromClass(
             );
           }
           const markerEnd = line.from + headingMatch[1].length + headingMatch[2].length;
-          if (isLive && !activeLine) {
+          const headingMarkerTouched = shouldRevealRange(state, line.from, markerEnd);
+          if (isLive && !headingMarkerTouched) {
             decos.push(Decoration.replace({}).range(line.from, markerEnd));
           } else {
             decos.push(
@@ -2203,6 +2744,38 @@ const inlineLivePreviewPlugin = ViewPlugin.fromClass(
           }
         }
 
+        // Footnote definition: [^id]: ...
+        const fnDefMatch = /^\[\^([A-Za-z0-9_-]+)\]:/.exec(text);
+        if (fnDefMatch) {
+          decos.push(
+            Decoration.mark({ class: "cm-md-footnote-def" }).range(
+              line.from,
+              line.from + fnDefMatch[0].length
+            )
+          );
+        }
+
+        // Inline footnote references: [^id] (excluding definition prefix)
+        if (text.includes("[^")) {
+          const fnRefRe = /\[\^([A-Za-z0-9_-]+)\](?!:)/g;
+          while ((m = fnRefRe.exec(text)) !== null) {
+            const start = line.from + m.index;
+            const end = start + m[0].length;
+            if (inInlineCode(start)) continue;
+            decos.push(Decoration.mark({ class: "cm-md-footnote-ref" }).range(start, end));
+          }
+        }
+
+        // Trailing block ID anchor: ^block-id
+        const blockIdMatch = /(?:^|\s)(\^[A-Za-z0-9_-]+)\s*$/.exec(text);
+        if (blockIdMatch) {
+          const idStart = line.from + text.lastIndexOf(blockIdMatch[1]);
+          const idEnd = idStart + blockIdMatch[1].length;
+          if (!inInlineCode(idStart)) {
+            decos.push(Decoration.mark({ class: "cm-md-block-id" }).range(idStart, idEnd));
+          }
+        }
+
         // Standard Markdown links: [label](https://...)
         const linkRe = /(?<!!)\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g;
         while ((m = linkRe.exec(text)) !== null) {
@@ -2223,12 +2796,36 @@ const inlineLivePreviewPlugin = ViewPlugin.fromClass(
           }
         }
 
+        // Inline LaTeX Math: $expr$
+        const inlineMathRanges: [number, number][] = [];
+        if (text.includes("$")) {
+          const mathRe = new RegExp(INLINE_MATH_RE.source, "g");
+          while ((m = mathRe.exec(text)) !== null) {
+            const start = line.from + m.index;
+            const end = start + m[0].length;
+            if (inInlineCode(start)) continue;
+            inlineMathRanges.push([start, end]);
+            const touched = shouldRevealRange(state, start, end);
+            if (isLive && !touched) {
+              decos.push(
+                Decoration.replace({
+                  widget: new MathInlineWidget(m[1]),
+                }).range(start, end)
+              );
+            } else {
+              decos.push(Decoration.mark({ class: "cm-md-math-raw" }).range(start, end));
+            }
+          }
+        }
+        const inInlineMath = (pos: number) =>
+          inlineMathRanges.some(([s, e]) => pos >= s && pos < e);
+
         // Highlight: ==text==
         const hlRe = /==([^=\n]+)==/g;
         while ((m = hlRe.exec(text)) !== null) {
           const start = line.from + m.index;
           const end = start + m[0].length;
-          if (inInlineCode(start)) continue;
+          if (inInlineCode(start) || inInlineMath(start)) continue;
           const touched = shouldRevealRange(state, start, end);
           decos.push(Decoration.mark({ class: "cm-md-highlight" }).range(start, end));
           if (isLive && !touched) {
@@ -2243,7 +2840,7 @@ const inlineLivePreviewPlugin = ViewPlugin.fromClass(
         while ((m = boldItalicRe.exec(text)) !== null) {
           const start = line.from + m.index;
           const end = start + m[0].length;
-          if (inInlineCode(start)) continue;
+          if (inInlineCode(start) || inInlineMath(start)) continue;
           boldItalicRanges.push([start, end]);
           const touched = shouldRevealRange(state, start, end);
           decos.push(Decoration.mark({ class: "cm-md-bold cm-md-italic" }).range(start, end));
@@ -2261,7 +2858,7 @@ const inlineLivePreviewPlugin = ViewPlugin.fromClass(
         while ((m = boldRe.exec(text)) !== null) {
           const start = line.from + m.index;
           const end = start + m[0].length;
-          if (inInlineCode(start) || inBoldItalic(start)) continue;
+          if (inInlineCode(start) || inInlineMath(start) || inBoldItalic(start)) continue;
           const touched = shouldRevealRange(state, start, end);
           decos.push(Decoration.mark({ class: "cm-md-bold" }).range(start, end));
           if (isLive && !touched) {
@@ -2275,7 +2872,7 @@ const inlineLivePreviewPlugin = ViewPlugin.fromClass(
         while ((m = italicRe.exec(text)) !== null) {
           const start = line.from + m.index;
           const end = start + m[0].length;
-          if (inInlineCode(start) || inBoldItalic(start)) continue;
+          if (inInlineCode(start) || inInlineMath(start) || inBoldItalic(start)) continue;
           const touched = shouldRevealRange(state, start, end);
           decos.push(Decoration.mark({ class: "cm-md-italic" }).range(start, end));
           if (isLive && !touched) {
@@ -2360,7 +2957,6 @@ export function createLivePreviewExtensions(
         return pill;
       },
     }),
-    docStructureField,
     blockLivePreviewField,
     inlineLivePreviewPlugin,
   ];

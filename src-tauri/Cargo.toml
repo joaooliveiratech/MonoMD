@@ -1,6 +1,6 @@
 [package]
 name = "monomd"
-version = "0.3.0"
+version = "0.4.0"
 description = "MonoMD — Lightweight Second Brain Markdown Editor"
 authors = ["Joao Oliveira"]
 edition = "2021"
@@ -21,3 +21,8 @@ walkdir = "2"
 regex = "1"
 once_cell = "1"
 dirs = "6"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

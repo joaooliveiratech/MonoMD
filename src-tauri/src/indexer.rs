@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 static WIKILINK_RE: Lazy<Regex> =
@@ -12,6 +12,10 @@ static WIKILINK_RE: Lazy<Regex> =
 static TAG_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?:^|[\s(])#([A-Za-zÀ-ÿ0-9][A-Za-zÀ-ÿ0-9_\-/]*)").unwrap());
 static HEADING_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(#{1,6})\s+(.+?)\s*$").unwrap());
+static TASK_LINE_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^\s*[-*+]\s+\[([ xX])\]\s+(.+)$").unwrap());
+static DUE_DATE_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?:📅|due:|@due\()\s*(\d{4}-\d{2}-\d{2})").unwrap());
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NoteMeta {
@@ -31,6 +35,56 @@ pub struct BacklinkItem {
     pub source_name: String,
     pub line: usize,
     pub snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnlinkedMention {
+    pub source_path: String,
+    pub source_name: String,
+    pub line: usize,
+    pub matched_text: String,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskItem {
+    pub path: String,
+    pub name: String,
+    pub folder: String,
+    pub line: usize,
+    pub text: String,
+    pub done: bool,
+    pub tags: Vec<String>,
+    pub due_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchOptions {
+    pub query: String,
+    #[serde(default)]
+    pub regex: bool,
+    #[serde(default)]
+    pub case_sensitive: bool,
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub max_results: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplaceResult {
+    pub files_updated: usize,
+    pub replacements: usize,
+    pub updated_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrphanAttachment {
+    pub rel_path: String,
+    pub file_name: String,
+    pub size_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -369,89 +423,92 @@ fn strip_inline_code(line: &str) -> Cow<'_, str> {
 
 type RawNoteLinks = (String, String, Vec<(String, usize, String)>);
 
-pub fn build_vault_index(vault_root: &Path) -> VaultIndex {
-    let mut notes = Vec::new();
-    let mut raw_links: Vec<RawNoteLinks> = Vec::new();
-    let mut name_to_path: HashMap<String, String> = HashMap::new();
-    let mut path_to_tags: HashMap<String, Vec<String>> = HashMap::new();
+#[derive(Debug, Clone)]
+pub struct CachedNoteEntry {
+    pub meta: NoteMeta,
+    pub raw_links: Vec<(String, usize, String)>,
+    pub content: String,
+    pub content_lower: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct VaultCache {
+    pub vault_root: PathBuf,
+    pub notes_by_path: HashMap<String, CachedNoteEntry>,
+    pub assets: HashMap<String, String>,
+    pub index: VaultIndex,
+}
+
+fn parse_cached_note_entry(rel_path: &str, content: String) -> CachedNoteEntry {
+    let name = note_name_from_rel_path(rel_path);
+    let folder = Path::new(rel_path)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+
+    let (links, tags) = parse_links_and_tags(&content);
+    let frontmatter = parse_frontmatter(&content);
+    let mut unique_outgoing = Vec::new();
+    let mut seen = HashSet::new();
+    for (target, _, _) in &links {
+        let key = normalize_note_key(target);
+        if seen.insert(key) {
+            unique_outgoing.push(target.clone());
+        }
+    }
+
+    let word_count = content.split_whitespace().count();
+    let content_lower = content.to_lowercase();
+
+    CachedNoteEntry {
+        meta: NoteMeta {
+            path: rel_path.to_string(),
+            name,
+            folder,
+            outgoing_links: unique_outgoing,
+            tags,
+            word_count,
+            frontmatter,
+        },
+        raw_links: links,
+        content,
+        content_lower,
+    }
+}
+
+fn assemble_vault_index(
+    notes_by_path: &HashMap<String, CachedNoteEntry>,
+    assets: &HashMap<String, String>,
+) -> VaultIndex {
+    let mut notes: Vec<NoteMeta> = Vec::with_capacity(notes_by_path.len());
+    let mut raw_links: Vec<RawNoteLinks> = Vec::with_capacity(notes_by_path.len());
+    let mut name_to_path: HashMap<String, String> = HashMap::with_capacity(notes_by_path.len() * 2);
+    let mut path_to_tags: HashMap<String, Vec<String>> = HashMap::with_capacity(notes_by_path.len());
     let mut tags_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut assets: HashMap<String, String> = HashMap::new();
 
-    for entry in WalkDir::new(vault_root)
-        .into_iter()
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            e.depth() == 0 || !name.starts_with('.')
-        })
-        .filter_map(|e| e.ok())
-    {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.path();
-        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-        if ext != "md" {
-            if is_image_extension(ext) {
-                if let Ok(rel) = path.strip_prefix(vault_root) {
-                    let rel_str = rel.to_string_lossy().replace('\\', "/");
-                    assets.insert(rel_str.to_lowercase(), rel_str.clone());
-                    if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
-                        assets
-                            .entry(fname.to_lowercase())
-                            .or_insert_with(|| rel_str.clone());
-                    }
-                }
-            }
-            continue;
-        }
+    for entry in notes_by_path.values() {
+        let rel_path = &entry.meta.path;
+        let name = &entry.meta.name;
 
-        let rel_path = match path.strip_prefix(vault_root) {
-            Ok(p) => p.to_string_lossy().replace('\\', "/"),
-            Err(_) => continue,
-        };
-        let content = fs::read_to_string(path).unwrap_or_default();
-        let name = note_name_from_rel_path(&rel_path);
-        let folder = Path::new(&rel_path)
-            .parent()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
-
-        let (links, tags) = parse_links_and_tags(&content);
-        let frontmatter = parse_frontmatter(&content);
-        let mut unique_outgoing = Vec::new();
-        let mut seen = HashSet::new();
-        for (target, _, _) in &links {
-            let key = normalize_note_key(target);
-            if seen.insert(key) {
-                unique_outgoing.push(target.clone());
-            }
-        }
-
-        for tag in &tags {
+        for tag in &entry.meta.tags {
             tags_map
                 .entry(tag.clone())
                 .or_default()
                 .push(rel_path.clone());
         }
 
-        let word_count = content.split_whitespace().count();
-        name_to_path.insert(normalize_note_key(&name), rel_path.clone());
-        name_to_path.insert(normalize_note_key(&rel_path), rel_path.clone());
-        path_to_tags.insert(rel_path.clone(), tags.clone());
+        name_to_path.insert(normalize_note_key(name), rel_path.clone());
+        name_to_path.insert(normalize_note_key(rel_path), rel_path.clone());
+        path_to_tags.insert(rel_path.clone(), entry.meta.tags.clone());
 
-        notes.push(NoteMeta {
-            path: rel_path.clone(),
-            name: name.clone(),
-            folder,
-            outgoing_links: unique_outgoing,
-            tags,
-            word_count,
-            frontmatter,
-        });
-        raw_links.push((rel_path, name, links));
+        notes.push(entry.meta.clone());
+        raw_links.push((rel_path.clone(), name.clone(), entry.raw_links.clone()));
     }
 
     notes.sort_by_key(|a| a.path.to_lowercase());
+    for paths in tags_map.values_mut() {
+        paths.sort_by_key(|p| p.to_lowercase());
+    }
 
     let mut backlinks: HashMap<String, Vec<BacklinkItem>> = HashMap::new();
     let mut graph_edges: Vec<GraphEdge> = Vec::new();
@@ -521,8 +578,708 @@ pub fn build_vault_index(vault_root: &Path) -> VaultIndex {
         tags: tags_map,
         graph_nodes,
         graph_edges,
-        assets,
+        assets: assets.clone(),
     }
+}
+
+impl VaultCache {
+    pub fn build(vault_root: &Path) -> Self {
+        let mut notes_by_path: HashMap<String, CachedNoteEntry> = HashMap::new();
+        let mut assets: HashMap<String, String> = HashMap::new();
+
+        for entry in WalkDir::new(vault_root)
+            .into_iter()
+            .filter_entry(|e| {
+                let name = e.file_name().to_string_lossy();
+                e.depth() == 0 || !name.starts_with('.')
+            })
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+            if ext != "md" {
+                if is_image_extension(ext) {
+                    if let Ok(rel) = path.strip_prefix(vault_root) {
+                        let rel_str = rel.to_string_lossy().replace('\\', "/");
+                        assets.insert(rel_str.to_lowercase(), rel_str.clone());
+                        if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
+                            assets
+                                .entry(fname.to_lowercase())
+                                .or_insert_with(|| rel_str.clone());
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let rel_path = match path.strip_prefix(vault_root) {
+                Ok(p) => p.to_string_lossy().replace('\\', "/"),
+                Err(_) => continue,
+            };
+            let content = fs::read_to_string(path).unwrap_or_default();
+            let cached = parse_cached_note_entry(&rel_path, content);
+            notes_by_path.insert(rel_path, cached);
+        }
+
+        let index = assemble_vault_index(&notes_by_path, &assets);
+        Self {
+            vault_root: vault_root.to_path_buf(),
+            notes_by_path,
+            assets,
+            index,
+        }
+    }
+
+    /// Incrementally updates a single note in RAM and re-assembles the index without disk I/O.
+    pub fn upsert_note(&mut self, rel_path: &str, content: &str) {
+        let normalized = rel_path.replace('\\', "/");
+        if let Some(existing) = self.notes_by_path.get(&normalized) {
+            if existing.content == content {
+                return;
+            }
+        }
+        let cached = parse_cached_note_entry(&normalized, content.to_string());
+        self.notes_by_path.insert(normalized, cached);
+        self.index = assemble_vault_index(&self.notes_by_path, &self.assets);
+    }
+
+    /// Removes a note or an entire folder subtree from RAM and re-assembles the index.
+    pub fn remove_entry(&mut self, rel_path: &str) {
+        let normalized = rel_path.replace('\\', "/").trim_end_matches('/').to_string();
+        let prefix = format!("{}/", normalized);
+        let before_notes = self.notes_by_path.len();
+        self.notes_by_path
+            .retain(|k, _| k != &normalized && !k.starts_with(&prefix));
+
+        let before_assets = self.assets.len();
+        self.assets
+            .retain(|_, v| v != &normalized && !v.starts_with(&prefix));
+
+        if self.notes_by_path.len() != before_notes || self.assets.len() != before_assets {
+            self.index = assemble_vault_index(&self.notes_by_path, &self.assets);
+        }
+    }
+
+    /// Registers a newly saved attachment in the in-memory asset map.
+    pub fn register_asset(&mut self, rel_path: &str) {
+        let rel_str = rel_path.replace('\\', "/");
+        let ext = Path::new(&rel_str)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if !is_image_extension(ext) {
+            return;
+        }
+        self.assets.insert(rel_str.to_lowercase(), rel_str.clone());
+        if let Some(fname) = Path::new(&rel_str).file_name().and_then(|s| s.to_str()) {
+            self.assets
+                .entry(fname.to_lowercase())
+                .or_insert_with(|| rel_str.clone());
+        }
+        self.index.assets = self.assets.clone();
+    }
+
+    /// Sub-millisecond full-text search directly against in-memory cached note contents.
+    pub fn search(&self, query: &str, max_results: usize) -> Vec<SearchMatch> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+
+        let mut matches = Vec::new();
+        for note in &self.index.notes {
+            let Some(entry) = self.notes_by_path.get(&note.path) else {
+                continue;
+            };
+            if !entry.content_lower.contains(&q) {
+                continue;
+            }
+            for (idx, line) in entry.content.lines().enumerate() {
+                if line.to_lowercase().contains(&q) {
+                    matches.push(SearchMatch {
+                        path: entry.meta.path.clone(),
+                        name: entry.meta.name.clone(),
+                        line: idx + 1,
+                        snippet: line.trim().chars().take(160).collect(),
+                    });
+                    if matches.len() >= max_results {
+                        return matches;
+                    }
+                }
+            }
+        }
+        matches
+    }
+
+    /// Finds unlinked mentions of the target note's title or frontmatter aliases in RAM.
+    pub fn find_unlinked_mentions(
+        &self,
+        target_rel_path: &str,
+        max_results: usize,
+    ) -> Vec<UnlinkedMention> {
+        let normalized_target = target_rel_path.replace('\\', "/");
+        let Some(target_entry) = self.notes_by_path.get(&normalized_target) else {
+            return Vec::new();
+        };
+
+        let mut raw_terms: Vec<String> = Vec::new();
+        if target_entry.meta.name.chars().count() >= 3 {
+            raw_terms.push(target_entry.meta.name.clone());
+        }
+        for key in ["aliases", "alias"] {
+            if let Some(vals) = target_entry.meta.frontmatter.get(key) {
+                for v in vals {
+                    let trimmed = v.trim();
+                    if trimmed.chars().count() >= 3
+                        && !raw_terms.iter().any(|t| t.eq_ignore_ascii_case(trimmed))
+                    {
+                        raw_terms.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        if raw_terms.is_empty() {
+            return Vec::new();
+        }
+        // Longest terms first so longer aliases match before shorter substrings
+        raw_terms.sort_by_key(|t| std::cmp::Reverse(t.len()));
+        let terms_lower: Vec<String> = raw_terms.iter().map(|t| t.to_lowercase()).collect();
+        let pattern = raw_terms
+            .iter()
+            .map(|t| regex::escape(t))
+            .collect::<Vec<_>>()
+            .join("|");
+        let Ok(term_re) = Regex::new(&format!("(?i)({})", pattern)) else {
+            return Vec::new();
+        };
+
+        let mut results = Vec::new();
+        for note in &self.index.notes {
+            if note.path == normalized_target {
+                continue;
+            }
+            let Some(entry) = self.notes_by_path.get(&note.path) else {
+                continue;
+            };
+            if !terms_lower.iter().any(|t| entry.content_lower.contains(t)) {
+                continue;
+            }
+
+            let lines: Vec<&str> = entry.content.lines().collect();
+            let mut idx = 0usize;
+            // Skip YAML frontmatter
+            if lines.first().map(|l| l.trim()) == Some("---") {
+                for (k, l) in lines.iter().enumerate().skip(1).take(120) {
+                    let t = l.trim();
+                    if t == "---" || t == "..." {
+                        idx = k + 1;
+                        break;
+                    }
+                }
+            }
+
+            let mut active_fence: Option<(char, usize)> = None;
+            while idx < lines.len() {
+                let line = lines[idx];
+                let trimmed = line.trim();
+                if let Some((fc, flen)) = active_fence {
+                    if is_fence_close(trimmed, fc, flen) {
+                        active_fence = None;
+                    }
+                    idx += 1;
+                    continue;
+                }
+                if let Some(open) = detect_fence_open(trimmed) {
+                    active_fence = Some(open);
+                    idx += 1;
+                    continue;
+                }
+
+                if let Some(matched_text) = find_first_unlinked_in_line(line, &term_re) {
+                    results.push(UnlinkedMention {
+                        source_path: entry.meta.path.clone(),
+                        source_name: entry.meta.name.clone(),
+                        line: idx + 1,
+                        matched_text,
+                        snippet: truncate_snippet(line, 140),
+                    });
+                    if results.len() >= max_results {
+                        return results;
+                    }
+                }
+                idx += 1;
+            }
+        }
+        results
+    }
+
+    /// Aggregates all Markdown checklist tasks (`- [ ]` / `- [x]`) across the vault in RAM.
+    pub fn list_tasks(&self) -> Vec<TaskItem> {
+        let mut tasks = Vec::new();
+        for note in &self.index.notes {
+            let Some(entry) = self.notes_by_path.get(&note.path) else {
+                continue;
+            };
+            if !entry.content.contains("[ ]")
+                && !entry.content.contains("[x]")
+                && !entry.content.contains("[X]")
+            {
+                continue;
+            }
+            let lines: Vec<&str> = entry.content.lines().collect();
+            let mut idx = 0usize;
+            if lines.first().map(|l| l.trim()) == Some("---") {
+                for (k, l) in lines.iter().enumerate().skip(1).take(120) {
+                    let t = l.trim();
+                    if t == "---" || t == "..." {
+                        idx = k + 1;
+                        break;
+                    }
+                }
+            }
+            let mut active_fence: Option<(char, usize)> = None;
+            while idx < lines.len() {
+                let line = lines[idx];
+                let trimmed = line.trim();
+                if let Some((fc, flen)) = active_fence {
+                    if is_fence_close(trimmed, fc, flen) {
+                        active_fence = None;
+                    }
+                    idx += 1;
+                    continue;
+                }
+                if let Some(open) = detect_fence_open(trimmed) {
+                    active_fence = Some(open);
+                    idx += 1;
+                    continue;
+                }
+                if let Some(caps) = TASK_LINE_RE.captures(line) {
+                    let done = caps.get(1).map(|m| m.as_str() != " ").unwrap_or(false);
+                    let raw_text = caps.get(2).map(|m| m.as_str().trim()).unwrap_or("");
+                    let mut task_tags: Vec<String> = Vec::new();
+                    for tm in TAG_RE.captures_iter(raw_text) {
+                        if let Some(tg) = tm.get(1) {
+                            let lower = tg.as_str().to_lowercase();
+                            if !task_tags.contains(&lower) {
+                                task_tags.push(lower);
+                            }
+                        }
+                    }
+                    // Also inherit note-level tags if useful? Keep explicit task tags + note tags merged without duplicates
+                    for nt in &entry.meta.tags {
+                        if !task_tags.contains(nt) {
+                            task_tags.push(nt.clone());
+                        }
+                    }
+                    let due_date = DUE_DATE_RE
+                        .captures(raw_text)
+                        .and_then(|c| c.get(1))
+                        .map(|m| m.as_str().to_string());
+                    tasks.push(TaskItem {
+                        path: entry.meta.path.clone(),
+                        name: entry.meta.name.clone(),
+                        folder: entry.meta.folder.clone(),
+                        line: idx + 1,
+                        text: raw_text.to_string(),
+                        done,
+                        tags: task_tags,
+                        due_date,
+                    });
+                }
+                idx += 1;
+            }
+        }
+        tasks
+    }
+
+    /// Advanced full-text search in RAM supporting Regex, Case-Sensitive, folder, and tag filters.
+    pub fn search_advanced(&self, opts: &SearchOptions) -> Result<Vec<SearchMatch>, String> {
+        let q = opts.query.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let max_results = opts.max_results.unwrap_or(150).clamp(1, 500);
+        let folder_filter = opts
+            .folder
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_matches('/').to_lowercase());
+        let tag_filter = opts
+            .tag
+            .as_deref()
+            .map(|s| s.trim().trim_start_matches('#').to_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let compiled_re = if opts.regex {
+            let pat = if opts.case_sensitive {
+                q.to_string()
+            } else {
+                format!("(?i){}", q)
+            };
+            Some(Regex::new(&pat).map_err(|e| format!("Invalid regex: {}", e))?)
+        } else {
+            None
+        };
+        let q_lower = q.to_lowercase();
+
+        let mut matches = Vec::new();
+        for note in &self.index.notes {
+            if let Some(ref ff) = folder_filter {
+                let nf = note.folder.to_lowercase();
+                if nf != *ff && !nf.starts_with(&format!("{}/", ff)) {
+                    continue;
+                }
+            }
+            if let Some(ref tf) = tag_filter {
+                if !note.tags.iter().any(|t| t == tf) {
+                    continue;
+                }
+            }
+            let Some(entry) = self.notes_by_path.get(&note.path) else {
+                continue;
+            };
+            if compiled_re.is_none() {
+                if opts.case_sensitive {
+                    if !entry.content.contains(q) {
+                        continue;
+                    }
+                } else if !entry.content_lower.contains(&q_lower) {
+                    continue;
+                }
+            }
+
+            for (idx, line) in entry.content.lines().enumerate() {
+                let is_hit = if let Some(ref re) = compiled_re {
+                    re.is_match(line)
+                } else if opts.case_sensitive {
+                    line.contains(q)
+                } else {
+                    line.to_lowercase().contains(&q_lower)
+                };
+                if is_hit {
+                    matches.push(SearchMatch {
+                        path: entry.meta.path.clone(),
+                        name: entry.meta.name.clone(),
+                        line: idx + 1,
+                        snippet: line.trim().chars().take(160).collect(),
+                    });
+                    if matches.len() >= max_results {
+                        return Ok(matches);
+                    }
+                }
+            }
+        }
+        Ok(matches)
+    }
+
+    /// Replaces matching occurrences across filtered vault notes atomically and updates RAM cache.
+    pub fn replace_in_vault(
+        &mut self,
+        opts: &SearchOptions,
+        replacement: &str,
+    ) -> Result<ReplaceResult, String> {
+        let q = opts.query.trim();
+        if q.is_empty() {
+            return Err("Search query cannot be empty".to_string());
+        }
+        let pat = if opts.regex {
+            if opts.case_sensitive {
+                q.to_string()
+            } else {
+                format!("(?i){}", q)
+            }
+        } else if opts.case_sensitive {
+            regex::escape(q)
+        } else {
+            format!("(?i){}", regex::escape(q))
+        };
+        let re = Regex::new(&pat).map_err(|e| format!("Invalid regex: {}", e))?;
+
+        let folder_filter = opts
+            .folder
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_matches('/').to_lowercase());
+        let tag_filter = opts
+            .tag
+            .as_deref()
+            .map(|s| s.trim().trim_start_matches('#').to_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let target_paths: Vec<String> = self
+            .index
+            .notes
+            .iter()
+            .filter(|note| {
+                if let Some(ref ff) = folder_filter {
+                    let nf = note.folder.to_lowercase();
+                    if nf != *ff && !nf.starts_with(&format!("{}/", ff)) {
+                        return false;
+                    }
+                }
+                if let Some(ref tf) = tag_filter {
+                    if !note.tags.iter().any(|t| t == tf) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .map(|n| n.path.clone())
+            .collect();
+
+        let mut files_updated = 0usize;
+        let mut replacements = 0usize;
+        let mut updated_paths = Vec::new();
+        let mut pending_updates: Vec<(String, String)> = Vec::new();
+
+        for rel_path in target_paths {
+            let Some(entry) = self.notes_by_path.get(&rel_path) else {
+                continue;
+            };
+            let count = re.find_iter(&entry.content).count();
+            if count == 0 {
+                continue;
+            }
+            let next_content = re.replace_all(&entry.content, replacement).to_string();
+            let full = crate::vault::safe_resolve(&self.vault_root, &rel_path)?;
+            crate::vault::write_atomic(&full, &next_content).map_err(|e| e.to_string())?;
+            files_updated += 1;
+            replacements += count;
+            updated_paths.push(rel_path.clone());
+            pending_updates.push((rel_path, next_content));
+        }
+
+        if !pending_updates.is_empty() {
+            for (rel_path, next_content) in pending_updates {
+                let cached = parse_cached_note_entry(&rel_path, next_content);
+                self.notes_by_path.insert(rel_path, cached);
+            }
+            self.index = assemble_vault_index(&self.notes_by_path, &self.assets);
+        }
+
+        Ok(ReplaceResult {
+            files_updated,
+            replacements,
+            updated_paths,
+        })
+    }
+
+    /// Lists image/attachment files in the vault not referenced by any Markdown note.
+    pub fn find_orphan_attachments(&self) -> Vec<OrphanAttachment> {
+        // Deduplicate canonical rel_paths from self.assets
+        let mut unique_assets: Vec<String> = self
+            .assets
+            .values()
+            .cloned()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        unique_assets.sort_by_key(|p| p.to_lowercase());
+
+        let mut orphans = Vec::new();
+        for rel_path in unique_assets {
+            let file_name = Path::new(&rel_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&rel_path)
+                .to_string();
+            let rel_lower = rel_path.to_lowercase();
+            let name_lower = file_name.to_lowercase();
+            let encoded_name = name_lower.replace(' ', "%20");
+
+            let is_referenced = self.notes_by_path.values().any(|entry| {
+                entry.content_lower.contains(&name_lower)
+                    || entry.content_lower.contains(&rel_lower)
+                    || entry.content_lower.contains(&encoded_name)
+            });
+
+            if !is_referenced {
+                let size_bytes = self
+                    .vault_root
+                    .join(&rel_path)
+                    .metadata()
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                orphans.push(OrphanAttachment {
+                    rel_path,
+                    file_name,
+                    size_bytes,
+                });
+            }
+        }
+        orphans
+    }
+}
+
+/// Toggles a Markdown task checkbox on `line_no` (1-based) in `rel_path` atomically.
+pub fn toggle_task_in_file(
+    vault_root: &Path,
+    rel_path: &str,
+    line_no: usize,
+) -> Result<String, String> {
+    let full = crate::vault::safe_resolve(vault_root, rel_path)?;
+    let content = fs::read_to_string(&full).map_err(|e| e.to_string())?;
+    let line_ending = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    let trailing_newline = content.ends_with('\n');
+
+    let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+    if line_no == 0 || line_no > lines.len() {
+        return Err("Line number out of range".to_string());
+    }
+    let line = &lines[line_no - 1];
+    let updated_line = if let Some(pos) = line.find("[ ]") {
+        format!("{}[x]{}", &line[..pos], &line[pos + 3..])
+    } else if let Some(pos) = line.find("[x]") {
+        format!("{}[ ]{}", &line[..pos], &line[pos + 3..])
+    } else if let Some(pos) = line.find("[X]") {
+        format!("{}[ ]{}", &line[..pos], &line[pos + 3..])
+    } else {
+        return Err("No task checkbox found on target line".to_string());
+    };
+    lines[line_no - 1] = updated_line;
+
+    let mut next_content = lines.join(line_ending);
+    if trailing_newline {
+        next_content.push_str(line_ending);
+    }
+    crate::vault::write_atomic(&full, &next_content).map_err(|e| e.to_string())?;
+    Ok(next_content)
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn masked_unlinked_ranges(line: &str) -> Vec<(usize, usize)> {
+    let mut blocked: Vec<(usize, usize)> = Vec::new();
+    // Block inline code spans `...`
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'`' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                blocked.push((start, i + 1));
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    // Block existing [[...]] wikilinks and markdown links [..](..)
+    for m in WIKILINK_RE.find_iter(line) {
+        blocked.push((m.start(), m.end()));
+    }
+    blocked
+}
+
+fn find_first_unlinked_in_line(line: &str, term_re: &Regex) -> Option<String> {
+    let blocked = masked_unlinked_ranges(line);
+    for m in term_re.find_iter(line) {
+        let start = m.start();
+        let end = m.end();
+        if blocked.iter().any(|&(bs, be)| start < be && end > bs) {
+            continue;
+        }
+        let prev_ok = line[..start]
+            .chars()
+            .next_back()
+            .map(|c| !is_word_char(c))
+            .unwrap_or(true);
+        let next_ok = line[end..]
+            .chars()
+            .next()
+            .map(|c| !is_word_char(c))
+            .unwrap_or(true);
+        if prev_ok && next_ok {
+            return Some(m.as_str().to_string());
+        }
+    }
+    None
+}
+
+/// Converts a single unlinked mention on `line_no` (1-based) of `source_rel_path` into a `[[wikilink]]`.
+pub fn link_unlinked_mention_in_file(
+    vault_root: &Path,
+    source_rel_path: &str,
+    line_no: usize,
+    matched_text: &str,
+    target_name: &str,
+) -> Result<String, String> {
+    let full = crate::vault::safe_resolve(vault_root, source_rel_path)?;
+    let content = fs::read_to_string(&full).map_err(|e| e.to_string())?;
+    let line_ending = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    let trailing_newline = content.ends_with('\n');
+
+    let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+    if line_no == 0 || line_no > lines.len() {
+        return Err("Line number out of range".to_string());
+    }
+
+    let line = &lines[line_no - 1];
+    let term_re = Regex::new(&format!("(?i){}", regex::escape(matched_text)))
+        .map_err(|e| e.to_string())?;
+    let blocked = masked_unlinked_ranges(line);
+
+    let mut found_span: Option<(usize, usize, String)> = None;
+    for m in term_re.find_iter(line) {
+        let start = m.start();
+        let end = m.end();
+        if blocked.iter().any(|&(bs, be)| start < be && end > bs) {
+            continue;
+        }
+        let prev_ok = line[..start]
+            .chars()
+            .next_back()
+            .map(|c| !is_word_char(c))
+            .unwrap_or(true);
+        let next_ok = line[end..]
+            .chars()
+            .next()
+            .map(|c| !is_word_char(c))
+            .unwrap_or(true);
+        if prev_ok && next_ok {
+            found_span = Some((start, end, m.as_str().to_string()));
+            break;
+        }
+    }
+
+    let Some((start, end, actual)) = found_span else {
+        return Err("Mention no longer found on target line".to_string());
+    };
+
+    let replacement = if actual.eq_ignore_ascii_case(target_name) {
+        format!("[[{}]]", target_name)
+    } else {
+        format!("[[{}|{}]]", target_name, actual)
+    };
+
+    let mut new_line = String::with_capacity(line.len() + replacement.len());
+    new_line.push_str(&line[..start]);
+    new_line.push_str(&replacement);
+    new_line.push_str(&line[end..]);
+    lines[line_no - 1] = new_line;
+
+    let mut next_content = lines.join(line_ending);
+    if trailing_newline {
+        next_content.push_str(line_ending);
+    }
+    crate::vault::write_atomic(&full, &next_content).map_err(|e| e.to_string())?;
+    Ok(next_content)
+}
+
+#[allow(dead_code)]
+pub fn build_vault_index(vault_root: &Path) -> VaultIndex {
+    VaultCache::build(vault_root).index
 }
 
 /// Updates `[[OldName]]`, `[[OldName#Heading]]`, `[[OldName|Alias]]`, and `[[old/path]]`
@@ -604,6 +1361,7 @@ pub fn update_wikilinks_for_rename(
     Ok(updated_files)
 }
 
+#[allow(dead_code)]
 pub fn search_vault_content(
     vault_root: &Path,
     query: &str,
@@ -814,6 +1572,163 @@ tags:
             updated,
             "Veja [[Novo]], [[Novo#Secao]], e [[Novo|Apelido]]."
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_cache_upsert_remove_and_ram_search() {
+        let dir = std::env::temp_dir().join("monomd_test_vault_cache");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("notes")).unwrap();
+        fs::write(dir.join("notes/Alpha.md"), "# Alpha\nLigado a [[Beta]] #rust").unwrap();
+
+        let mut cache = VaultCache::build(&dir);
+        assert_eq!(cache.index.notes.len(), 1);
+        assert_eq!(cache.search("ligado", 10).len(), 1);
+
+        // Incremental upsert in RAM without touching disk
+        cache.upsert_note("notes/Beta.md", "# Beta\nConteudo incremental #tauri");
+        assert_eq!(cache.index.notes.len(), 2);
+        assert_eq!(
+            cache.index.backlinks.get("notes/Beta.md").map(Vec::len),
+            Some(1)
+        );
+        let hits = cache.search("incremental", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "notes/Beta.md");
+
+        // Remove folder subtree
+        cache.remove_entry("notes");
+        assert!(cache.index.notes.is_empty());
+        assert!(cache.search("incremental", 10).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finds_and_links_unlinked_mentions_by_title_and_alias() {
+        let dir = std::env::temp_dir().join("monomd_test_unlinked_mentions");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("Arquitetura.md"),
+            "---\naliases: [ArchGuide]\n---\n# Arquitetura\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Notas.md"),
+            "Estudar Arquitetura hoje.\nJa linkado [[Arquitetura]].\nVer ArchGuide depois.\n```\nArquitetura em codigo\n```\n",
+        )
+        .unwrap();
+
+        let mut cache = VaultCache::build(&dir);
+        let mentions = cache.find_unlinked_mentions("Arquitetura.md", 20);
+        assert_eq!(mentions.len(), 2);
+        assert_eq!(mentions[0].line, 1);
+        assert_eq!(mentions[0].matched_text, "Arquitetura");
+        assert_eq!(mentions[1].line, 3);
+        assert_eq!(mentions[1].matched_text, "ArchGuide");
+
+        let updated = link_unlinked_mention_in_file(
+            &dir,
+            "Notas.md",
+            3,
+            "ArchGuide",
+            "Arquitetura",
+        )
+        .unwrap();
+        assert!(updated.contains("Ver [[Arquitetura|ArchGuide]] depois."));
+        cache.upsert_note("Notas.md", &updated);
+        let remaining = cache.find_unlinked_mentions("Arquitetura.md", 20);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].line, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lists_and_toggles_vault_tasks_ignoring_code_blocks() {
+        let dir = std::env::temp_dir().join("monomd_test_vault_tasks");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("work")).unwrap();
+        fs::write(
+            dir.join("work/Sprint.md"),
+            "# Sprint\n- [ ] Revisar PR #dev 📅 2026-12-10\n- [x] Deploy staging\n```md\n- [ ] Tarefa em codigo\n```\n",
+        )
+        .unwrap();
+
+        let mut cache = VaultCache::build(&dir);
+        let tasks = cache.list_tasks();
+        assert_eq!(tasks.len(), 2);
+        assert!(!tasks[0].done);
+        assert_eq!(tasks[0].due_date.as_deref(), Some("2026-12-10"));
+        assert!(tasks[0].tags.contains(&"dev".to_string()));
+        assert!(tasks[1].done);
+
+        let updated = toggle_task_in_file(&dir, "work/Sprint.md", 2).unwrap();
+        assert!(updated.contains("- [x] Revisar PR #dev"));
+        cache.upsert_note("work/Sprint.md", &updated);
+        let after = cache.list_tasks();
+        assert!(after[0].done);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn advanced_search_replace_and_orphan_attachments() {
+        let dir = std::env::temp_dir().join("monomd_test_adv_search_orphans");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("docs")).unwrap();
+        fs::create_dir_all(dir.join("assets")).unwrap();
+        fs::write(
+            dir.join("docs/Guide.md"),
+            "# Guide\nUse FooBar123 and ![used](assets/used.png) #dev\n",
+        )
+        .unwrap();
+        fs::write(dir.join("assets/used.png"), b"png1").unwrap();
+        fs::write(dir.join("assets/orphan.webp"), b"webp2").unwrap();
+
+        let mut cache = VaultCache::build(&dir);
+
+        // Regex + case-sensitive search
+        let hits = cache
+            .search_advanced(&SearchOptions {
+                query: "FooBar\\d+".to_string(),
+                regex: true,
+                case_sensitive: true,
+                folder: Some("docs".to_string()),
+                tag: Some("dev".to_string()),
+                max_results: Some(20),
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "docs/Guide.md");
+
+        // Replace in vault
+        let rep = cache
+            .replace_in_vault(
+                &SearchOptions {
+                    query: "FooBar\\d+".to_string(),
+                    regex: true,
+                    case_sensitive: true,
+                    folder: Some("docs".to_string()),
+                    tag: None,
+                    max_results: None,
+                },
+                "MonoMD",
+            )
+            .unwrap();
+        assert_eq!(rep.files_updated, 1);
+        assert_eq!(rep.replacements, 1);
+        assert!(fs::read_to_string(dir.join("docs/Guide.md"))
+            .unwrap()
+            .contains("Use MonoMD"));
+
+        // Orphan attachments detection
+        let orphans = cache.find_orphan_attachments();
+        assert_eq!(orphans.len(), 1);
+        assert_eq!(orphans[0].rel_path, "assets/orphan.webp");
 
         let _ = fs::remove_dir_all(&dir);
     }

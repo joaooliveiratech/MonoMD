@@ -91,18 +91,107 @@ function normalizeHeading(text: string): string {
 }
 
 /**
- * Extracts a heading section (`# Heading` through the line before the next heading
- * of equal or higher level), ignoring YAML frontmatter and fenced code blocks.
+ * Finds the 1-based line number of a block reference anchor (`^block-id`) in a Markdown note,
+ * ignoring YAML frontmatter and fenced code blocks.
+ */
+export function findBlockIdLine(markdown: string, rawBlockId: string): number | null {
+  const cleanId = rawBlockId.trim().replace(/^\^/, "").toLowerCase();
+  if (!cleanId) return null;
+  const lines = markdown.split(/\r?\n/);
+  let i = 0;
+  if (lines.length >= 3 && lines[0].trim() === "---") {
+    for (let k = 1; k < Math.min(lines.length, 120); k++) {
+      const t = lines[k].trim();
+      if (t === "---" || t === "...") {
+        i = k + 1;
+        break;
+      }
+    }
+  }
+  let fence: { char: string; len: number } | null = null;
+  const idRe = /(?:^|\s)\^([A-Za-z0-9_-]+)\s*$/;
+  for (; i < lines.length; i++) {
+    const line = lines[i];
+    if (fence) {
+      if (isCloseFence(line, fence.char, fence.len)) fence = null;
+      continue;
+    }
+    const open = detectFence(line);
+    if (open) {
+      fence = { char: open.char, len: open.len };
+      continue;
+    }
+    const m = idRe.exec(line);
+    if (m && m[1].toLowerCase() === cleanId) {
+      return i + 1;
+    }
+  }
+  return null;
+}
+
+/**
+ * Extracts either a block reference (`^block-id`) or a heading section (`# Heading`
+ * through the line before the next heading of equal or higher level), ignoring YAML
+ * frontmatter and fenced code blocks.
  */
 export function extractMarkdownSection(
   markdown: string,
   sectionHeading: string
 ): string | null {
-  const target = normalizeHeading(sectionHeading);
-  if (!target) return null;
+  const trimmedRef = sectionHeading.trim();
+  if (!trimmedRef) return null;
 
   const body = stripFrontmatter(markdown);
   const lines = body.split(/\r?\n/);
+
+  // Block reference: ^block-id
+  if (trimmedRef.startsWith("^")) {
+    const targetId = trimmedRef.slice(1).trim().toLowerCase();
+    if (!targetId) return null;
+    const idRe = /(?:^|\s)\^([A-Za-z0-9_-]+)\s*$/;
+    let fence: { char: string; len: number } | null = null;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (fence) {
+        if (isCloseFence(line, fence.char, fence.len)) fence = null;
+        continue;
+      }
+      const open = detectFence(line);
+      if (open) {
+        fence = { char: open.char, len: open.len };
+        continue;
+      }
+      const m = idRe.exec(line);
+      if (m && m[1].toLowerCase() === targetId) {
+        const cleanedLine = line.replace(/\s*\^[A-Za-z0-9_-]+\s*$/, "").trimEnd();
+        // If standalone `^id` on its own line, grab the preceding contiguous block
+        if (!cleanedLine.trim()) {
+          let end = i - 1;
+          while (end >= 0 && lines[end].trim() === "") end--;
+          if (end < 0) return "";
+          let start = end;
+          while (start > 0 && lines[start - 1].trim() !== "") start--;
+          return lines.slice(start, end + 1).join("\n").trim();
+        }
+        // If list item or heading, return just that line; otherwise expand contiguous paragraph
+        if (/^\s*([-*+]|\d+\.|#{1,6})\s+/.test(cleanedLine)) {
+          return cleanedLine.trim();
+        }
+        let start = i;
+        while (start > 0 && lines[start - 1].trim() !== "") {
+          if (/^\s*(#{1,6}\s|[-*+]\s|\d+\.\s)/.test(lines[start - 1])) break;
+          start--;
+        }
+        const blockLines = [...lines.slice(start, i), cleanedLine];
+        return blockLines.join("\n").trim();
+      }
+    }
+    return null;
+  }
+
+  const target = normalizeHeading(trimmedRef);
+  if (!target) return null;
+
   let fence: { char: string; len: number } | null = null;
   let startIdx = -1;
   let matchedLevel = 0;

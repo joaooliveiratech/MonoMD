@@ -1,6 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import { Columns2, ExternalLink, FileText, X } from "lucide-react";
 import { readNoteFile } from "../lib/vaultApi";
+import {
+  extractMarkdownSection,
+  renderTranscludedMarkdownToHtml,
+  stripFrontmatter,
+} from "../lib/transclusion";
 import { t, useLanguage } from "../i18n";
 import type { NoteMeta } from "../types";
 
@@ -13,12 +18,15 @@ interface WikilinkHoverPreviewProps {
   hover: WikilinkHoverState | null;
   vaultPath: string;
   notes: NoteMeta[];
+  assets?: Record<string, string>;
   onMouseEnter: () => void;
   onMouseLeave: () => void;
   onOpenNote: (target: string) => void;
   onOpenInSplit: (relPath: string) => void;
   onClose: () => void;
 }
+
+const EMPTY_ASSETS: Record<string, string> = {};
 
 function escapeHtml(text: string): string {
   return text
@@ -28,103 +36,11 @@ function escapeHtml(text: string): string {
     .replace(/"/g, "&quot;");
 }
 
-function renderMiniMarkdown(md: string, headingFilter?: string): string {
-  let lines = md.split(/\r?\n/);
-
-  // Strip YAML frontmatter
-  if (lines.length >= 3 && lines[0].trim() === "---") {
-    for (let i = 1; i < Math.min(lines.length, 80); i++) {
-      if (lines[i].trim() === "---" || lines[i].trim() === "...") {
-        lines = lines.slice(i + 1);
-        break;
-      }
-    }
-  }
-
-  // If targeting a specific heading [[Note#Heading]], slice from that heading
-  if (headingFilter) {
-    const norm = headingFilter.trim().toLowerCase();
-    const idx = lines.findIndex((l) => {
-      const m = /^#{1,6}\s+(.+)$/.exec(l.trim());
-      return m && m[1].trim().toLowerCase().includes(norm);
-    });
-    if (idx !== -1) {
-      lines = lines.slice(idx);
-    }
-  }
-
-  const snippetLines = lines.slice(0, 48);
-  const out: string[] = [];
-  let inCode = false;
-
-  for (const raw of snippetLines) {
-    const trimmed = raw.trim();
-    if (/^(`{3,}|~{3,})/.test(trimmed)) {
-      inCode = !inCode;
-      continue;
-    }
-    if (inCode) {
-      out.push(`<div class="hover-code-line">${escapeHtml(raw)}</div>`);
-      continue;
-    }
-    if (!trimmed) {
-      out.push(`<div class="hover-spacer"></div>`);
-      continue;
-    }
-
-    const h = /^(#{1,6})\s+(.+)$/.exec(trimmed);
-    if (h) {
-      const lvl = Math.min(4, h[1].length);
-      out.push(`<div class="hover-h hover-h${lvl}">${formatMiniInline(h[2])}</div>`);
-      continue;
-    }
-
-    const task = /^[-*+]\s+\[([ xX])\]\s*(.*)$/.exec(trimmed);
-    if (task) {
-      const done = task[1].toLowerCase() === "x";
-      out.push(
-        `<div class="hover-li ${done ? "done" : ""}">${done ? "☑" : "☐"} ${formatMiniInline(task[2])}</div>`
-      );
-      continue;
-    }
-
-    const ul = /^[-*+]\s+(.*)$/.exec(trimmed);
-    if (ul) {
-      out.push(`<div class="hover-li">• ${formatMiniInline(ul[1])}</div>`);
-      continue;
-    }
-
-    if (trimmed.startsWith(">")) {
-      out.push(
-        `<div class="hover-quote">${formatMiniInline(trimmed.replace(/^>\s?/, ""))}</div>`
-      );
-      continue;
-    }
-
-    out.push(`<p class="hover-p">${formatMiniInline(trimmed)}</p>`);
-  }
-
-  return out.join("");
-}
-
-function formatMiniInline(raw: string): string {
-  let s = escapeHtml(raw);
-  s = s.replace(/`([^`]+)`/g, `<code class="cm-md-inline-code">$1</code>`);
-  s = s.replace(/\*\*([^*]+)\*\*/g, `<strong>$1</strong>`);
-  s = s.replace(/(?<!\*)\*([^*]+)\*(?!\*)/g, `<em>$1</em>`);
-  s = s.replace(/~~([^~]+)~~/g, `<del>$1</del>`);
-  s = s.replace(/==([^=]+)==/g, `<mark class="cm-md-highlight">$1</mark>`);
-  s = s.replace(
-    /\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g,
-    (_m, t, a) => `<span class="cm-md-wikilink">${a || t}</span>`
-  );
-  return s;
-}
-
 export function WikilinkHoverPreview({
   hover,
   vaultPath,
   notes,
+  assets = EMPTY_ASSETS,
   onMouseEnter,
   onMouseLeave,
   onOpenNote,
@@ -134,6 +50,28 @@ export function WikilinkHoverPreview({
   useLanguage();
   const [content, setContent] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+
+  // Close popover on Escape
+  useEffect(() => {
+    if (!hover) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [hover, onClose]);
+
+  const existingKeys = useMemo(() => {
+    const s = new Set<string>();
+    for (const n of notes) {
+      s.add(n.name.toLowerCase());
+      s.add(n.path.replace(/\.md$/i, "").toLowerCase());
+    }
+    return s;
+  }, [notes]);
 
   const parsed = useMemo(() => {
     if (!hover) return null;
@@ -179,13 +117,22 @@ export function WikilinkHoverPreview({
 
   const html = useMemo(() => {
     if (!content) return "";
-    return renderMiniMarkdown(content, parsed?.headingTarget);
-  }, [content, parsed?.headingTarget]);
+    const sliced = parsed?.headingTarget
+      ? extractMarkdownSection(content, parsed.headingTarget) ?? stripFrontmatter(content)
+      : stripFrontmatter(content);
+    // Cap preview to first ~80 lines so huge notes stay snappy
+    const capped = sliced.split(/\r?\n/).slice(0, 80).join("\n");
+    return renderTranscludedMarkdownToHtml(
+      capped,
+      existingKeys,
+      assets,
+      matchedPath || ""
+    );
+  }, [content, parsed?.headingTarget, existingKeys, assets, matchedPath]);
 
   if (!hover || !parsed) return null;
 
-  const popW = 380;
-  const popH = 290;
+  const popW = 400;
   const margin = 12;
   const vw = typeof window !== "undefined" ? window.innerWidth : 1200;
   const vh = typeof window !== "undefined" ? window.innerHeight : 800;
@@ -194,16 +141,21 @@ export function WikilinkHoverPreview({
   if (left + popW > vw - margin) {
     left = Math.max(margin, vw - popW - margin);
   }
-  const spaceBelow = vh - hover.rect.bottom;
-  const top =
-    spaceBelow >= popH + 14
-      ? hover.rect.bottom + 8
-      : Math.max(margin, hover.rect.top - popH - 8);
+  const spaceBelow = vh - hover.rect.bottom - margin - 8;
+  const spaceAbove = hover.rect.top - margin - 8;
+  const openBelow = spaceBelow >= 200 || spaceBelow >= spaceAbove;
+  const maxHeight = Math.max(180, Math.min(420, openBelow ? spaceBelow : spaceAbove));
+
+  const style: React.CSSProperties = openBelow
+    ? { left, top: hover.rect.bottom + 8, width: popW, maxHeight }
+    : { left, bottom: vh - hover.rect.top + 8, width: popW, maxHeight };
 
   return (
     <div
       className="wikilink-hover-popover"
-      style={{ left, top, width: popW }}
+      role="dialog"
+      aria-label={parsed.matched ? parsed.matched.name : parsed.noteTarget}
+      style={style}
       onMouseEnter={onMouseEnter}
       onMouseLeave={onMouseLeave}
     >
@@ -261,7 +213,7 @@ export function WikilinkHoverPreview({
           <div className="wikilink-hover-empty">{t("wikilink.loading")}</div>
         ) : (
           <div
-            className="wikilink-hover-content"
+            className="wikilink-hover-content cm-md-transclusion-body"
             dangerouslySetInnerHTML={{ __html: html || `<p class='hover-p'>${escapeHtml(t("wikilink.empty"))}</p>` }}
           />
         )}

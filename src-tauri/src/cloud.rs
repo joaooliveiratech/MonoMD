@@ -304,15 +304,97 @@ pub fn detect_cloud_providers(active_vault_path: Option<&str>) -> Vec<CloudProvi
     providers
 }
 
+/// Fast path: matches `vault_path` directly against known cloud roots without scanning all
+/// providers or listing candidate vaults across disk.
+fn match_active_cloud_provider(vp: &Path) -> Option<(String, String, PathBuf)> {
+    let home = dirs::home_dir()?;
+
+    // 1. iCloud Drive (macOS)
+    let icloud_root = home
+        .join("Library")
+        .join("Mobile Documents")
+        .join("com~apple~CloudDocs");
+    if vp.starts_with(&icloud_root) {
+        return Some(("icloud".to_string(), "iCloud Drive".to_string(), icloud_root));
+    }
+
+    // 2. macOS File Provider ~/Library/CloudStorage/<Provider>
+    let cloud_storage = home.join("Library").join("CloudStorage");
+    if let Ok(rel) = vp.strip_prefix(&cloud_storage) {
+        if let Some(first_comp) = rel.components().next() {
+            let folder_name = first_comp.as_os_str().to_string_lossy();
+            let folder_path = cloud_storage.join(first_comp.as_os_str());
+            if let Some(account) = folder_name.strip_prefix("GoogleDrive-") {
+                let root = resolve_google_drive_content_dir(&folder_path);
+                let label = if account.is_empty() {
+                    "Google Drive".to_string()
+                } else {
+                    format!("Google Drive ({})", account)
+                };
+                return Some(("google_drive".to_string(), label, root));
+            } else if let Some(account) = folder_name.strip_prefix("OneDrive-") {
+                let label = if account.is_empty() || account.eq_ignore_ascii_case("Personal") {
+                    "OneDrive".to_string()
+                } else {
+                    format!("OneDrive ({})", account)
+                };
+                return Some(("onedrive".to_string(), label, folder_path));
+            } else if folder_name == "Dropbox" || folder_name.starts_with("Dropbox-") {
+                let label = if folder_name == "Dropbox" {
+                    "Dropbox".to_string()
+                } else {
+                    folder_name.replace('-', " ")
+                };
+                return Some(("dropbox".to_string(), label, folder_path));
+            } else if folder_name == "Box" || folder_name.starts_with("Box-") {
+                return Some(("box".to_string(), "Box".to_string(), folder_path));
+            } else if folder_name.starts_with("ProtonDrive") {
+                return Some((
+                    "proton_drive".to_string(),
+                    "Proton Drive".to_string(),
+                    folder_path,
+                ));
+            }
+        }
+    }
+
+    // 3. Legacy / cross-platform direct folders under $HOME
+    let gdrive_legacy = resolve_google_drive_content_dir(&home.join("Google Drive"));
+    if vp.starts_with(&gdrive_legacy) {
+        return Some((
+            "google_drive".to_string(),
+            "Google Drive".to_string(),
+            gdrive_legacy,
+        ));
+    }
+
+    for (kind, label, folder_name) in [
+        ("onedrive", "OneDrive", "OneDrive"),
+        ("dropbox", "Dropbox", "Dropbox"),
+        ("box", "Box", "Box"),
+        ("proton_drive", "Proton Drive", "Proton Drive"),
+        ("pcloud", "pCloud Drive", "pCloud Drive"),
+        ("mega", "MEGA", "MEGA"),
+        ("nextcloud", "Nextcloud", "Nextcloud"),
+        ("syncthing", "Syncthing", "Sync"),
+    ] {
+        let root = home.join(folder_name);
+        if vp.starts_with(&root) {
+            return Some((kind.to_string(), label.to_string(), root));
+        }
+    }
+
+    None
+}
+
 pub fn get_active_cloud_status(vault_path: &str) -> ActiveCloudStatus {
     let vp = Path::new(vault_path);
-    let providers = detect_cloud_providers(Some(vault_path));
-    let matched = providers.into_iter().find(|p| p.is_active);
+    let matched = match_active_cloud_provider(vp);
 
     let mut evicted_icloud_count = 0usize;
     if matched
         .as_ref()
-        .map(|p| p.kind == "icloud")
+        .map(|(kind, _, _)| kind == "icloud")
         .unwrap_or(false)
         && vp.exists()
     {
@@ -330,12 +412,12 @@ pub fn get_active_cloud_status(vault_path: &str) -> ActiveCloudStatus {
         }
     }
 
-    if let Some(p) = matched {
+    if let Some((kind, name, root)) = matched {
         ActiveCloudStatus {
             is_cloud: true,
-            provider_kind: p.kind,
-            provider_name: p.name,
-            root_path: Some(p.root_path),
+            provider_kind: kind,
+            provider_name: name,
+            root_path: Some(root.to_string_lossy().to_string()),
             evicted_icloud_count,
         }
     } else {

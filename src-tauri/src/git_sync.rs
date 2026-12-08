@@ -1,7 +1,11 @@
+use once_cell::sync::OnceCell;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+static CACHED_GIT_VERSION: OnceCell<Option<String>> = OnceCell::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteRepoItem {
@@ -158,44 +162,138 @@ fn run_git(vault_root: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 fn git_version() -> Option<String> {
-    let out = Command::new(find_cli_binary("git"))
-        .arg("--version")
-        .env("PATH", extended_path_env())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if text.is_empty() {
-        None
+    CACHED_GIT_VERSION
+        .get_or_init(|| {
+            let out = Command::new(find_cli_binary("git"))
+                .arg("--version")
+                .env("PATH", extended_path_env())
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if text.is_empty() {
+                None
+            } else {
+                Some(text)
+            }
+        })
+        .clone()
+}
+
+struct ParsedPorcelainV2 {
+    branch: String,
+    ahead: usize,
+    behind: usize,
+    has_upstream: bool,
+    changed_files: Vec<GitFileChange>,
+}
+
+fn classify_xy_status(xy: &str) -> &'static str {
+    if xy.contains('U') {
+        "conflict"
+    } else if xy.contains('A') {
+        "added"
+    } else if xy.contains('D') {
+        "deleted"
+    } else if xy.contains('R') {
+        "renamed"
     } else {
-        Some(text)
+        "modified"
     }
 }
 
-fn parse_porcelain_status(raw: &str) -> Vec<GitFileChange> {
-    let mut changes = Vec::new();
+fn parse_porcelain_v2_status(raw: &str) -> ParsedPorcelainV2 {
+    let mut branch = String::new();
+    let mut ahead = 0usize;
+    let mut behind = 0usize;
+    let mut has_upstream = false;
+    let mut changed_files = Vec::new();
+
     for line in raw.lines() {
-        if line.len() < 4 {
-            continue;
+        if let Some(rest) = line.strip_prefix("# branch.head ") {
+            let b = rest.trim();
+            branch = if b == "(detached)" {
+                "HEAD".to_string()
+            } else {
+                b.to_string()
+            };
+        } else if let Some(rest) = line.strip_prefix("# branch.ab ") {
+            has_upstream = true;
+            for part in rest.split_whitespace() {
+                if let Some(a) = part.strip_prefix('+') {
+                    ahead = a.parse::<usize>().unwrap_or(0);
+                } else if let Some(b) = part.strip_prefix('-') {
+                    behind = b.parse::<usize>().unwrap_or(0);
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("1 ") {
+            // 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>
+            let mut parts = rest.splitn(8, ' ');
+            let xy = parts.next().unwrap_or("..");
+            if let Some(path) = parts.nth(6) {
+                changed_files.push(GitFileChange {
+                    status: classify_xy_status(xy).to_string(),
+                    path: path.trim().trim_matches('"').to_string(),
+                });
+            }
+        } else if let Some(rest) = line.strip_prefix("2 ") {
+            // 2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path><sep><origPath>
+            let mut parts = rest.splitn(9, ' ');
+            let xy = parts.next().unwrap_or("R.");
+            if let Some(paths) = parts.nth(7) {
+                let target_path = paths.split('\t').next().unwrap_or(paths);
+                changed_files.push(GitFileChange {
+                    status: classify_xy_status(xy).to_string(),
+                    path: target_path.trim().trim_matches('"').to_string(),
+                });
+            }
+        } else if let Some(rest) = line.strip_prefix("u ") {
+            // u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>
+            let mut parts = rest.splitn(10, ' ');
+            if let Some(path) = parts.nth(9) {
+                changed_files.push(GitFileChange {
+                    status: "conflict".to_string(),
+                    path: path.trim().trim_matches('"').to_string(),
+                });
+            }
+        } else if let Some(rest) = line.strip_prefix("? ") {
+            changed_files.push(GitFileChange {
+                status: "untracked".to_string(),
+                path: rest.trim().trim_matches('"').to_string(),
+            });
         }
-        let code = line[..2].trim();
-        let raw_path = line[3..].trim().trim_matches('"');
-        let status = match code {
-            "??" => "untracked",
-            c if c.contains('A') => "added",
-            c if c.contains('D') => "deleted",
-            c if c.contains('R') => "renamed",
-            c if c.contains('U') => "conflict",
-            _ => "modified",
-        };
-        changes.push(GitFileChange {
-            status: status.to_string(),
-            path: raw_path.to_string(),
-        });
     }
-    changes
+
+    if branch.is_empty() {
+        branch = "main".to_string();
+    }
+
+    ParsedPorcelainV2 {
+        branch,
+        ahead,
+        behind,
+        has_upstream,
+        changed_files,
+    }
+}
+
+fn read_local_git_config(vault_root: &Path) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(out) = run_git(vault_root, &["config", "--local", "--list"]) else {
+        return map;
+    };
+    for line in out.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if !val.is_empty() {
+                map.insert(key, val.to_string());
+            }
+        }
+    }
+    map
 }
 
 fn parse_ahead_behind(vault_root: &Path, branch: &str, has_remote: bool) -> (usize, usize) {
@@ -312,32 +410,31 @@ pub fn get_git_status(vault_root: &Path) -> GitStatus {
         };
     }
 
-    let branch = run_git(vault_root, &["symbolic-ref", "--short", "HEAD"])
-        .or_else(|_| run_git(vault_root, &["rev-parse", "--abbrev-ref", "HEAD"]))
-        .unwrap_or_else(|_| "main".to_string());
+    let status_raw = run_git(vault_root, &["status", "--porcelain=v2", "--branch"])
+        .unwrap_or_default();
+    let parsed_status = parse_porcelain_v2_status(&status_raw);
+    let branch = parsed_status.branch;
+    let changed_files = parsed_status.changed_files;
 
-    let remote_url = run_git(vault_root, &["remote", "get-url", "origin"])
-        .ok()
-        .filter(|s| !s.is_empty());
-
+    let local_cfg = read_local_git_config(vault_root);
+    let remote_url = local_cfg.get("remote.origin.url").cloned();
     let provider = remote_url
         .as_deref()
         .map(detect_git_provider)
         .unwrap_or_else(|| "none".to_string());
-
-    let porcelain = run_git(vault_root, &["status", "--porcelain"]).unwrap_or_default();
-    let changed_files = parse_porcelain_status(&porcelain);
     let has_remote = remote_url.is_some();
-    let (ahead, behind) = parse_ahead_behind(vault_root, &branch, has_remote);
-    let local_author_name = run_git(vault_root, &["config", "--local", "--get", "user.name"])
-        .ok()
-        .filter(|s| !s.is_empty());
-    let local_author_email = run_git(vault_root, &["config", "--local", "--get", "user.email"])
-        .ok()
-        .filter(|s| !s.is_empty());
-    let local_signing_key = run_git(vault_root, &["config", "--local", "--get", "user.signingkey"])
-        .ok()
-        .filter(|s| !s.is_empty());
+
+    let (ahead, behind) = if parsed_status.has_upstream {
+        (parsed_status.ahead, parsed_status.behind)
+    } else if has_remote {
+        parse_ahead_behind(vault_root, &branch, true)
+    } else {
+        (0, 0)
+    };
+
+    let local_author_name = local_cfg.get("user.name").cloned();
+    let local_author_email = local_cfg.get("user.email").cloned();
+    let local_signing_key = local_cfg.get("user.signingkey").cloned();
     let recent_commits = read_recent_commits(vault_root);
 
     GitStatus {
@@ -1293,6 +1390,108 @@ pub fn git_create_and_connect_repo(
             Ok(get_git_status(vault_root))
         }
         _ => Err("Automatic repository creation requires GitHub (gh) or GitLab (glab) CLI".to_string()),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoteVersionEntry {
+    pub full_hash: String,
+    pub short_hash: String,
+    pub message: String,
+    pub date: String,
+    pub author: String,
+}
+
+fn is_valid_commit_hash(hash: &str) -> bool {
+    let len = hash.len();
+    (4..=40).contains(&len) && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn git_note_history(
+    vault_root: &Path,
+    rel_path: &str,
+    limit: usize,
+) -> Result<Vec<NoteVersionEntry>, String> {
+    let _ = crate::vault::safe_resolve(vault_root, rel_path)?;
+    let lim = limit.clamp(1, 100).to_string();
+    let out = run_git(
+        vault_root,
+        &[
+            "log",
+            "-n",
+            &lim,
+            "--follow",
+            "--pretty=format:%H\t%h\t%s\t%cr\t%an",
+            "--",
+            rel_path,
+        ],
+    )?;
+    let entries = out
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(5, '\t');
+            let full_hash = parts.next()?.trim().to_string();
+            let short_hash = parts.next()?.trim().to_string();
+            let message = parts.next()?.trim().to_string();
+            let date = parts.next().unwrap_or("").trim().to_string();
+            let author = parts.next().unwrap_or("").trim().to_string();
+            if full_hash.is_empty() {
+                None
+            } else {
+                Some(NoteVersionEntry {
+                    full_hash,
+                    short_hash,
+                    message,
+                    date,
+                    author,
+                })
+            }
+        })
+        .collect();
+    Ok(entries)
+}
+
+pub fn git_note_diff(
+    vault_root: &Path,
+    rel_path: &str,
+    commit_hash: &str,
+) -> Result<String, String> {
+    let _ = crate::vault::safe_resolve(vault_root, rel_path)?;
+    let clean_hash = commit_hash.trim();
+    if !is_valid_commit_hash(clean_hash) {
+        return Err("Invalid commit hash".to_string());
+    }
+    run_git(
+        vault_root,
+        &["show", "--no-color", "--format=", clean_hash, "--", rel_path],
+    )
+}
+
+pub fn git_note_content_at(
+    vault_root: &Path,
+    rel_path: &str,
+    commit_hash: &str,
+) -> Result<String, String> {
+    let _ = crate::vault::safe_resolve(vault_root, rel_path)?;
+    let clean_hash = commit_hash.trim();
+    if !is_valid_commit_hash(clean_hash) {
+        return Err("Invalid commit hash".to_string());
+    }
+    let normalized = rel_path.replace('\\', "/");
+    let spec = format!("{}:{}", clean_hash, normalized);
+    let mut cmd = Command::new(find_cli_binary("git"));
+    cmd.current_dir(vault_root)
+        .args(["show", &spec])
+        .env("PATH", extended_path_env())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C");
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Failed to execute git show: {}", e))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
     }
 }
 

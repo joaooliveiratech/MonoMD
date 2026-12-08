@@ -9,7 +9,13 @@ import type {
   GitStatus,
   GitSyncResult,
   HeadingItem,
+  NoteVersionEntry,
+  OrphanAttachment,
+  ReplaceResult,
   SearchMatch,
+  SearchOptions,
+  TaskItem,
+  UnlinkedMention,
   VaultIndex,
 } from "../types";
 
@@ -92,6 +98,98 @@ export async function getNoteHeadings(content: string): Promise<HeadingItem[]> {
 
 export async function searchVault(vaultPath: string, query: string): Promise<SearchMatch[]> {
   return invoke<SearchMatch[]>("search_vault", { vaultPath, query });
+}
+
+export async function findUnlinkedMentions(
+  vaultPath: string,
+  targetPath: string
+): Promise<UnlinkedMention[]> {
+  return invoke<UnlinkedMention[]>("find_unlinked_mentions", { vaultPath, targetPath });
+}
+
+export async function linkUnlinkedMention(
+  vaultPath: string,
+  sourcePath: string,
+  line: number,
+  matchedText: string,
+  targetName: string
+): Promise<void> {
+  return invoke<void>("link_unlinked_mention", {
+    vaultPath,
+    sourcePath,
+    line,
+    matchedText,
+    targetName,
+  });
+}
+
+export async function listVaultTasks(vaultPath: string): Promise<TaskItem[]> {
+  return invoke<TaskItem[]>("list_vault_tasks", { vaultPath });
+}
+
+export async function toggleVaultTask(
+  vaultPath: string,
+  relPath: string,
+  line: number
+): Promise<string> {
+  return invoke<string>("toggle_vault_task", { vaultPath, relPath, line });
+}
+
+export async function searchVaultAdvanced(
+  vaultPath: string,
+  options: SearchOptions
+): Promise<SearchMatch[]> {
+  return invoke<SearchMatch[]>("search_vault_advanced", { vaultPath, options });
+}
+
+export async function replaceInVault(
+  vaultPath: string,
+  options: SearchOptions,
+  replacement: string
+): Promise<ReplaceResult> {
+  return invoke<ReplaceResult>("replace_in_vault_cmd", {
+    vaultPath,
+    options,
+    replacement,
+  });
+}
+
+export async function findOrphanAttachments(
+  vaultPath: string
+): Promise<OrphanAttachment[]> {
+  return invoke<OrphanAttachment[]>("find_orphan_attachments_cmd", { vaultPath });
+}
+
+export async function gitNoteHistory(
+  vaultPath: string,
+  relPath: string,
+  limit = 40
+): Promise<NoteVersionEntry[]> {
+  return invoke<NoteVersionEntry[]>("git_note_history_cmd", {
+    vaultPath,
+    relPath,
+    limit,
+  });
+}
+
+export async function gitNoteDiff(
+  vaultPath: string,
+  relPath: string,
+  commitHash: string
+): Promise<string> {
+  return invoke<string>("git_note_diff_cmd", { vaultPath, relPath, commitHash });
+}
+
+export async function gitNoteContentAt(
+  vaultPath: string,
+  relPath: string,
+  commitHash: string
+): Promise<string> {
+  return invoke<string>("git_note_content_at_cmd", {
+    vaultPath,
+    relPath,
+    commitHash,
+  });
 }
 
 export interface SavedAttachment {

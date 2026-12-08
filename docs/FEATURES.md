@@ -4,56 +4,75 @@ This guide covers MonoMD's core Second Brain workflows and power-user features i
 
 ---
 
-## 1. Focus / Typewriter Mode & Estimated Reading Time
+## 1. True Live Preview, Interactive Frontmatter & Inline Tables
 
-MonoMD provides a distraction-free long-form writing workflow:
-
-- **Dedicated Shortcut:** Press `⌘⇧Y` (customizable in **Settings → Shortcuts**) or click the Focus icon in the top bar.
-- **Zen Mode Integration:** When in **Zen Mode** (`⌘⇧Z`), a floating **Focus / Typewriter** toggle appears in the top-right corner alongside the Exit Zen button.
-- **How It Works:**
-  - Keeps your active cursor line centered vertically in the editor viewport (with extra top/bottom scroll padding so even the first and last lines of a note can sit comfortably at eye level).
-  - Smoothly dims paragraphs outside the active paragraph block (`opacity: 0.26`), while hovering any dimmed paragraph gently raises contrast for quick scanning.
-- **Estimated Reading Time:** Automatically computes reading time at 200 WPM (`~3 min`) and displays it right next to the live word count in the bottom status bar.
+- **Interactive YAML Frontmatter Editor:** In Live Preview, the top frontmatter card renders typed inline controls directly synced to your YAML block:
+  - Checkboxes for booleans (`true` / `false`)
+  - Date pickers (`<input type="date">`) for ISO dates and date keys (`date`, `created`, `updated`, `due`, `deadline`)
+  - Editable chips with `+ tag` / `×` removal for `tags` and list fields (`aliases`, etc.)
+  - Inline text inputs, per-row remove buttons, `+ Add property` with vault-wide key autocomplete, and a `YAML` button to edit raw YAML at any time.
+- **Inline-Editable Markdown Tables:** Click any header or body cell in Live Preview to edit its content inline without collapsing the table into raw Markdown pipes. Hovering the table reveals `+ Row`, `+ Col`, and `MD` (raw Markdown) controls.
+- **Subtle Heading Syntax:** Heading `#` prefixes remain hidden while editing the heading text and only appear subtly when the caret touches the start of the line.
+- **Footnotes (`[^1]`):** Inline footnote references (`[^1]`) and definitions (`[^1]: note text`) are styled in Live Preview and rendered in a dedicated footnote section at the bottom of Preview Mode.
 
 ---
 
-## 2. Note & Section Transclusion (`![[...]]`)
+## 2. 100% Offline Math / LaTeX (KaTeX)
 
-Standard image embeds (`![[diagram.png]]` or `![[photo.webp|480]]`) continue to render images as before. When the target is a Markdown note instead of an image, MonoMD renders an **inline transclusion card** in both **Live Preview** and **Preview Mode**:
+Bundled **KaTeX** renders mathematical expressions completely offline (zero CDN or network requests):
+
+```markdown
+Inline energy equation: $E = mc^2$
+
+$$
+\int_0^1 x^2 \, dx = \frac{1}{3}
+$$
+```
+
+- Supported in **Live Preview**, **Preview Mode**, and **Standalone HTML / PDF Export** (rendered with native MathML in exported HTML so files stay lightweight and self-contained).
+- Automatically ignores currency values (`\$100`, `$ 50`) and prevents `*italic*` conflicts inside formulas.
+
+---
+
+## 3. Note, Section & Block Transclusion (`![[...]]`)
+
+Standard image embeds (`![[diagram.png]]` or `![[photo.webp|480]]`) render images with lightbox zoom. When the target is a Markdown note, MonoMD renders an **inline transclusion card** in both **Live Preview** and **Preview Mode**:
 
 ```markdown
 ![[Architecture Overview]]
 ![[Architecture Overview#Core Principles]]
+![[Architecture Overview#^key-insight]]
 ![[Architecture Overview#Core Principles|Design Tenets]]
 ```
 
-- **Full-Note Transclusion:** Strips leading YAML frontmatter and renders headings, lists, checklists, quotes, code blocks, wikilinks, and tags inline.
-- **Section Transclusion (`#Heading`):** Extracts only the matching heading and all sub-content until the next heading of equal or higher level (ignoring headings inside fenced code blocks).
-- **Quick Open & Edit:** Every transclusion card includes an **Open note** button (navigates directly to the source note) and an **Edit** button (reveals the raw `![[...]]` syntax).
+- **Full-Note, Section (`#Heading`) & Block (`#^id`) Transclusion:** Extracts either the entire note body, a specific heading section, or a single block anchored with `^block-id`.
+- **Direct Navigation:** Clicking `[[Note#^block-id]]` scrolls straight to the anchored block line.
+- **Rich Hover Preview:** Hovering any `[[wikilink]]` displays a dynamically sized rich Markdown preview (supporting tables, images, callouts, lists, and code blocks) that closes with `Escape`.
 - **Cycle Protection:** Nested transclusions inside an embedded note render as clickable wikilink chips to guarantee zero infinite recursion.
-- **Backlinks & Graph:** Transcluded notes are automatically indexed by Rust as outgoing links and backlinks.
 
 ---
 
-## 3. 100% Offline Export (HTML, PDF & Clean Markdown)
+## 4. Unlinked Mentions, Bookmarks, Recent Notes & Quick Vault Switcher
 
-All export commands are available in the **Command Palette** (`⌘K`) and the native **File** menu:
-
-| Format | What It Produces |
-| :--- | :--- |
-| **Standalone HTML** | Single self-contained `.html` file with your active MonoMD theme CSS variables, syntax-highlighted code blocks, inline rendered Mermaid `<svg>` diagrams, expanded note transclusions, rendered Dataview `query` tables, and base64-inlined local vault images. |
-| **PDF (Native Print Dialog)** | Renders the exact same theme-styled HTML document (with print-optimized `@media print` pagination) into a hidden print frame and invokes macOS's native Print / Save as PDF sheet — 100% offline. |
-| **Clean Markdown** | Strips YAML frontmatter, expands note transclusions inline, and converts `[[Target\|Alias]]` / `[[Target]]` wikilinks into clean, portable standard Markdown. |
+- **Unlinked Mentions:** The Backlinks dock automatically scans your in-RAM vault cache for unlinked mentions of the active note's title or frontmatter `aliases` (ignoring frontmatter, code blocks, inline code, and existing `[[wikilinks]]`), with a 1-click **Link** button to convert any mention into `[[Note]]` or `[[Note|Alias]]`.
+- **Bookmarks & Recent Notes:** Star notes from the breadcrumb or file tree to pin them in the collapsible **Bookmarks** section. The Quick Switcher (`⌘P`) prioritizes Bookmarks and Recent Notes in its empty state, and the Empty Workspace screen shows vault stats, Daily Note shortcut, Bookmarks, and Recent Notes.
+- **Drag-and-Drop File Tree & Tabs:** Drag notes or folders onto any folder (or the root) to move them while automatically rewriting `[[wikilinks]]` across the vault. Drag open tabs to reorder them, or use the tabs dropdown menu when many tabs are open.
+- **Quick Vault Switcher:** Click the vault name in the sidebar to switch between recent local and cloud vaults in 1 click, open another folder, or jump to Cloud Vault settings.
 
 ---
 
-## 4. Lightweight Dataview (`query` Blocks & Properties Table)
+## 5. Vault Tasks Aggregator & Daily Notes Mini-Calendar
 
-The Rust `VaultIndex` parses YAML frontmatter properties (`status`, `priority`, `due`, `owner`, `type`, custom keys, inline arrays, and multi-line lists) across every `.md` file in your vault.
+- **Vault Tasks Aggregator:** Open from the **Command Palette (`⌘K`)** or the topbar **More (`···`)** menu. Aggregates every `- [ ]` / `- [x]` checklist item across the vault in RAM, extracts inline `#tags` and due dates (`📅 YYYY-MM-DD`, `due:YYYY-MM-DD`), filters by status/folder/tag/search, and toggles checkboxes directly without opening the source note.
+- **Daily Notes Mini-Calendar:** Click the calendar button in the top bar to browse months, see dots on every day that already has a daily note, and click any date to open or create its daily note. Press `⌘⇧D` to jump straight to today's note.
+
+---
+
+## 6. Lightweight Dataview (`query` Blocks & Properties Table)
+
+The Rust `VaultCache` parses YAML frontmatter properties (`status`, `priority`, `due`, `owner`, `type`, custom keys, inline arrays, and multi-line lists) across every `.md` file in your vault.
 
 ### Inline ```` ```query ```` Blocks
-
-Insert a ```` ```query ```` (or ```` ```dataview ````) fenced code block anywhere in a note, or type `/query` via Slash Commands:
 
 ````markdown
 ```query
@@ -68,30 +87,33 @@ limit: 25
 ```
 ````
 
-Supported query directives:
-- `tag:` / `tags:` — Match notes containing all listed tags (prefix-aware: `work` matches `work/release`).
-- `folder:` / `from:` — Restrict to a folder and its subfolders.
-- `search:` — Match text across note title, path, tags, or any frontmatter value.
-- `<field>: <value>` — Filter any frontmatter key. Supports:
-  - Exact / substring match: `status: active`
-  - OR matching: `status: active | review`
-  - Negation: `status: !done`
-  - Comparisons (ideal for ISO dates): `due: <= 2026-12-31`, `due: >= 2026-01-01`, `<`, `>`
-- `sort:` — Sort by `name`, `folder`, `words`, or any frontmatter field (`asc` or `desc`).
-- `columns:` — Choose which columns to display (defaults to auto-detected frontmatter properties + tags).
-- `limit:` — Maximum rows to display (default `100`, max `500`).
+Supported directives: `tag:` / `tags:`, `folder:` / `from:`, `search:`, `<field>: <value>` (exact/substring, `a | b` OR, `!negation`, `<=` / `>=` / `<` / `>`), `sort:`, `columns:`, and `limit:`.
 
 ### Interactive Properties & Notes Table (`⌘⇧P`)
 
-Press `⌘⇧P` (or click the table icon in the top bar) to open the full-vault filterable table:
-- Filter live by search query, folder, tag, or any frontmatter property/value.
-- Click any column header to sort ascending or descending.
-- Click any row to open the note immediately.
-- Click **Copy ```` ```query ````** to copy your active filter combination as a ready-to-paste `query` block.
+- Dynamic initial property filter + **multiple simultaneous property filters** (`+ Filter`).
+- **Visible Columns Picker** to toggle any vault frontmatter property, `tags`, `folder`, or `words`.
+- Full keyboard navigation (`ArrowUp` / `ArrowDown` + `Enter` to open, `Escape` to close) and 1-click **Copy ```` ```query ````**.
 
 ---
 
-## 5. Cloud Vaults & Git Sync
+## 7. Advanced Search & Replace, Orphan Attachments & Git Version History
 
-- **Cloud Vaults:** Automatically detects local sync folders for **iCloud Drive, Google Drive, OneDrive, Dropbox, Box, Proton Drive, pCloud, MEGA, and Nextcloud**, with guided migration, atomic writes, and external file-change watching.
-- **Git Sync (`⌘⇧G`):** Works with **GitHub, GitLab, Bitbucket, Codeberg, Gitea**, or any custom Git remote. Supports account switching, one-click private repo creation, manual Commit & Push, and scheduled auto-sync (interval, daily, or weekly).
+- **Advanced Global Search & Replace (`⌘⇧F`):** Sub-millisecond in-RAM search supporting **Case-Sensitive (`Aa`)**, **Regular Expressions (`.*`)**, folder/tag filters, and vault-wide **Replace All** guarded by explicit confirmation.
+- **Orphan Attachments Manager:** Open from the **Command Palette** or topbar **More** menu to inspect unreferenced images/attachments with thumbnails and file sizes, and move them individually or in bulk to macOS Trash.
+- **Per-Note Git Version History:** In any Git-tracked vault, click the **History** icon in the breadcrumb (or run *Open Note Version History* from the Command Palette) to browse commits (`git log --follow`), inspect color-coded diffs, and restore any prior version in 1 click.
+
+---
+
+## 8. Focus / Typewriter Mode, Split View Sync Scroll & Keybinding Modes
+
+- **Focus / Typewriter Mode (`⌘⇧Y`):** Keeps your active line vertically centered while smoothly dimming surrounding paragraphs, plus live estimated reading time (`~3 min`) in the status bar.
+- **Split View Sync Scroll (`⌘⌥\`):** When the same note is open side by side (e.g., Live + Preview), a **Sync Scroll** toggle keeps both panes aligned proportionally.
+- **Vim & Emacs Modes:** Choose **Default**, **Vim** (`@replit/codemirror-vim`, lazy-loaded on demand), or **Emacs** under **Settings → Editor**.
+
+---
+
+## 9. 100% Offline Export, Cloud Vaults & Git Sync
+
+- **Offline Export (`⌘K` or File menu):** Export as **Standalone HTML** (themed, with Mermaid SVGs, MathML/KaTeX, transclusions, Dataview tables, and base64 images), **PDF (Native Print Dialog)**, or **Clean Markdown**.
+- **Cloud Vaults & Git Sync (`⌘⇧G`):** Native detection for iCloud Drive, Google Drive, OneDrive, Dropbox, Box, Proton Drive, pCloud, MEGA, and Nextcloud; plus built-in Git Sync for GitHub, GitLab, Bitbucket, Codeberg, Gitea, or custom remotes with scheduled auto-sync.

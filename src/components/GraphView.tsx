@@ -127,6 +127,8 @@ export const GraphView = memo(function GraphView({
     lastX: 0,
     lastY: 0,
   });
+  const canvasRectRef = useRef<{ left: number; top: number }>({ left: 0, top: 0 });
+  const mouseWorldRef = useRef<{ x: number; y: number } | null>(null);
 
   useEffect(() => {
     activeIdRef.current = activeNoteId;
@@ -238,6 +240,7 @@ export const GraphView = memo(function GraphView({
       const rect = canvas.getBoundingClientRect();
       const dpr = window.devicePixelRatio || 1;
       sizeRef.current = { width: rect.width, height: rect.height };
+      canvasRectRef.current = { left: rect.left, top: rect.top };
       canvas.width = Math.max(1, Math.floor(rect.width * dpr));
       canvas.height = Math.max(1, Math.floor(rect.height * dpr));
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -297,27 +300,80 @@ export const GraphView = memo(function GraphView({
     }
 
     const runPhysicsTick = (alpha: number) => {
-      const repulseStrength = simNodes.length > 80 ? 1050 : 1500;
-      const targetDist = simNodes.length > 60 ? 82 : 104;
+      const nCount = simNodes.length;
+      const repulseStrength = nCount > 80 ? 1050 : 1500;
+      const targetDist = nCount > 60 ? 82 : 104;
 
-      for (let i = 0; i < simNodes.length; i++) {
-        const a = simNodes[i];
-        a.vx += (cx - a.x) * 0.0032 * alpha;
-        a.vy += (cy - a.y) * 0.0032 * alpha;
+      if (nCount <= 180) {
+        for (let i = 0; i < nCount; i++) {
+          const a = simNodes[i];
+          a.vx += (cx - a.x) * 0.0032 * alpha;
+          a.vy += (cy - a.y) * 0.0032 * alpha;
 
-        for (let j = i + 1; j < simNodes.length; j++) {
-          const b = simNodes[j];
-          const dx = b.x - a.x || 0.01;
-          const dy = b.y - a.y || 0.01;
-          const distSq = dx * dx + dy * dy + 36;
-          const repulse = (repulseStrength / distSq) * alpha;
-          const dist = Math.sqrt(distSq);
-          const fx = (dx / dist) * repulse;
-          const fy = (dy / dist) * repulse;
-          a.vx -= fx;
-          a.vy -= fy;
-          b.vx += fx;
-          b.vy += fy;
+          for (let j = i + 1; j < nCount; j++) {
+            const b = simNodes[j];
+            const dx = b.x - a.x || 0.01;
+            const dy = b.y - a.y || 0.01;
+            const distSq = dx * dx + dy * dy + 36;
+            const repulse = (repulseStrength / distSq) * alpha;
+            const dist = Math.sqrt(distSq);
+            const fx = (dx / dist) * repulse;
+            const fy = (dy / dist) * repulse;
+            a.vx -= fx;
+            a.vy -= fy;
+            b.vx += fx;
+            b.vy += fy;
+          }
+        }
+      } else {
+        // Spatial hash grid for O(N) approximate repulsion on large vaults
+        const cellSize = 180;
+        const maxDistSq = cellSize * cellSize * 2.25;
+        const grid = new Map<number, number[]>();
+        const hashCell = (gx: number, gy: number) => ((gx + 32768) << 16) ^ (gy + 32768);
+
+        for (let i = 0; i < nCount; i++) {
+          const a = simNodes[i];
+          a.vx += (cx - a.x) * 0.0032 * alpha;
+          a.vy += (cy - a.y) * 0.0032 * alpha;
+          const gx = Math.floor(a.x / cellSize);
+          const gy = Math.floor(a.y / cellSize);
+          const key = hashCell(gx, gy);
+          let bucket = grid.get(key);
+          if (!bucket) {
+            bucket = [];
+            grid.set(key, bucket);
+          }
+          bucket.push(i);
+        }
+
+        for (let i = 0; i < nCount; i++) {
+          const a = simNodes[i];
+          const gx = Math.floor(a.x / cellSize);
+          const gy = Math.floor(a.y / cellSize);
+          for (let ox = -1; ox <= 1; ox++) {
+            for (let oy = -1; oy <= 1; oy++) {
+              const bucket = grid.get(hashCell(gx + ox, gy + oy));
+              if (!bucket) continue;
+              for (let k = 0; k < bucket.length; k++) {
+                const j = bucket[k];
+                if (j <= i) continue;
+                const b = simNodes[j];
+                const dx = b.x - a.x || 0.01;
+                const dy = b.y - a.y || 0.01;
+                const distSq = dx * dx + dy * dy + 36;
+                if (distSq > maxDistSq) continue;
+                const repulse = (repulseStrength / distSq) * alpha;
+                const dist = Math.sqrt(distSq);
+                const fx = (dx / dist) * repulse;
+                const fy = (dy / dist) * repulse;
+                a.vx -= fx;
+                a.vy -= fy;
+                b.vx += fx;
+                b.vy += fy;
+              }
+            }
+          }
         }
       }
 
@@ -351,11 +407,19 @@ export const GraphView = memo(function GraphView({
     };
 
     const isFreshLayout = existingPos.size === 0;
-    const preSettleSteps = isFreshLayout ? (simNodes.length > 250 ? 50 : 75) : 6;
-    for (let stepIdx = 0; stepIdx < preSettleSteps; stepIdx++) {
-      const a = Math.max(0.08, 1 - stepIdx / preSettleSteps);
+    const totalSettleSteps = isFreshLayout ? (simNodes.length > 250 ? 48 : 70) : 6;
+    const syncSettleSteps = isFreshLayout
+      ? simNodes.length > 300
+        ? 16
+        : simNodes.length > 150
+          ? 28
+          : totalSettleSteps
+      : totalSettleSteps;
+    for (let stepIdx = 0; stepIdx < syncSettleSteps; stepIdx++) {
+      const a = Math.max(0.08, 1 - stepIdx / totalSettleSteps);
       runPhysicsTick(a);
     }
+    let asyncSettleIdx = syncSettleSteps;
 
     let avgX = 0;
     let avgY = 0;
@@ -399,13 +463,25 @@ export const GraphView = memo(function GraphView({
       lastFrameTime = now;
       const smoothFactor = 1 - Math.exp(-14 * dt);
 
-      // Battery-friendly: only keep rAF alive while actively revealing, dragging, animating camera, or fading hover
+      // Keep alive for subtle organic breathing & interactive cursor magnetism unless reduced motion is requested
+      const prefersReducedMotion =
+        typeof window !== "undefined" &&
+        window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+      const isSettling = asyncSettleIdx < totalSettleSteps;
       const isRevealing = revealDuration > 0 && now - mountTime < revealDuration + 320;
       let needsAnotherFrame = Boolean(
-        dragNodeRef.current || panRef.current.animatingCamera || isRevealing
+        !prefersReducedMotion ||
+          isSettling ||
+          dragNodeRef.current ||
+          panRef.current.animatingCamera ||
+          isRevealing
       );
 
-      if (dragNodeRef.current) {
+      if (isSettling) {
+        const a = Math.max(0.08, 1 - asyncSettleIdx / totalSettleSteps);
+        runPhysicsTick(a);
+        asyncSettleIdx++;
+      } else if (dragNodeRef.current) {
         runPhysicsTick(0.24);
       }
 
@@ -471,37 +547,135 @@ export const GraphView = memo(function GraphView({
       const zoom = panRef.current.zoom;
       const invSqrtZoom = 1 / Math.sqrt(zoom);
       const bloomScale = 0.88 + 0.12 * globalReveal;
-      const worldX = (n: SimNode) => avgX + (n.x - avgX) * bloomScale;
-      const worldY = (n: SimNode) => avgY + (n.y - avgY) * bloomScale;
+      const timeSec = now * 0.001;
+      const ambientScale = prefersReducedMotion ? 0 : 1;
+      const mouseW = mouseWorldRef.current;
+      const magnetRadius = 110 / zoom;
+      const magnetRadiusSq = magnetRadius * magnetRadius;
+
+      const worldPos = (n: SimNode): [number, number] => {
+        let x = avgX + (n.x - avgX) * bloomScale;
+        let y = avgY + (n.y - avgY) * bloomScale;
+        if (ambientScale > 0 && dragNodeRef.current !== n) {
+          x += Math.sin(timeSec * 0.85 + n.phase) * n.orbitAmp * 1.65;
+          y += Math.cos(timeSec * 0.68 + n.phase * 1.27) * n.orbitAmp * 1.65;
+        }
+        if (mouseW && dragNodeRef.current !== n) {
+          const dx = mouseW.x - x;
+          const dy = mouseW.y - y;
+          const dSq = dx * dx + dy * dy;
+          if (dSq > 1 && dSq < magnetRadiusSq) {
+            const d = Math.sqrt(dSq);
+            const pull = (1 - d / magnetRadius) * 6.5 * invSqrtZoom;
+            x += (dx / d) * pull;
+            y += (dy / d) * pull;
+          }
+        }
+        return [x, y];
+      };
+
+      // World-space viewport bounds for culling off-screen edges & nodes
+      const cullPad = 48 / zoom;
+      const viewMinX = -panRef.current.x / zoom - cullPad;
+      const viewMaxX = (width - panRef.current.x) / zoom + cullPad;
+      const viewMinY = -panRef.current.y / zoom - cullPad;
+      const viewMaxY = (height - panRef.current.y) / zoom + cullPad;
 
       const edgeReveal =
         revealDuration > 0 ? easeOutCubic((elapsed - 80) / Math.max(1, revealDuration - 80)) : 1;
 
+      const pulseEdges: [number, number, number, number][] = [];
+
       if (edgeReveal > 0.01) {
+        const normalCoords: number[] = [];
+        const activeCoords: number[] = [];
+        const focusCoords: number[] = [];
+
         for (const edge of filteredEdges) {
           const s = byId.get(edge.source);
           const t = byId.get(edge.target);
           if (!s || !t) continue;
-          const sx = worldX(s);
-          const sy = worldY(s);
-          const tx = worldX(t);
-          const ty = worldY(t);
+          const [sx, sy] = worldPos(s);
+          const [tx, ty] = worldPos(t);
+
+          // Viewport culling: skip edges whose bounding box doesn't intersect viewport
+          if (
+            (sx < viewMinX && tx < viewMinX) ||
+            (sx > viewMaxX && tx > viewMaxX) ||
+            (sy < viewMinY && ty < viewMinY) ||
+            (sy > viewMaxY && ty > viewMaxY)
+          ) {
+            continue;
+          }
 
           const isFocusEdge =
             focusId !== null && (edge.source === focusId || edge.target === focusId);
           const isActiveEdge =
             activeId !== null && (edge.source === activeId || edge.target === activeId);
 
+          if (isFocusEdge) {
+            focusCoords.push(sx, sy, tx, ty);
+            if (pulseEdges.length < 36) pulseEdges.push([sx, sy, tx, ty]);
+          } else if (isActiveEdge) {
+            activeCoords.push(sx, sy, tx, ty);
+            if (pulseEdges.length < 24) pulseEdges.push([sx, sy, tx, ty]);
+          } else {
+            normalCoords.push(sx, sy, tx, ty);
+          }
+        }
+
+        const strokeBatch = (
+          coords: number[],
+          color: string,
+          lineWidth: number,
+          alpha: number
+        ) => {
+          if (coords.length === 0) return;
           ctx.beginPath();
-          ctx.moveTo(sx, sy);
-          ctx.lineTo(tx, ty);
-          ctx.strokeStyle = isFocusEdge || isActiveEdge ? accent : borderCol;
-          ctx.lineWidth = (isFocusEdge ? 1.8 : isActiveEdge ? 1.3 : 0.75) * invSqrtZoom;
-          const normalAlpha = isActiveEdge ? 0.65 : 0.32;
-          const focusAlpha = isFocusEdge ? 0.88 : 0.08;
-          const blendedAlpha = normalAlpha + (focusAlpha - normalAlpha) * focusBlend;
-          ctx.globalAlpha = blendedAlpha * edgeReveal;
+          for (let i = 0; i < coords.length; i += 4) {
+            ctx.moveTo(coords[i], coords[i + 1]);
+            ctx.lineTo(coords[i + 2], coords[i + 3]);
+          }
+          ctx.strokeStyle = color;
+          ctx.lineWidth = lineWidth;
+          ctx.globalAlpha = alpha;
           ctx.stroke();
+        };
+
+        strokeBatch(
+          normalCoords,
+          borderCol,
+          0.75 * invSqrtZoom,
+          (0.32 + (0.08 - 0.32) * focusBlend) * edgeReveal
+        );
+        strokeBatch(
+          activeCoords,
+          accent,
+          1.3 * invSqrtZoom,
+          (0.65 + (0.08 - 0.65) * focusBlend) * edgeReveal
+        );
+        strokeBatch(
+          focusCoords,
+          accent,
+          1.8 * invSqrtZoom,
+          (0.65 + (0.88 - 0.65) * focusBlend) * edgeReveal
+        );
+
+        // Animated light pulses traveling along highlighted edges
+        if (!prefersReducedMotion && pulseEdges.length > 0) {
+          ctx.fillStyle = accent;
+          ctx.globalAlpha = 0.85 * edgeReveal;
+          ctx.beginPath();
+          const pulseR = 1.9 * invSqrtZoom;
+          for (let i = 0; i < pulseEdges.length; i++) {
+            const [sx, sy, tx, ty] = pulseEdges[i];
+            const progress = (timeSec * 0.42 + i * 0.17) % 1;
+            const px = sx + (tx - sx) * progress;
+            const py = sy + (ty - sy) * progress;
+            ctx.moveTo(px + pulseR, py);
+            ctx.arc(px, py, pulseR, 0, Math.PI * 2);
+          }
+          ctx.fill();
         }
       }
 
@@ -519,8 +693,10 @@ export const GraphView = memo(function GraphView({
           revealDuration > 0 ? easeOutCubic((elapsed - n.distNorm * 180) / 380) : 1;
         if (nodeReveal <= 0.01) continue;
 
-        const nx = worldX(n);
-        const ny = worldY(n);
+        const [nx, ny] = worldPos(n);
+        if (nx < viewMinX || nx > viewMaxX || ny < viewMinY || ny > viewMaxY) {
+          continue;
+        }
         const isActive = n.id === activeId;
         const isHovered = n.id === hoveredId;
         const isNeighbor = focusNeighbors?.has(n.id) ?? false;
@@ -529,21 +705,22 @@ export const GraphView = memo(function GraphView({
         const hoverScale = isHovered ? 1.24 : isActive ? 1.15 : 1;
         const radius = baseRadius * hoverScale * (0.45 + 0.55 * nodeReveal);
 
-        if (!dimmed && (isActive || isHovered || n.link_count >= 4)) {
-          const haloR = (isActive || isHovered ? radius + 11 : radius + 5.5) * invSqrtZoom;
+        if (!dimmed && (isActive || isHovered)) {
+          const haloR = (radius + 11) * invSqrtZoom;
           const halo = ctx.createRadialGradient(nx, ny, radius * 0.2, nx, ny, haloR);
-          if (isActive || isHovered) {
-            halo.addColorStop(0, accent);
-            halo.addColorStop(1, "rgba(0,0,0,0)");
-            ctx.globalAlpha = 0.42 * nodeReveal;
-          } else {
-            halo.addColorStop(0, n.color);
-            halo.addColorStop(1, "rgba(0,0,0,0)");
-            ctx.globalAlpha = 0.24 * nodeReveal;
-          }
+          halo.addColorStop(0, accent);
+          halo.addColorStop(1, "rgba(0,0,0,0)");
+          ctx.globalAlpha = 0.42 * nodeReveal;
           ctx.beginPath();
           ctx.arc(nx, ny, haloR, 0, Math.PI * 2);
           ctx.fillStyle = halo;
+          ctx.fill();
+        } else if (!dimmed && n.link_count >= 4) {
+          const haloR = (radius + 4.5) * invSqrtZoom;
+          ctx.globalAlpha = 0.14 * nodeReveal;
+          ctx.beginPath();
+          ctx.arc(nx, ny, haloR, 0, Math.PI * 2);
+          ctx.fillStyle = n.color;
           ctx.fill();
         }
 
@@ -655,9 +832,7 @@ export const GraphView = memo(function GraphView({
   }, [filteredNodes, filteredEdges, isModal, computeFitTransform]);
 
   const screenToWorld = (clientX: number, clientY: number) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return { x: 0, y: 0 };
-    const rect = canvas.getBoundingClientRect();
+    const rect = canvasRectRef.current;
     return {
       x: (clientX - rect.left - panRef.current.x) / panRef.current.zoom,
       y: (clientY - rect.top - panRef.current.y) / panRef.current.zoom,
@@ -678,6 +853,7 @@ export const GraphView = memo(function GraphView({
 
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const { x, y } = screenToWorld(e.clientX, e.clientY);
+    mouseWorldRef.current = { x, y };
     if (dragNodeRef.current) {
       const distMoved = Math.hypot(
         e.clientX - pointerDownRef.current.x,
@@ -708,6 +884,11 @@ export const GraphView = memo(function GraphView({
   };
 
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    if (canvas) {
+      const r = canvas.getBoundingClientRect();
+      canvasRectRef.current = { left: r.left, top: r.top };
+    }
     const { x, y } = screenToWorld(e.clientX, e.clientY);
     pointerDownRef.current = { x: e.clientX, y: e.clientY, moved: false };
     const hit = findNodeAt(x, y);
@@ -792,6 +973,7 @@ export const GraphView = memo(function GraphView({
           onMouseDown={handleMouseDown}
           onMouseUp={handleMouseUp}
           onMouseLeave={() => {
+            mouseWorldRef.current = null;
             dragNodeRef.current = null;
             panRef.current.dragging = false;
             if (hoveredIdRef.current !== null) {

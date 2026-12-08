@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowDownAZ,
@@ -7,8 +7,10 @@ import {
   ArrowLeftRight,
   ArrowUp,
   ArrowUpRight,
+  Check,
   ChevronDown,
   ChevronRight,
+  Cloud,
   Edit3,
   FilePlus,
   FileText,
@@ -19,15 +21,19 @@ import {
   GripVertical,
   Hash,
   Layers,
+  Link2,
   ListTree,
   Network,
   Plus,
   Rows2,
   Search,
+  Star,
   Trash2,
   X,
 } from "lucide-react";
-import { GraphView } from "./GraphView";
+const GraphView = lazy(() =>
+  import("./GraphView").then((m) => ({ default: m.GraphView }))
+);
 import { t, useLanguage } from "../i18n";
 import {
   DockConfig,
@@ -41,6 +47,7 @@ import type {
   GraphEdge,
   GraphNode,
   HeadingItem,
+  UnlinkedMention,
 } from "../types";
 
 const ALL_MODULES: PanelModuleId[] = ["files", "tags", "backlinks", "outline", "graph"];
@@ -56,14 +63,17 @@ export interface DockPanelProps {
   otherSideModules: PanelModuleId[];
   focused: boolean;
   vaultPath: string;
+  knownVaults: string[];
   tree: FileNode[];
   expandedDirs: Set<string>;
   tags: Record<string, string[]>;
   activePath: string | null;
   activeTag: string | null;
   backlinks: BacklinkItem[];
+  unlinkedMentions: UnlinkedMention[];
   outgoingLinks: string[];
   existingNoteKeys: Set<string>;
+  bookmarks: string[];
   headings: HeadingItem[];
   graphNodes: GraphNode[];
   graphEdges: GraphEdge[];
@@ -81,9 +91,14 @@ export interface DockPanelProps {
   onCreateNote: (folder?: string) => void;
   onCreateFolder: () => void;
   onRenameEntry: (node: FileNode) => void;
+  onMoveEntry: (oldRel: string, targetFolder: string) => void;
   onDeleteEntry: (node: FileNode) => void;
+  onToggleBookmark: (relPath: string) => void;
   onChangeVault: () => void;
+  onSwitchVaultPath: (path: string) => void;
+  onOpenCloudSettings: () => void;
   onFollowLink: (target: string) => void;
+  onLinkUnlinkedMention: (mention: UnlinkedMention) => void;
   onJumpToHeading: (line: number) => void;
   onSelectGraphNode: (node: GraphNode) => void;
   onOpenGlobalGraph: () => void;
@@ -96,14 +111,17 @@ export const DockPanel = memo(function DockPanel({
   otherSideModules,
   focused,
   vaultPath,
+  knownVaults,
   tree,
   expandedDirs,
   tags,
   activePath,
   activeTag,
   backlinks,
+  unlinkedMentions,
   outgoingLinks,
   existingNoteKeys,
+  bookmarks,
   headings,
   graphNodes,
   graphEdges,
@@ -116,9 +134,14 @@ export const DockPanel = memo(function DockPanel({
   onCreateNote,
   onCreateFolder,
   onRenameEntry,
+  onMoveEntry,
   onDeleteEntry,
+  onToggleBookmark,
   onChangeVault,
+  onSwitchVaultPath,
+  onOpenCloudSettings,
   onFollowLink,
+  onLinkUnlinkedMention,
   onJumpToHeading,
   onSelectGraphNode,
   onOpenGlobalGraph,
@@ -129,6 +152,30 @@ export const DockPanel = memo(function DockPanel({
   const [showAddMenu, setShowAddMenu] = useState(false);
   const [tagFilter, setTagFilter] = useState("");
   const [tagSort, setTagSort] = useState<"count" | "alpha">("count");
+  const [bookmarksOpen, setBookmarksOpen] = useState(true);
+  const [showVaultMenu, setShowVaultMenu] = useState(false);
+  const vaultMenuRef = useRef<HTMLDivElement | null>(null);
+  const [draggingEntryPath, setDraggingEntryPath] = useState<string | null>(null);
+  const [dropFolderTarget, setDropFolderTarget] = useState<string | null>(null);
+  const bookmarkSet = useMemo(() => new Set(bookmarks), [bookmarks]);
+
+  useEffect(() => {
+    if (!showVaultMenu) return;
+    const onDown = (e: MouseEvent) => {
+      if (vaultMenuRef.current && !vaultMenuRef.current.contains(e.target as Node)) {
+        setShowVaultMenu(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setShowVaultMenu(false);
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [showVaultMenu]);
   const suppressNextClickRef = useRef(false);
   const treeRef = useRef<HTMLDivElement | null>(null);
   const addMenuRef = useRef<HTMLDivElement | null>(null);
@@ -522,14 +569,74 @@ export const DockPanel = memo(function DockPanel({
       return (
         <div className="dock-module-body">
           <div className="vault-mini-bar">
-            <button
-              className="vault-switcher"
-              onClick={onChangeVault}
-              title={t("dock.vaultTitle", { path: vaultPath })}
-            >
-              <FolderInput size={13} />
-              <span className="truncate">{vaultName}</span>
-            </button>
+            <div className="vault-switcher-anchor" ref={vaultMenuRef}>
+              <button
+                type="button"
+                className={`vault-switcher ${showVaultMenu ? "active" : ""}`}
+                onClick={() => setShowVaultMenu((v) => !v)}
+                aria-expanded={showVaultMenu}
+                aria-haspopup="menu"
+                title={t("dock.vaultTitle", { path: vaultPath })}
+              >
+                <FolderInput size={13} />
+                <span className="truncate">{vaultName}</span>
+                <ChevronDown size={11} className="vault-switcher-caret" />
+              </button>
+              {showVaultMenu && (
+                <div className="topbar-popover-menu vault-switcher-menu" role="menu">
+                  <div className="topbar-popover-header">{t("vault.switchTitle")}</div>
+                  {knownVaults.map((vp) => {
+                    const label = vp.split("/").filter(Boolean).pop() || vp;
+                    const isCurrent = vp === vaultPath;
+                    const shortPath = vp.replace(/^\/Users\/[^/]+/, "~");
+                    return (
+                      <button
+                        key={vp}
+                        type="button"
+                        role="menuitem"
+                        className={`topbar-popover-item vault-menu-item ${isCurrent ? "active" : ""}`}
+                        onClick={() => {
+                          setShowVaultMenu(false);
+                          if (!isCurrent) onSwitchVaultPath(vp);
+                        }}
+                        title={vp}
+                      >
+                        <div className="vault-menu-text">
+                          <span className="vault-menu-name truncate">{label}</span>
+                          <span className="vault-menu-path truncate">{shortPath}</span>
+                        </div>
+                        {isCurrent && <Check size={12} className="vault-menu-check" />}
+                      </button>
+                    );
+                  })}
+                  <div className="tab-context-sep" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="topbar-popover-item"
+                    onClick={() => {
+                      setShowVaultMenu(false);
+                      onChangeVault();
+                    }}
+                  >
+                    <FolderOpen size={13} />
+                    <span>{t("vault.openOtherFolder")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="topbar-popover-item"
+                    onClick={() => {
+                      setShowVaultMenu(false);
+                      onOpenCloudSettings();
+                    }}
+                  >
+                    <Cloud size={13} />
+                    <span>{t("vault.manageCloud")}</span>
+                  </button>
+                </div>
+              )}
+            </div>
             <div className="sidebar-actions">
               <button className="icon-btn" onClick={() => onCreateNote()} title={t("dock.newNote")}>
                 <FilePlus size={13} />
@@ -539,11 +646,74 @@ export const DockPanel = memo(function DockPanel({
               </button>
             </div>
           </div>
+          {bookmarks.length > 0 && (
+            <div className="bookmarks-section">
+              <button
+                type="button"
+                className="bookmarks-header"
+                onClick={() => setBookmarksOpen((v) => !v)}
+              >
+                {bookmarksOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                <Star size={11} className="bookmark-star-filled" />
+                <span>{t("dock.bookmarks", { count: bookmarks.length })}</span>
+              </button>
+              {bookmarksOpen && (
+                <div className="bookmarks-list">
+                  {bookmarks.map((bmPath) => {
+                    const bmName = bmPath.split("/").pop()?.replace(/\.md$/i, "") || bmPath;
+                    const isAct = bmPath === activePath;
+                    return (
+                      <div
+                        key={bmPath}
+                        className={`tree-row bookmark-row ${isAct ? "selected" : ""}`}
+                        onClick={() => onSelectNote(bmPath)}
+                        title={bmPath}
+                      >
+                        <Star size={12} className="bookmark-star-filled" />
+                        <span className="tree-label truncate">{bmName}</span>
+                        <span className="tree-row-actions" onClick={(e) => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            className="mini-btn"
+                            title={t("dock.unbookmark")}
+                            onClick={() => onToggleBookmark(bmPath)}
+                          >
+                            <X size={11} />
+                          </button>
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
           <div
             ref={treeRef}
             tabIndex={0}
-            className="tree-list"
+            className={`tree-list ${dropFolderTarget === "" ? "tree-root-drop" : ""}`}
             onKeyDown={handleTreeKeyDown}
+            onDragOver={(e) => {
+              if (!draggingEntryPath) return;
+              e.preventDefault();
+              e.dataTransfer.dropEffect = "move";
+              if (dropFolderTarget !== "") setDropFolderTarget("");
+            }}
+            onDragLeave={(e) => {
+              if (e.currentTarget === e.target && dropFolderTarget === "") {
+                setDropFolderTarget(null);
+              }
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              const src =
+                draggingEntryPath || e.dataTransfer.getData("application/x-monomd-path");
+              setDraggingEntryPath(null);
+              setDropFolderTarget(null);
+              if (src && src.includes("/")) {
+                onMoveEntry(src, "");
+              }
+            }}
             aria-label={t("dock.treeAria")}
           >
             {flatItems.length === 0 ? (
@@ -553,10 +723,58 @@ export const DockPanel = memo(function DockPanel({
                 const isSelected = node.path === activePath;
                 const isCursor = focused && idx === cursorIdx;
                 const isOpen = expandedDirs.has(node.path);
+                const isBookmarked = !node.is_dir && bookmarkSet.has(node.path);
+                const isDropHere =
+                  node.is_dir &&
+                  dropFolderTarget === node.path &&
+                  draggingEntryPath !== node.path &&
+                  !(draggingEntryPath && node.path.startsWith(`${draggingEntryPath}/`));
                 return (
                   <div
                     key={node.path}
-                    className={`tree-row ${isSelected ? "selected" : ""} ${isCursor ? "kb-cursor" : ""}`}
+                    draggable
+                    onDragStart={(e) => {
+                      setDraggingEntryPath(node.path);
+                      e.dataTransfer.effectAllowed = "move";
+                      e.dataTransfer.setData("application/x-monomd-path", node.path);
+                    }}
+                    onDragOver={(e) => {
+                      if (!draggingEntryPath || !node.is_dir) return;
+                      if (
+                        draggingEntryPath === node.path ||
+                        node.path.startsWith(`${draggingEntryPath}/`)
+                      ) {
+                        return;
+                      }
+                      e.preventDefault();
+                      e.stopPropagation();
+                      e.dataTransfer.dropEffect = "move";
+                      if (dropFolderTarget !== node.path) setDropFolderTarget(node.path);
+                    }}
+                    onDragLeave={() => {
+                      if (dropFolderTarget === node.path) setDropFolderTarget(null);
+                    }}
+                    onDrop={(e) => {
+                      if (!node.is_dir) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const src =
+                        draggingEntryPath || e.dataTransfer.getData("application/x-monomd-path");
+                      setDraggingEntryPath(null);
+                      setDropFolderTarget(null);
+                      if (
+                        src &&
+                        src !== node.path &&
+                        !node.path.startsWith(`${src}/`)
+                      ) {
+                        onMoveEntry(src, node.path);
+                      }
+                    }}
+                    onDragEnd={() => {
+                      setDraggingEntryPath(null);
+                      setDropFolderTarget(null);
+                    }}
+                    className={`tree-row ${isSelected ? "selected" : ""} ${isCursor ? "kb-cursor" : ""} ${isDropHere ? "tree-drop-target" : ""}`}
                     style={{ paddingLeft: 10 + depth * 14 }}
                     onClick={() => {
                       setCursorIdx(idx);
@@ -578,6 +796,15 @@ export const DockPanel = memo(function DockPanel({
                     </span>
                     <span className="tree-label truncate">{node.name}</span>
                     <span className="tree-row-actions" onClick={(e) => e.stopPropagation()}>
+                      {!node.is_dir && (
+                        <button
+                          className={`mini-btn ${isBookmarked ? "active" : ""}`}
+                          title={isBookmarked ? t("dock.unbookmark") : t("dock.bookmark")}
+                          onClick={() => onToggleBookmark(node.path)}
+                        >
+                          <Star size={11} className={isBookmarked ? "bookmark-star-filled" : ""} />
+                        </button>
+                      )}
                       <button
                         className="mini-btn"
                         title={t("dock.rename")}
@@ -705,6 +932,45 @@ export const DockPanel = memo(function DockPanel({
             ))
           )}
           <div className="section-label" style={{ marginTop: 14 }}>
+            <Link2 size={12} /> {t("dock.unlinkedMentions", { count: unlinkedMentions.length })}
+          </div>
+          {unlinkedMentions.length === 0 ? (
+            <div className="empty-hint">{t("dock.noUnlinkedMentions")}</div>
+          ) : (
+            unlinkedMentions.map((um, idx) => (
+              <div
+                key={`um-${um.source_path}-${um.line}-${idx}`}
+                className="backlink-card unlinked-card"
+              >
+                <div className="backlink-title">
+                  <button
+                    type="button"
+                    className="unlinked-open-btn truncate"
+                    onClick={() => onSelectNote(um.source_path, um.line)}
+                  >
+                    {um.source_name}
+                  </button>
+                  <span className="line-pill">L{um.line}</span>
+                  <button
+                    type="button"
+                    className="unlinked-link-btn"
+                    title={t("dock.linkMentionTip", { term: um.matched_text })}
+                    onClick={() => onLinkUnlinkedMention(um)}
+                  >
+                    <Link2 size={11} />
+                    <span>{t("dock.linkMention")}</span>
+                  </button>
+                </div>
+                <div
+                  className="backlink-snippet"
+                  onClick={() => onSelectNote(um.source_path, um.line)}
+                >
+                  {um.snippet}
+                </div>
+              </div>
+            ))
+          )}
+          <div className="section-label" style={{ marginTop: 14 }}>
             <ArrowUpRight size={12} /> {t("dock.outgoing", { count: outgoingLinks.length })}
           </div>
           {outgoingLinks.length === 0 ? (
@@ -761,13 +1027,15 @@ export const DockPanel = memo(function DockPanel({
 
     return (
       <div className="panel-graph-wrap">
-        <GraphView
-          nodes={graphNodes}
-          edges={graphEdges}
-          activeNoteId={activePath}
-          onSelectNode={onSelectGraphNode}
-          onExpandModal={onOpenGlobalGraph}
-        />
+        <Suspense fallback={null}>
+          <GraphView
+            nodes={graphNodes}
+            edges={graphEdges}
+            activeNoteId={activePath}
+            onSelectNode={onSelectGraphNode}
+            onExpandModal={onOpenGlobalGraph}
+          />
+        </Suspense>
       </div>
     );
   };
@@ -841,16 +1109,25 @@ export const DockPanel = memo(function DockPanel({
         </div>
       ) : config.mode === "tabs" ? (
         <>
-          <div className="panel-tabs">
+          <div className="panel-tabs" role="tablist" aria-label={side === "left" ? t("dock.left") : t("dock.right")}>
             {config.modules.map((mod) => (
               <div
                 key={mod}
+                role="tab"
+                aria-selected={activeTab === mod}
+                tabIndex={activeTab === mod ? 0 : -1}
                 data-drop-mod={mod}
                 onMouseDown={(e) => startModulePointerDrag(e, mod)}
                 className={`panel-tab ${activeTab === mod ? "active" : ""}`}
                 onClick={() => {
                   if (suppressNextClickRef.current) return;
                   onUpdateDock((prev) => ({ ...prev, activeTab: mod }));
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onUpdateDock((prev) => ({ ...prev, activeTab: mod }));
+                  }
                 }}
                 title={t("dock.tabTitle", { label: MODULE_META[mod].label })}
               >

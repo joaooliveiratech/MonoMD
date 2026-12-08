@@ -1,6 +1,7 @@
 import { detectFenceOpen, isFenceClose, parseFrontmatterLines } from "../editor/livePreview";
 import { highlightCodeToHtml } from "../editor/codeUtils";
 import { renderMermaidSvg } from "../editor/mermaidRenderer";
+import { INLINE_MATH_RE, renderMathBlock, renderMathInline } from "../editor/mathRenderer";
 import { isImageTarget, parseImageEmbedMeta, resolveImageSrc } from "./vaultAssets";
 import {
   parseTransclusionTarget,
@@ -242,6 +243,14 @@ export async function buildStandaloneHtml(opts: ExportHtmlOptions): Promise<stri
       return `\u0000CODE${idx}\u0000`;
     });
 
+    if (text.includes("$")) {
+      text = text.replace(new RegExp(INLINE_MATH_RE.source, "g"), (_m, tex) => {
+        const idx = codeTokens.length;
+        codeTokens.push(`<span class="math-inline">${renderMathInline(tex)}</span>`);
+        return `\u0000CODE${idx}\u0000`;
+      });
+    }
+
     text = escapeHtml(text);
 
     text = text.replace(
@@ -383,6 +392,31 @@ export async function buildStandaloneHtml(opts: ExportHtmlOptions): Promise<stri
             )}${parsed.section ? ` <span>#${escapeHtml(parsed.section)}</span>` : ""}</div>${bodyHtml}</aside>`
           );
           i++;
+          continue;
+        }
+      }
+    }
+
+    // Block Math $$...$$
+    if (trimmed.startsWith("$$")) {
+      const singleMath = /^\$\$(.+?)\$\$$/.exec(trimmed);
+      if (singleMath && singleMath[1].trim()) {
+        htmlBlocks.push(`<div class="math-block">${renderMathBlock(singleMath[1].trim())}</div>`);
+        i++;
+        continue;
+      }
+      if (trimmed === "$$") {
+        const mathBody: string[] = [];
+        let scan = i + 1;
+        while (scan < lines.length && lines[scan].trim() !== "$$") {
+          mathBody.push(lines[scan]);
+          scan++;
+        }
+        if (scan < lines.length && mathBody.length > 0) {
+          htmlBlocks.push(
+            `<div class="math-block">${renderMathBlock(mathBody.join("\n").trim())}</div>`
+          );
+          i = scan + 1;
           continue;
         }
       }
@@ -619,6 +653,10 @@ th { background: var(--bg-elevated); font-weight: 600; }
   text-align: center;
 }
 .mermaid-block svg { max-width: 100%; height: auto; }
+.math-block { margin: 1.2em 0; text-align: center; overflow-x: auto; }
+.math-block .katex-html, .math-inline .katex-html { display: none; }
+.math-block .katex-mathml, .math-inline .katex-mathml { position: static; width: auto; height: auto; clip: auto; overflow: visible; }
+.math-block math { font-size: 1.15em; }
 .transclusion {
   margin: 1.2em 0;
   padding: 12px 16px;

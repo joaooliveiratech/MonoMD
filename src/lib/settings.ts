@@ -425,6 +425,7 @@ export interface AppSettings {
   editorMaxWidth: number;
   editorFullWidth: boolean;
   defaultMode: EditorMode;
+  editorKeymap: "default" | "vim" | "emacs";
   highlightActiveLine: boolean;
   focusMode: boolean;
   codeWordWrap: boolean;
@@ -471,6 +472,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   editorMaxWidth: 920,
   editorFullWidth: false,
   defaultMode: "live",
+  editorKeymap: "default",
   highlightActiveLine: true,
   focusMode: false,
   codeWordWrap: true,
@@ -584,6 +586,8 @@ export function saveSettings(settings: AppSettings): void {
 export interface VaultWorkspaceState {
   openTabs: string[];
   pinnedTabs?: string[];
+  bookmarks?: string[];
+  recentNotes?: string[];
   activePath: string | null;
   expandedDirs: string[];
   editorMode?: EditorMode;
@@ -624,6 +628,12 @@ export function loadWorkspaceState(vaultPath: string): VaultWorkspaceState | nul
         : [],
       pinnedTabs: Array.isArray(parsed.pinnedTabs)
         ? parsed.pinnedTabs.filter((p): p is string => typeof p === "string")
+        : [],
+      bookmarks: Array.isArray(parsed.bookmarks)
+        ? parsed.bookmarks.filter((p): p is string => typeof p === "string")
+        : [],
+      recentNotes: Array.isArray(parsed.recentNotes)
+        ? parsed.recentNotes.filter((p): p is string => typeof p === "string").slice(0, 20)
         : [],
       activePath: typeof parsed.activePath === "string" ? parsed.activePath : null,
       expandedDirs: Array.isArray(parsed.expandedDirs)

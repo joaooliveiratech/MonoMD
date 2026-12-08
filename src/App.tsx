@@ -1,4 +1,4 @@
-import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -7,20 +7,29 @@ import {
   ArrowLeftRight,
   BookOpen,
   CalendarDays,
+  CheckSquare,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Cloud,
   Code2,
   Columns2,
   Edit3,
   Eye,
+  FilePlus,
+  FileText,
   Focus,
   GitBranch,
   HardDrive,
+  History,
+  ImageOff,
+  Link2,
   Maximize2,
   Minimize2,
   Minus,
   Moon,
+  MoreHorizontal,
   MoveHorizontal,
   Network,
   PanelLeft,
@@ -32,17 +41,38 @@ import {
   RotateCcw,
   Search,
   Settings,
+  Star,
   Sun,
   Table2,
   X,
   XCircle,
 } from "lucide-react";
 import { DockPanel } from "./components/DockPanel";
-import { GitCommitModal } from "./components/GitCommitModal";
-import { GraphView } from "./components/GraphView";
-import { PropertiesTableModal } from "./components/PropertiesTableModal";
 import { ModalKind, PaletteCommand, QuickModal } from "./components/QuickModal";
-import { SettingsModal, SettingsTab } from "./components/SettingsModal";
+import type { SettingsTab } from "./components/SettingsModal";
+
+const GitCommitModal = lazy(() =>
+  import("./components/GitCommitModal").then((m) => ({ default: m.GitCommitModal }))
+);
+const GraphView = lazy(() =>
+  import("./components/GraphView").then((m) => ({ default: m.GraphView }))
+);
+const PropertiesTableModal = lazy(() =>
+  import("./components/PropertiesTableModal").then((m) => ({ default: m.PropertiesTableModal }))
+);
+const TasksModal = lazy(() =>
+  import("./components/TasksModal").then((m) => ({ default: m.TasksModal }))
+);
+const NoteHistoryModal = lazy(() =>
+  import("./components/NoteHistoryModal").then((m) => ({ default: m.NoteHistoryModal }))
+);
+const OrphanAttachmentsModal = lazy(() =>
+  import("./components/OrphanAttachmentsModal").then((m) => ({ default: m.OrphanAttachmentsModal }))
+);
+const SettingsModal = lazy(() =>
+  import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal }))
+);
+import { DailyCalendarPopover } from "./components/DailyCalendarPopover";
 import {
   WikilinkHoverPreview,
   WikilinkHoverState,
@@ -53,16 +83,12 @@ import { estimateReadingTimeMinutes } from "./editor/focusMode";
 import { clearMermaidCache } from "./editor/mermaidRenderer";
 import {
   extractMarkdownSection,
+  findBlockIdLine,
   parseTransclusionTarget,
   resolveNoteByTarget,
   stripFrontmatter,
   type TransclusionLoadResult,
 } from "./lib/transclusion";
-import {
-  buildCleanMarkdown,
-  buildStandaloneHtml,
-  printStandaloneHtmlToPdf,
-} from "./lib/exportNote";
 import {
   applyTemplateVariables,
   buildDailyNotePath,
@@ -106,6 +132,7 @@ import {
   createNoteFile,
   createVaultFolder,
   deleteVaultEntry,
+  findUnlinkedMentions,
   getCloudStatus,
   getDefaultVault,
   getFileTree,
@@ -116,15 +143,18 @@ import {
   gitCommitAndPush,
   gitPull,
   isTauri,
+  linkUnlinkedMention,
+  listCloudProviders,
   openVault,
   pickVaultFolder,
   readNoteFile,
   readPersistedState,
   renameVaultEntry,
+  replaceInVault,
   saveAttachmentBytes,
   saveExportFile,
   saveNoteFile,
-  searchVault,
+  searchVaultAdvanced,
   writePersistedState,
 } from "./lib/vaultApi";
 import type {
@@ -137,6 +167,9 @@ import type {
   HeadingItem,
   GitSyncLogEntry,
   NoteMeta,
+  ReplaceResult,
+  SearchOptions,
+  UnlinkedMention,
   VaultIndex,
 } from "./types";
 
@@ -171,6 +204,7 @@ const EMPTY_INDEX: VaultIndex = {
 };
 
 const EMPTY_FOLDED_LINES: number[] = [];
+const NOOP_FOLDED_LINES_CHANGE = (_lines: number[]) => {};
 
 function countWordsFast(text: string): number {
   let count = 0;
@@ -204,16 +238,28 @@ export function App() {
     return loaded;
   });
   const [vaultPath, setVaultPath] = useState<string>("");
+  const [knownVaults, setKnownVaults] = useState<string[]>([]);
   const [tree, setTree] = useState<FileNode[]>([]);
   const [vaultIndex, setVaultIndex] = useState<VaultIndex>(EMPTY_INDEX);
 
   const [openTabs, setOpenTabs] = useState<string[]>([]);
   const [pinnedTabs, setPinnedTabs] = useState<string[]>([]);
+  const [bookmarks, setBookmarks] = useState<string[]>([]);
+  const [recentNotes, setRecentNotes] = useState<string[]>([]);
+  const [unlinkedMentions, setUnlinkedMentions] = useState<UnlinkedMention[]>([]);
   const [activePath, setActivePath] = useState<string | null>(null);
   const [noteContent, setNoteContent] = useState<string>("");
   const [headings, setHeadings] = useState<HeadingItem[]>([]);
   const [saveState, setSaveState] = useState<"saved" | "saving">("saved");
   const [tabContextMenu, setTabContextMenu] = useState<TabContextMenuState | null>(null);
+  const [showTopbarMenu, setShowTopbarMenu] = useState(false);
+  const [showDailyCalendar, setShowDailyCalendar] = useState(false);
+  const [showTabsDropdown, setShowTabsDropdown] = useState(false);
+  const [draggingTabPath, setDraggingTabPath] = useState<string | null>(null);
+  const [dragOverTabPath, setDragOverTabPath] = useState<string | null>(null);
+  const topbarMenuRef = useRef<HTMLDivElement | null>(null);
+  const dailyCalRef = useRef<HTMLDivElement | null>(null);
+  const tabsDropdownRef = useRef<HTMLDivElement | null>(null);
 
   const [history, setHistory] = useState<{ stack: string[]; idx: number }>({
     stack: [],
@@ -242,6 +288,9 @@ export function App() {
   const [modalKind, setModalKind] = useState<ModalKind>(null);
   const [showGlobalGraph, setShowGlobalGraph] = useState(false);
   const [showPropertiesTable, setShowPropertiesTable] = useState(false);
+  const [showTasksModal, setShowTasksModal] = useState(false);
+  const [showNoteHistory, setShowNoteHistory] = useState(false);
+  const [showOrphanAttachments, setShowOrphanAttachments] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("appearance");
   const [showGitCommit, setShowGitCommit] = useState(false);
@@ -286,7 +335,12 @@ export function App() {
   const [splitMode, setSplitMode] = useState<EditorMode>("preview");
   const [splitRatio, setSplitRatio] = useState<number>(0.5);
   const [splitSaveState, setSplitSaveState] = useState<"saved" | "saving">("saved");
+  const [splitSyncScroll, setSplitSyncScroll] = useState(true);
   const [activePane, setActivePane] = useState<"primary" | "secondary">("primary");
+  const splitSyncScrollRef = useRef(true);
+  const syncingScrollRef = useRef<"primary" | "secondary" | null>(null);
+  const syncScrollUnlockTimerRef = useRef<number | null>(null);
+  splitSyncScrollRef.current = splitSyncScroll;
 
   const editorRef = useRef<MarkdownEditorHandle | null>(null);
   const previewRef = useRef<MarkdownPreviewHandle | null>(null);
@@ -430,6 +484,8 @@ export function App() {
     const wsState: VaultWorkspaceState = {
       openTabs,
       pinnedTabs,
+      bookmarks,
+      recentNotes,
       activePath,
       expandedDirs: Array.from(expandedDirs),
       editorMode,
@@ -467,6 +523,8 @@ export function App() {
     vaultPath,
     openTabs,
     pinnedTabs,
+    bookmarks,
+    recentNotes,
     activePath,
     expandedDirs,
     editorMode,
@@ -808,6 +866,7 @@ export function App() {
           })
           .catch(() => {});
         setOpenTabs((prev) => (prev.includes(relPath) ? prev : [...prev, relPath]));
+        setRecentNotes((prev) => [relPath, ...prev.filter((p) => p !== relPath)].slice(0, 15));
         const parsedHeadings = await getNoteHeadings(text);
         if (reqId !== openRequestIdRef.current) return;
         setHeadings(parsedHeadings);
@@ -890,6 +949,10 @@ export function App() {
           }
           const validOpen = savedWs.openTabs.filter((p) => validPaths.has(p));
           const validPinned = (savedWs.pinnedTabs || []).filter((p) => validPaths.has(p));
+          const validBookmarks = (savedWs.bookmarks || []).filter((p) => validPaths.has(p));
+          const validRecent = (savedWs.recentNotes || []).filter((p) => validPaths.has(p));
+          setBookmarks(validBookmarks);
+          setRecentNotes(validRecent);
           const normalized = normalizeTabsWithPinned(validOpen, validPinned);
           if (normalized.openTabs.length > 0) setOpenTabs(normalized.openTabs);
           if (normalized.pinnedTabs.length > 0) setPinnedTabs(normalized.pinnedTabs);
@@ -1216,9 +1279,9 @@ export function App() {
     [vaultIndex.notes, settings.templatesFolder]
   );
 
-  const openOrCreateDailyNote = useCallback(async () => {
+  const openOrCreateDailyNote = useCallback(async (targetDate?: Date) => {
     if (!vaultPath) return;
-    const now = new Date();
+    const now = targetDate ?? new Date();
     const { relPath, title } = buildDailyNotePath(settings.dailyNotesFolder, now);
     const existing = vaultIndex.notes.find(
       (n) => n.path.toLowerCase() === relPath.toLowerCase()
@@ -1372,9 +1435,17 @@ export function App() {
       const noteTarget = (hashIdx === -1 ? rawTarget : rawTarget.slice(0, hashIdx)).trim();
       const headingTarget = hashIdx === -1 ? "" : rawTarget.slice(hashIdx + 1).trim();
 
-      // Same-note heading link: [[#Heading]]
+      // Same-note heading or block link: [[#Heading]] / [[#^block-id]]
       if (!noteTarget && headingTarget && activePathRef.current) {
-        jumpToHeadingText(headings, headingTarget);
+        if (headingTarget.startsWith("^")) {
+          const line = findBlockIdLine(noteContentRef.current, headingTarget);
+          if (line) {
+            if (editorModeRef.current === "preview") previewRef.current?.scrollToLine(line);
+            else editorRef.current?.goToLine(line);
+          }
+        } else {
+          jumpToHeadingText(headings, headingTarget);
+        }
         return;
       }
       if (!noteTarget) return;
@@ -1387,19 +1458,31 @@ export function App() {
       );
       if (existing) {
         if (existing.path === activePathRef.current && headingTarget) {
-          jumpToHeadingText(headings, headingTarget);
+          if (headingTarget.startsWith("^")) {
+            const line = findBlockIdLine(noteContentRef.current, headingTarget);
+            if (line) {
+              if (editorModeRef.current === "preview") previewRef.current?.scrollToLine(line);
+              else editorRef.current?.goToLine(line);
+            }
+          } else {
+            jumpToHeadingText(headings, headingTarget);
+          }
           return;
         }
         let targetLine: number | undefined;
         if (headingTarget) {
           try {
             const targetText = await readNoteFile(vaultPath, existing.path);
-            const targetHeadings = await getNoteHeadings(targetText);
-            const norm = headingTarget.toLowerCase();
-            const match =
-              targetHeadings.find((h) => h.text.trim().toLowerCase() === norm) ||
-              targetHeadings.find((h) => h.text.trim().toLowerCase().includes(norm));
-            if (match) targetLine = match.line;
+            if (headingTarget.startsWith("^")) {
+              targetLine = findBlockIdLine(targetText, headingTarget) ?? undefined;
+            } else {
+              const targetHeadings = await getNoteHeadings(targetText);
+              const norm = headingTarget.toLowerCase();
+              const match =
+                targetHeadings.find((h) => h.text.trim().toLowerCase() === norm) ||
+                targetHeadings.find((h) => h.text.trim().toLowerCase().includes(norm));
+              if (match) targetLine = match.line;
+            }
           } catch {
             // fallback to opening note at top
           }
@@ -1984,11 +2067,37 @@ export function App() {
   );
 
   const handleSearchVault = useCallback(
-    async (query: string) => {
+    async (options: SearchOptions) => {
       if (!vaultPath) return [];
-      return searchVault(vaultPath, query);
+      return searchVaultAdvanced(vaultPath, options);
     },
     [vaultPath]
+  );
+
+  const handleReplaceInVault = useCallback(
+    async (options: SearchOptions, replacement: string): Promise<ReplaceResult> => {
+      if (!vaultPath) {
+        return { files_updated: 0, replacements: 0, updated_paths: [] };
+      }
+      const res = await replaceInVault(vaultPath, options, replacement);
+      if (res.files_updated > 0) {
+        if (activePathRef.current && res.updated_paths.includes(activePathRef.current)) {
+          const reloaded = await readNoteFile(vaultPath, activePathRef.current);
+          setNoteContent(reloaded);
+        }
+        if (
+          splitOpenRef.current &&
+          splitPathRef.current &&
+          res.updated_paths.includes(splitPathRef.current)
+        ) {
+          const reloaded = await readNoteFile(vaultPath, splitPathRef.current);
+          setSplitContent(reloaded);
+        }
+        await refreshVault(vaultPath);
+      }
+      return res;
+    },
+    [vaultPath, refreshVault]
   );
 
   const commands = useMemo<PaletteCommand[]>(
@@ -2103,6 +2212,23 @@ export function App() {
         label: t("app.cmd.openPropertiesTable"),
         shortcut: formatShortcut(settings.shortcuts.propertiesTable),
         action: () => setShowPropertiesTable(true),
+      },
+      {
+        id: "open-tasks-aggregator",
+        label: t("tasks.cmdOpen"),
+        action: () => setShowTasksModal(true),
+      },
+      {
+        id: "open-note-history",
+        label: t("history.cmdOpen"),
+        action: () => {
+          if (activePathRef.current) setShowNoteHistory(true);
+        },
+      },
+      {
+        id: "open-orphan-attachments",
+        label: t("orphans.cmdOpen"),
+        action: () => setShowOrphanAttachments(true),
       },
       {
         id: "toggle-focus-mode",
@@ -2626,9 +2752,11 @@ export function App() {
       }
       try {
         const raw =
-          hit.path === activePath
-            ? noteContent
-            : await readNoteFile(vaultPath, hit.path);
+          hit.path === activePathRef.current
+            ? noteContentRef.current
+            : hit.path === splitPathRef.current
+              ? splitContentRef.current
+              : await readNoteFile(vaultPath, hit.path);
         if (parsed.section) {
           const sectionMd = extractMarkdownSection(raw, parsed.section);
           return {
@@ -2659,20 +2787,22 @@ export function App() {
         };
       }
     },
-    [vaultIndex.notes, vaultPath, activePath, noteContent]
+    [vaultIndex.notes, vaultPath]
   );
 
   const handleExportHtml = useCallback(async () => {
-    if (!activePath) return;
-    const baseName = activePath.split("/").pop()?.replace(/\.md$/i, "") || "note";
+    const currentPath = activePathRef.current;
+    if (!currentPath) return;
+    const baseName = currentPath.split("/").pop()?.replace(/\.md$/i, "") || "note";
     try {
+      const { buildStandaloneHtml } = await import("./lib/exportNote");
       const html = await buildStandaloneHtml({
         title: baseName,
-        markdown: noteContent,
+        markdown: noteContentRef.current,
         theme: settings.theme,
         notes: vaultIndex.notes,
         assets: vaultIndex.assets,
-        notePath: activePath,
+        notePath: currentPath,
         loadTransclusion: handleLoadTransclusion,
       });
       const saved = await saveExportFile(`${baseName}.html`, "html", "HTML", html);
@@ -2682,32 +2812,36 @@ export function App() {
     } catch (err) {
       showToast(t("export.failed", { error: String(err) }));
     }
-  }, [activePath, noteContent, settings.theme, vaultIndex.notes, vaultIndex.assets, handleLoadTransclusion, showToast]);
+  }, [settings.theme, vaultIndex.notes, vaultIndex.assets, handleLoadTransclusion, showToast]);
 
   const handleExportPdf = useCallback(async () => {
-    if (!activePath) return;
-    const baseName = activePath.split("/").pop()?.replace(/\.md$/i, "") || "note";
+    const currentPath = activePathRef.current;
+    if (!currentPath) return;
+    const baseName = currentPath.split("/").pop()?.replace(/\.md$/i, "") || "note";
     try {
+      const { buildStandaloneHtml, printStandaloneHtmlToPdf } = await import("./lib/exportNote");
       const html = await buildStandaloneHtml({
         title: baseName,
-        markdown: noteContent,
+        markdown: noteContentRef.current,
         theme: settings.theme,
         notes: vaultIndex.notes,
         assets: vaultIndex.assets,
-        notePath: activePath,
+        notePath: currentPath,
         loadTransclusion: handleLoadTransclusion,
       });
       await printStandaloneHtmlToPdf(html);
     } catch (err) {
       showToast(t("export.failed", { error: String(err) }));
     }
-  }, [activePath, noteContent, settings.theme, vaultIndex.notes, vaultIndex.assets, handleLoadTransclusion, showToast]);
+  }, [settings.theme, vaultIndex.notes, vaultIndex.assets, handleLoadTransclusion, showToast]);
 
   const handleExportMarkdown = useCallback(async () => {
-    if (!activePath) return;
-    const baseName = activePath.split("/").pop()?.replace(/\.md$/i, "") || "note";
+    const currentPath = activePathRef.current;
+    if (!currentPath) return;
+    const baseName = currentPath.split("/").pop()?.replace(/\.md$/i, "") || "note";
     try {
-      const clean = await buildCleanMarkdown(noteContent, handleLoadTransclusion);
+      const { buildCleanMarkdown } = await import("./lib/exportNote");
+      const clean = await buildCleanMarkdown(noteContentRef.current, handleLoadTransclusion);
       const saved = await saveExportFile(`${baseName}.clean.md`, "md", "Markdown", clean);
       if (saved) {
         showToast(t("export.savedMarkdown", { name: `${baseName}.clean.md` }));
@@ -2715,7 +2849,130 @@ export function App() {
     } catch (err) {
       showToast(t("export.failed", { error: String(err) }));
     }
-  }, [activePath, noteContent, handleLoadTransclusion, showToast]);
+  }, [handleLoadTransclusion, showToast]);
+
+  const handlePrimaryScrollRatio = useCallback((ratio: number) => {
+    if (
+      !splitOpenRef.current ||
+      !splitSyncScrollRef.current ||
+      splitPathRef.current !== activePathRef.current ||
+      syncingScrollRef.current === "secondary"
+    ) {
+      return;
+    }
+    syncingScrollRef.current = "primary";
+    splitPreviewRef.current?.setScrollRatio(ratio);
+    splitEditorRef.current?.setScrollRatio(ratio);
+    if (syncScrollUnlockTimerRef.current) window.clearTimeout(syncScrollUnlockTimerRef.current);
+    syncScrollUnlockTimerRef.current = window.setTimeout(() => {
+      syncingScrollRef.current = null;
+    }, 45);
+  }, []);
+
+  const handleSecondaryScrollRatio = useCallback((ratio: number) => {
+    if (
+      !splitOpenRef.current ||
+      !splitSyncScrollRef.current ||
+      splitPathRef.current !== activePathRef.current ||
+      syncingScrollRef.current === "primary"
+    ) {
+      return;
+    }
+    syncingScrollRef.current = "secondary";
+    previewRef.current?.setScrollRatio(ratio);
+    editorRef.current?.setScrollRatio(ratio);
+    if (syncScrollUnlockTimerRef.current) window.clearTimeout(syncScrollUnlockTimerRef.current);
+    syncScrollUnlockTimerRef.current = window.setTimeout(() => {
+      syncingScrollRef.current = null;
+    }, 45);
+  }, []);
+
+  const handleSplitFollowLink = useCallback(
+    (target: string) => {
+      const key = target.split("#")[0].trim().replace(/\.md$/i, "").toLowerCase();
+      const hit = vaultIndex.notes.find(
+        (n) =>
+          n.name.toLowerCase() === key ||
+          n.path.replace(/\.md$/i, "").toLowerCase() === key
+      );
+      if (hit) void openInSplitPane(hit.path);
+      else void followWikilink(target);
+    },
+    [vaultIndex.notes, openInSplitPane, followWikilink]
+  );
+
+  const handleReorderTab = useCallback(
+    (sourcePath: string, targetPath: string) => {
+      if (!sourcePath || !targetPath || sourcePath === targetPath) return;
+      setOpenTabs((prev) => {
+        const fromIdx = prev.indexOf(sourcePath);
+        const toIdx = prev.indexOf(targetPath);
+        if (fromIdx === -1 || toIdx === -1) return prev;
+        const next = [...prev];
+        const [moved] = next.splice(fromIdx, 1);
+        next.splice(toIdx, 0, moved);
+        return normalizeTabsWithPinned(next, pinnedTabsRef.current).openTabs;
+      });
+    },
+    []
+  );
+
+  const handleRevealBreadcrumbFolder = useCallback((folderPath: string) => {
+    const parts = folderPath.split("/").filter(Boolean);
+    setExpandedDirs((prev) => {
+      const next = new Set(prev);
+      let acc = "";
+      for (const part of parts) {
+        acc = acc ? `${acc}/${part}` : part;
+        next.add(acc);
+      }
+      return next;
+    });
+    if (settings.leftDock.modules.includes("files")) {
+      setShowLeftDock(true);
+      setSettings((prev) => ({
+        ...prev,
+        leftDock: { ...prev.leftDock, activeTab: "files" },
+      }));
+    } else if (settings.rightDock.modules.includes("files")) {
+      setShowRightDock(true);
+      setSettings((prev) => ({
+        ...prev,
+        rightDock: { ...prev.rightDock, activeTab: "files" },
+      }));
+    } else {
+      setShowLeftDock(true);
+    }
+  }, [settings.leftDock.modules, settings.rightDock.modules]);
+
+  useEffect(() => {
+    if (!showTopbarMenu && !showTabsDropdown && !showDailyCalendar) return;
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (showTopbarMenu && topbarMenuRef.current && !topbarMenuRef.current.contains(target)) {
+        setShowTopbarMenu(false);
+      }
+      if (showTabsDropdown && tabsDropdownRef.current && !tabsDropdownRef.current.contains(target)) {
+        setShowTabsDropdown(false);
+      }
+      if (showDailyCalendar && dailyCalRef.current && !dailyCalRef.current.contains(target)) {
+        setShowDailyCalendar(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setShowTopbarMenu(false);
+        setShowTabsDropdown(false);
+        setShowDailyCalendar(false);
+      }
+    };
+    window.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [showTopbarMenu, showTabsDropdown, showDailyCalendar]);
 
   const handleSelectNoteFromDock = useCallback(
     (p: string, line?: number) => {
@@ -2760,17 +3017,133 @@ export function App() {
     setLightbox({ kind: "mermaid", svg, title });
   }, []);
 
+  const handleToggleBookmark = useCallback((relPath: string) => {
+    setBookmarks((prev) =>
+      prev.includes(relPath) ? prev.filter((p) => p !== relPath) : [relPath, ...prev]
+    );
+  }, []);
+
+  useEffect(() => {
+    if (!vaultPath || !activePath) {
+      setUnlinkedMentions([]);
+      return;
+    }
+    let active = true;
+    findUnlinkedMentions(vaultPath, activePath)
+      .then((res) => {
+        if (active) setUnlinkedMentions(res);
+      })
+      .catch(() => {
+        if (active) setUnlinkedMentions([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [vaultPath, activePath, vaultIndex]);
+
+  const handleLinkUnlinkedMention = useCallback(
+    async (mention: UnlinkedMention) => {
+      if (!vaultPath || !activePath) return;
+      const targetName =
+        activePath.split("/").pop()?.replace(/\.md$/i, "") || activePath;
+      try {
+        await linkUnlinkedMention(
+          vaultPath,
+          mention.source_path,
+          mention.line,
+          mention.matched_text,
+          targetName
+        );
+        await refreshVault(vaultPath);
+        if (splitOpenRef.current && splitPathRef.current === mention.source_path) {
+          const reloaded = await readNoteFile(vaultPath, mention.source_path);
+          setSplitContent(reloaded);
+        }
+        showToast(t("dock.mentionLinked", { name: mention.source_name }));
+      } catch (err) {
+        showToast(String(err));
+      }
+    },
+    [vaultPath, activePath, refreshVault, showToast]
+  );
+
+  const handleMoveEntry = useCallback(
+    async (oldRel: string, targetFolder: string) => {
+      if (!vaultPath) return;
+      const base = oldRel.split("/").pop() || oldRel;
+      const targetRel = targetFolder ? `${targetFolder}/${base}` : base;
+      if (targetRel === oldRel) return;
+      try {
+        const updatedRel = await renameVaultEntry(vaultPath, oldRel, targetRel);
+        const isDir = !oldRel.endsWith(".md");
+        const remap = (p: string) => remapPathAfterRename(p, oldRel, updatedRel, isDir);
+        setOpenTabs((prev) => prev.map(remap));
+        setPinnedTabs((prev) => prev.map(remap));
+        setBookmarks((prev) => prev.map(remap));
+        setRecentNotes((prev) => prev.map(remap));
+        if (activePathRef.current) {
+          const nextActive = remap(activePathRef.current);
+          if (nextActive !== activePathRef.current) setActivePath(nextActive);
+        }
+        if (splitPathRef.current) {
+          const nextSplit = remap(splitPathRef.current);
+          if (nextSplit !== splitPathRef.current) setSplitPath(nextSplit);
+        }
+        if (targetFolder) {
+          setExpandedDirs((prev) => {
+            const next = new Set(prev);
+            next.add(targetFolder);
+            return next;
+          });
+        }
+        await refreshVault(vaultPath);
+        showToast(t("dock.movedTo", { name: base, folder: targetFolder || "/" }));
+      } catch (err) {
+        showToast(String(err));
+      }
+    },
+    [vaultPath, refreshVault, showToast]
+  );
+
+  // Discover known vaults from persisted workspaces + detected cloud vaults for 1-click switching
+  useEffect(() => {
+    if (!vaultPath) return;
+    let active = true;
+    const baseSet = new Set<string>([
+      vaultPath,
+      ...Object.keys(persistedWorkspacesRef.current),
+    ]);
+    setKnownVaults(Array.from(baseSet));
+    listCloudProviders(vaultPath)
+      .then((providers) => {
+        if (!active) return;
+        for (const p of providers) {
+          for (const v of p.existing_vaults) {
+            baseSet.add(v);
+          }
+        }
+        setKnownVaults(Array.from(baseSet));
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [vaultPath]);
+
   const sharedDockProps = useMemo(
     () => ({
       vaultPath,
+      knownVaults,
       tree,
       expandedDirs,
       tags: vaultIndex.tags,
       activePath,
       activeTag,
       backlinks: activeBacklinks,
+      unlinkedMentions,
       outgoingLinks: activeNoteMeta?.outgoing_links || [],
       existingNoteKeys,
+      bookmarks,
       headings,
       graphNodes: vaultIndex.graph_nodes,
       graphEdges: vaultIndex.graph_edges,
@@ -2782,9 +3155,14 @@ export function App() {
       onCreateNote: openNewNotePrompt,
       onCreateFolder: openNewFolderPrompt,
       onRenameEntry: openRenamePrompt,
+      onMoveEntry: handleMoveEntry,
       onDeleteEntry: openDeleteConfirm,
+      onToggleBookmark: handleToggleBookmark,
       onChangeVault: handleChangeVault,
+      onSwitchVaultPath: (p: string) => void switchToVaultPath(p),
+      onOpenCloudSettings: () => openSettingsAt("cloud"),
       onFollowLink: followWikilink,
+      onLinkUnlinkedMention: handleLinkUnlinkedMention,
       onJumpToHeading: handleJumpToHeading,
       onSelectGraphNode: handleSelectGraphNode,
       onOpenGlobalGraph: handleOpenGlobalGraph,
@@ -2792,6 +3170,7 @@ export function App() {
     }),
     [
       vaultPath,
+      knownVaults,
       tree,
       expandedDirs,
       vaultIndex.tags,
@@ -2800,8 +3179,10 @@ export function App() {
       activePath,
       activeTag,
       activeBacklinks,
+      unlinkedMentions,
       activeNoteMeta?.outgoing_links,
       existingNoteKeys,
+      bookmarks,
       headings,
       toggleDir,
       moveModuleToSide,
@@ -2810,9 +3191,14 @@ export function App() {
       openNewNotePrompt,
       openNewFolderPrompt,
       openRenamePrompt,
+      handleMoveEntry,
       openDeleteConfirm,
+      handleToggleBookmark,
       handleChangeVault,
+      switchToVaultPath,
+      openSettingsAt,
       followWikilink,
+      handleLinkUnlinkedMention,
       handleJumpToHeading,
       handleSelectGraphNode,
       handleOpenGlobalGraph,
@@ -2866,16 +3252,52 @@ export function App() {
             </button>
           </div>
 
-          <div className="tabs-bar" data-tauri-drag-region>
+          <div className="tabs-bar" role="tablist" aria-label={t("app.tabs.openTabs")} data-tauri-drag-region>
             {openTabs.map((tabPath) => {
               const title = tabPath.split("/").pop()?.replace(/\.md$/i, "") || tabPath;
               const isActive = tabPath === activePath;
               const isPinned = pinnedSet.has(tabPath);
+              const isDragOver = dragOverTabPath === tabPath && draggingTabPath !== tabPath;
               return (
                 <div
                   key={tabPath}
-                  className={`tab-pill ${isActive ? "active" : ""} ${isPinned ? "pinned" : ""}`}
+                  role="tab"
+                  aria-selected={isActive}
+                  tabIndex={isActive ? 0 : -1}
+                  draggable
+                  onDragStart={(e) => {
+                    setDraggingTabPath(tabPath);
+                    e.dataTransfer.effectAllowed = "move";
+                    e.dataTransfer.setData("text/plain", tabPath);
+                  }}
+                  onDragOver={(e) => {
+                    if (!draggingTabPath || draggingTabPath === tabPath) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = "move";
+                    if (dragOverTabPath !== tabPath) setDragOverTabPath(tabPath);
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverTabPath === tabPath) setDragOverTabPath(null);
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const src = draggingTabPath || e.dataTransfer.getData("text/plain");
+                    if (src && src !== tabPath) handleReorderTab(src, tabPath);
+                    setDraggingTabPath(null);
+                    setDragOverTabPath(null);
+                  }}
+                  onDragEnd={() => {
+                    setDraggingTabPath(null);
+                    setDragOverTabPath(null);
+                  }}
+                  className={`tab-pill ${isActive ? "active" : ""} ${isPinned ? "pinned" : ""} ${isDragOver ? "drag-over" : ""}`}
                   onClick={() => openNote(tabPath)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      void openNote(tabPath);
+                    }
+                  }}
                   onAuxClick={(e) => {
                     if (e.button === 1 && !isPinned) {
                       e.preventDefault();
@@ -2931,6 +3353,48 @@ export function App() {
             <div className="tabs-drag-spacer" data-tauri-drag-region />
           </div>
 
+          {openTabs.length > 1 && (
+            <div className="topbar-popover-anchor" ref={tabsDropdownRef}>
+              <button
+                type="button"
+                className={`icon-btn tabs-list-btn ${showTabsDropdown ? "active" : ""}`}
+                onClick={() => setShowTabsDropdown((v) => !v)}
+                aria-expanded={showTabsDropdown}
+                aria-haspopup="menu"
+                title={t("app.tabs.listAll", { count: openTabs.length })}
+              >
+                <ChevronDown size={13} />
+              </button>
+              {showTabsDropdown && (
+                <div className="topbar-popover-menu tabs-dropdown-menu" role="menu">
+                  <div className="topbar-popover-header">
+                    {t("app.tabs.openTabs")} ({openTabs.length})
+                  </div>
+                  {openTabs.map((tabPath) => {
+                    const tabTitle = tabPath.split("/").pop()?.replace(/\.md$/i, "") || tabPath;
+                    const isAct = tabPath === activePath;
+                    const isPin = pinnedSet.has(tabPath);
+                    return (
+                      <button
+                        key={tabPath}
+                        type="button"
+                        role="menuitem"
+                        className={`topbar-popover-item ${isAct ? "active" : ""}`}
+                        onClick={() => {
+                          void openNote(tabPath);
+                          setShowTabsDropdown(false);
+                        }}
+                      >
+                        <span className="truncate">{tabTitle}</span>
+                        {isPin && <Pin size={11} className="muted-icon" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
           {openTabs.length > 0 && (
             <button
               className="icon-btn tabs-close-all-btn"
@@ -2982,13 +3446,24 @@ export function App() {
             >
               <Columns2 size={15} />
             </button>
-            <button
-              className="icon-btn"
-              onClick={() => void openOrCreateDailyNote()}
-              title={t("app.topbar.daily", { shortcut: formatShortcut(settings.shortcuts.openDailyNote) })}
-            >
-              <CalendarDays size={15} />
-            </button>
+            <div className="topbar-popover-anchor" ref={dailyCalRef}>
+              <button
+                className={`icon-btn ${showDailyCalendar ? "active" : ""}`}
+                onClick={() => setShowDailyCalendar((v) => !v)}
+                aria-expanded={showDailyCalendar}
+                title={t("app.topbar.daily", { shortcut: formatShortcut(settings.shortcuts.openDailyNote) })}
+              >
+                <CalendarDays size={15} />
+              </button>
+              {showDailyCalendar && (
+                <DailyCalendarPopover
+                  dailyFolder={settings.dailyNotesFolder}
+                  notes={vaultIndex.notes}
+                  onOpenDate={(d) => void openOrCreateDailyNote(d)}
+                  onClose={() => setShowDailyCalendar(false)}
+                />
+              )}
+            </div>
             <button
               className="icon-btn"
               onClick={() => setModalKind("search")}
@@ -3035,49 +3510,109 @@ export function App() {
                 </button>
               );
             })()}
-            <button
-              className="icon-btn"
-              onClick={() =>
-                setSettings((p) => ({
-                  ...p,
-                  theme: isLightTheme(p.theme) ? "dark" : "light",
-                }))
-              }
-              title={t("app.topbar.toggleTheme")}
-            >
-              {isLightTheme(settings.theme) ? <Moon size={15} /> : <Sun size={15} />}
-            </button>
+            <div className="topbar-popover-anchor" ref={topbarMenuRef}>
+              <button
+                type="button"
+                className={`icon-btn ${
+                  showTopbarMenu || showPropertiesTable || settings.focusMode ? "active" : ""
+                }`}
+                onClick={() => setShowTopbarMenu((v) => !v)}
+                aria-expanded={showTopbarMenu}
+                aria-haspopup="menu"
+                title={t("app.topbar.more")}
+              >
+                <MoreHorizontal size={15} />
+              </button>
+              {showTopbarMenu && (
+                <div className="topbar-popover-menu" role="menu">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className={`topbar-popover-item ${showPropertiesTable ? "active" : ""}`}
+                    onClick={() => {
+                      setShowPropertiesTable(true);
+                      setShowTopbarMenu(false);
+                    }}
+                  >
+                    <Table2 size={14} />
+                    <span>{t("dataview.modalTitle")}</span>
+                    <kbd>{formatShortcut(settings.shortcuts.propertiesTable)}</kbd>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className={`topbar-popover-item ${showTasksModal ? "active" : ""}`}
+                    onClick={() => {
+                      setShowTasksModal(true);
+                      setShowTopbarMenu(false);
+                    }}
+                  >
+                    <CheckSquare size={14} />
+                    <span>{t("tasks.modalTitle")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className={`topbar-popover-item ${showOrphanAttachments ? "active" : ""}`}
+                    onClick={() => {
+                      setShowOrphanAttachments(true);
+                      setShowTopbarMenu(false);
+                    }}
+                  >
+                    <ImageOff size={14} />
+                    <span>{t("orphans.modalTitle")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className={`topbar-popover-item ${settings.focusMode ? "active" : ""}`}
+                    onClick={() => {
+                      setSettings((p) => ({ ...p, focusMode: !p.focusMode }));
+                      setShowTopbarMenu(false);
+                    }}
+                  >
+                    <Focus size={14} />
+                    <span>{t("app.zen.focusTypewriter")}</span>
+                    <kbd>{formatShortcut(settings.shortcuts.focusMode)}</kbd>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="topbar-popover-item"
+                    onClick={() => {
+                      setZenMode(true);
+                      setShowTopbarMenu(false);
+                    }}
+                  >
+                    <Maximize2 size={14} />
+                    <span>{t("app.topbar.zenLabel")}</span>
+                    <kbd>{formatShortcut(settings.shortcuts.zenMode)}</kbd>
+                  </button>
+                  <div className="tab-context-sep" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="topbar-popover-item"
+                    onClick={() => {
+                      setSettings((p) => ({
+                        ...p,
+                        theme: isLightTheme(p.theme) ? "dark" : "light",
+                      }));
+                      setShowTopbarMenu(false);
+                    }}
+                  >
+                    {isLightTheme(settings.theme) ? <Moon size={14} /> : <Sun size={14} />}
+                    <span>{t("app.topbar.toggleTheme")}</span>
+                  </button>
+                </div>
+              )}
+            </div>
             <button
               className="icon-btn"
               onClick={() => openSettingsAt("appearance")}
               title={t("app.topbar.settings", { shortcut: formatShortcut(settings.shortcuts.openSettings) })}
             >
               <Settings size={15} />
-            </button>
-            <button
-              className={`icon-btn ${showPropertiesTable ? "active" : ""}`}
-              onClick={() => setShowPropertiesTable(true)}
-              title={t("app.topbar.propertiesTable", {
-                shortcut: formatShortcut(settings.shortcuts.propertiesTable),
-              })}
-            >
-              <Table2 size={15} />
-            </button>
-            <button
-              className={`icon-btn ${settings.focusMode ? "active" : ""}`}
-              onClick={() => setSettings((p) => ({ ...p, focusMode: !p.focusMode }))}
-              title={t("app.topbar.focusMode", {
-                shortcut: formatShortcut(settings.shortcuts.focusMode),
-              })}
-            >
-              <Focus size={15} />
-            </button>
-            <button
-              className="icon-btn"
-              onClick={() => setZenMode(true)}
-              title={t("app.topbar.zen", { shortcut: formatShortcut(settings.shortcuts.zenMode) })}
-            >
-              <Maximize2 size={14} />
             </button>
             <button
               className={`icon-btn ${showRightDock ? "active" : ""}`}
@@ -3163,13 +3698,47 @@ export function App() {
                               <Edit3 size={11} className="breadcrumb-rename-icon" />
                             </button>
                           ) : (
-                            <span className="breadcrumb-dir">{seg}</span>
+                            <button
+                              type="button"
+                              className="breadcrumb-dir-btn"
+                              onClick={() =>
+                                handleRevealBreadcrumbFolder(arr.slice(0, idx + 1).join("/"))
+                              }
+                              title={t("app.breadcrumb.revealFolder", { folder: seg })}
+                            >
+                              {seg}
+                            </button>
                           )}
                         </span>
                       );
                     })}
                   </div>
                   <div className="breadcrumb-right">
+                    {gitStatus?.is_repo && (
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        onClick={() => setShowNoteHistory(true)}
+                        title={t("history.cmdOpen")}
+                      >
+                        <History size={13} />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={`icon-btn ${bookmarks.includes(activePath) ? "active" : ""}`}
+                      onClick={() => handleToggleBookmark(activePath)}
+                      title={
+                        bookmarks.includes(activePath)
+                          ? t("dock.unbookmark")
+                          : t("dock.bookmark")
+                      }
+                    >
+                      <Star
+                        size={13}
+                        className={bookmarks.includes(activePath) ? "bookmark-star-filled" : ""}
+                      />
+                    </button>
                     <button
                       type="button"
                       className={`icon-btn ${settings.editorFullWidth ? "active" : ""}`}
@@ -3219,6 +3788,7 @@ export function App() {
                     onHoverWikilink={handleHoverWikilink}
                     onLeaveWikilink={handleLeaveWikilink}
                     onLoadTransclusion={handleLoadTransclusion}
+                    onScrollRatioChange={handlePrimaryScrollRatio}
                   />
                 ) : (
                   <MarkdownEditor
@@ -3231,6 +3801,7 @@ export function App() {
                     assets={vaultIndex.assets}
                     foldedLines={foldedHeadings[activePath] || EMPTY_FOLDED_LINES}
                     focusMode={settings.focusMode}
+                    editorKeymap={settings.editorKeymap}
                     editorShortcuts={settings.editorShortcuts}
                     customShortcuts={settings.customShortcuts}
                     onChange={handleContentChange}
@@ -3243,6 +3814,7 @@ export function App() {
                     onLeaveWikilink={handleLeaveWikilink}
                     onPasteImageFile={handlePasteImageFile}
                     onLoadTransclusion={handleLoadTransclusion}
+                    onScrollRatioChange={handlePrimaryScrollRatio}
                   />
                 )}
               </div>
@@ -3263,11 +3835,30 @@ export function App() {
                   >
                     <div className="note-breadcrumb split-pane-header">
                       <div className="breadcrumb-path">
-                        <span className="breadcrumb-seg-wrap">
-                          <span className="split-pane-title truncate">
-                            {splitPath.split("/").pop()?.replace(/\.md$/i, "") || splitPath}
-                          </span>
-                        </span>
+                        {splitPath.split("/").map((seg, idx, arr) => {
+                          const isLast = idx === arr.length - 1;
+                          return (
+                            <span key={`split-${seg}-${idx}`} className="breadcrumb-seg-wrap">
+                              {idx > 0 && <span className="breadcrumb-sep">/</span>}
+                              {isLast ? (
+                                <span className="split-pane-title truncate">
+                                  {seg.replace(/\.md$/i, "")}
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="breadcrumb-dir-btn"
+                                  onClick={() =>
+                                    handleRevealBreadcrumbFolder(arr.slice(0, idx + 1).join("/"))
+                                  }
+                                  title={t("app.breadcrumb.revealFolder", { folder: seg })}
+                                >
+                                  {seg}
+                                </button>
+                              )}
+                            </span>
+                          );
+                        })}
                       </div>
                       <div className="breadcrumb-right">
                         <div className="mode-segmented mode-segmented-compact" role="group">
@@ -3293,6 +3884,20 @@ export function App() {
                             <BookOpen size={11} />
                           </button>
                         </div>
+                        {splitPath === activePath && (
+                          <button
+                            type="button"
+                            className={`icon-btn ${splitSyncScroll ? "active" : ""}`}
+                            onClick={() => setSplitSyncScroll((v) => !v)}
+                            title={
+                              splitSyncScroll
+                                ? t("app.split.syncScrollOn")
+                                : t("app.split.syncScrollOff")
+                            }
+                          >
+                            <Link2 size={12} />
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="icon-btn"
@@ -3336,24 +3941,16 @@ export function App() {
                         assets={vaultIndex.assets}
                         foldedLines={foldedHeadings[splitPath] || EMPTY_FOLDED_LINES}
                         autoFocus={false}
-                        onFoldedLinesChange={() => {}}
+                        onFoldedLinesChange={NOOP_FOLDED_LINES_CHANGE}
                         onUpdateContent={handleSplitContentChange}
-                        onFollowLink={(target) => {
-                          const key = target.split("#")[0].trim().replace(/\.md$/i, "").toLowerCase();
-                          const hit = vaultIndex.notes.find(
-                            (n) =>
-                              n.name.toLowerCase() === key ||
-                              n.path.replace(/\.md$/i, "").toLowerCase() === key
-                          );
-                          if (hit) void openInSplitPane(hit.path);
-                          else void followWikilink(target);
-                        }}
+                        onFollowLink={handleSplitFollowLink}
                         onClickTag={handleClickTagInNote}
                         onOpenImage={handleOpenImage}
                         onOpenMermaid={handleOpenMermaid}
                         onHoverWikilink={handleHoverWikilink}
                         onLeaveWikilink={handleLeaveWikilink}
                         onLoadTransclusion={handleLoadTransclusion}
+                        onScrollRatioChange={handleSecondaryScrollRatio}
                       />
                     ) : (
                       <MarkdownEditor
@@ -3366,28 +3963,21 @@ export function App() {
                         assets={vaultIndex.assets}
                         foldedLines={foldedHeadings[splitPath] || EMPTY_FOLDED_LINES}
                         focusMode={settings.focusMode}
+                        editorKeymap={settings.editorKeymap}
                         editorShortcuts={settings.editorShortcuts}
                         customShortcuts={settings.customShortcuts}
                         autoFocus={false}
                         onChange={handleSplitContentChange}
-                        onFoldedLinesChange={() => {}}
+                        onFoldedLinesChange={NOOP_FOLDED_LINES_CHANGE}
                         onLoadTransclusion={handleLoadTransclusion}
-                        onFollowLink={(target) => {
-                          const key = target.split("#")[0].trim().replace(/\.md$/i, "").toLowerCase();
-                          const hit = vaultIndex.notes.find(
-                            (n) =>
-                              n.name.toLowerCase() === key ||
-                              n.path.replace(/\.md$/i, "").toLowerCase() === key
-                          );
-                          if (hit) void openInSplitPane(hit.path);
-                          else void followWikilink(target);
-                        }}
+                        onFollowLink={handleSplitFollowLink}
                         onClickTag={handleClickTagInNote}
                         onOpenImage={handleOpenImage}
                         onOpenMermaid={handleOpenMermaid}
                         onHoverWikilink={handleHoverWikilink}
                         onLeaveWikilink={handleLeaveWikilink}
                         onPasteImageFile={handlePasteImageFile}
+                        onScrollRatioChange={handleSecondaryScrollRatio}
                       />
                     )}
                   </div>
@@ -3396,19 +3986,87 @@ export function App() {
             </div>
           ) : (
             <div className="empty-workspace">
-              <h2>MonoMD</h2>
-              <p>{t("app.empty.tagline")}</p>
+              <div className="empty-hero">
+                <h2>MonoMD</h2>
+                <p>{t("app.empty.tagline")}</p>
+                <div className="empty-vault-stats">
+                  <span>{t("app.empty.statNotes", { count: vaultIndex.notes.length })}</span>
+                  <span>·</span>
+                  <span>{t("app.empty.statTags", { count: Object.keys(vaultIndex.tags).length })}</span>
+                  <span>·</span>
+                  <span>{t("app.empty.statLinks", { count: vaultIndex.graph_edges.length })}</span>
+                </div>
+              </div>
+
               <div className="empty-shortcuts">
-                <button onClick={() => setModalKind("switcher")}>
+                <button type="button" onClick={() => void openOrCreateDailyNote()}>
+                  <CalendarDays size={14} />
+                  <span>{t("app.empty.dailyNote")}</span>
+                </button>
+                <button type="button" onClick={() => openNewNotePrompt()}>
+                  <FilePlus size={14} />
+                  <span>{t("dock.newNote")}</span>
+                </button>
+                <button type="button" onClick={() => setModalKind("switcher")}>
                   <kbd>{formatShortcut(settings.shortcuts.switcher)}</kbd> {t("app.empty.openOrCreate")}
                 </button>
-                <button onClick={() => setModalKind("commands")}>
+                <button type="button" onClick={() => setModalKind("commands")}>
                   <kbd>{formatShortcut(settings.shortcuts.commands)}</kbd> {t("app.empty.commands")}
                 </button>
-                <button onClick={() => setShowSettings(true)}>
-                  <kbd>{formatShortcut(settings.shortcuts.openSettings)}</kbd> {t("app.empty.settings")}
-                </button>
               </div>
+
+              {(bookmarks.length > 0 || recentNotes.length > 0) && (
+                <div className="empty-lists-grid">
+                  {bookmarks.length > 0 && (
+                    <div className="empty-list-card">
+                      <div className="empty-list-title">
+                        <Star size={13} className="bookmark-star-filled" />
+                        <span>{t("app.empty.bookmarks")}</span>
+                      </div>
+                      <div className="empty-list-items">
+                        {bookmarks.slice(0, 6).map((p) => {
+                          const title = p.split("/").pop()?.replace(/\.md$/i, "") || p;
+                          return (
+                            <button
+                              key={p}
+                              type="button"
+                              className="empty-note-item"
+                              onClick={() => void openNote(p)}
+                            >
+                              <FileText size={13} />
+                              <span className="truncate">{title}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                  {recentNotes.length > 0 && (
+                    <div className="empty-list-card">
+                      <div className="empty-list-title">
+                        <Clock size={13} />
+                        <span>{t("app.empty.recentNotes")}</span>
+                      </div>
+                      <div className="empty-list-items">
+                        {recentNotes.slice(0, 6).map((p) => {
+                          const title = p.split("/").pop()?.replace(/\.md$/i, "") || p;
+                          return (
+                            <button
+                              key={p}
+                              type="button"
+                              className="empty-note-item"
+                              onClick={() => void openNote(p)}
+                            >
+                              <FileText size={13} />
+                              <span className="truncate">{title}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </main>
@@ -3564,10 +4222,14 @@ export function App() {
         <QuickModal
           kind={modalKind}
           notes={vaultIndex.notes}
+          allTags={allTags}
+          bookmarks={bookmarks}
+          recentNotes={recentNotes}
           templateNotes={templateNotes}
           templatesFolder={settings.templatesFolder}
           commands={commands}
           onSearchVault={handleSearchVault}
+          onReplaceInVault={handleReplaceInVault}
           onSelectNote={(p, line) => {
             if (splitOpenRef.current && activePaneRef.current === "secondary") {
               void openInSplitPane(p);
@@ -3586,6 +4248,7 @@ export function App() {
           hover={wikilinkHover}
           vaultPath={vaultPath}
           notes={vaultIndex.notes}
+          assets={vaultIndex.assets}
           onMouseEnter={handleHoverPopoverEnter}
           onMouseLeave={handleHoverPopoverLeave}
           onOpenNote={(target) => void followWikilink(target)}
@@ -3595,62 +4258,117 @@ export function App() {
       )}
 
       {showGlobalGraph && (
-        <GraphView
-          nodes={vaultIndex.graph_nodes}
-          edges={vaultIndex.graph_edges}
-          activeNoteId={activePath}
-          isModal
-          onSelectNode={handleSelectGraphNode}
-          onClose={() => setShowGlobalGraph(false)}
-        />
+        <Suspense fallback={null}>
+          <GraphView
+            nodes={vaultIndex.graph_nodes}
+            edges={vaultIndex.graph_edges}
+            activeNoteId={activePath}
+            isModal
+            onSelectNode={handleSelectGraphNode}
+            onClose={() => setShowGlobalGraph(false)}
+          />
+        </Suspense>
       )}
 
       {showPropertiesTable && (
-        <PropertiesTableModal
-          open={showPropertiesTable}
-          notes={vaultIndex.notes}
-          allTags={allTags}
-          onClose={() => setShowPropertiesTable(false)}
-          onSelectNote={(p) => void openNote(p)}
-        />
+        <Suspense fallback={null}>
+          <PropertiesTableModal
+            open={showPropertiesTable}
+            notes={vaultIndex.notes}
+            allTags={allTags}
+            onClose={() => setShowPropertiesTable(false)}
+            onSelectNote={(p) => void openNote(p)}
+          />
+        </Suspense>
+      )}
+
+      {showTasksModal && vaultPath && (
+        <Suspense fallback={null}>
+          <TasksModal
+            open={showTasksModal}
+            vaultPath={vaultPath}
+            allTags={allTags}
+            onClose={() => setShowTasksModal(false)}
+            onSelectTask={(p, line) => void openNote(p, { line })}
+            onTaskToggled={(relPath, updatedContent) => {
+              if (activePathRef.current === relPath) {
+                setNoteContent(updatedContent);
+              }
+              if (splitOpenRef.current && splitPathRef.current === relPath) {
+                setSplitContent(updatedContent);
+              }
+              void refreshVault(vaultPath);
+            }}
+          />
+        </Suspense>
+      )}
+
+      {showNoteHistory && vaultPath && activePath && (
+        <Suspense fallback={null}>
+          <NoteHistoryModal
+            open={showNoteHistory}
+            vaultPath={vaultPath}
+            notePath={activePath}
+            onRestoreContent={(restored, shortHash) => {
+              handleContentChange(restored);
+              showToast(t("history.restoredToast", { hash: shortHash }));
+            }}
+            onClose={() => setShowNoteHistory(false)}
+          />
+        </Suspense>
+      )}
+
+      {showOrphanAttachments && vaultPath && (
+        <Suspense fallback={null}>
+          <OrphanAttachmentsModal
+            open={showOrphanAttachments}
+            vaultPath={vaultPath}
+            onChanged={() => void refreshVault(vaultPath)}
+            onClose={() => setShowOrphanAttachments(false)}
+          />
+        </Suspense>
       )}
 
       {showSettings && (
-        <SettingsModal
-          settings={settings}
-          vaultPath={vaultPath}
-          lastGitSyncAt={lastGitSyncAt}
-          gitSyncHistory={gitSyncHistory}
-          initialTab={settingsInitialTab}
-          templateNotes={templateNotes}
-          onChange={setSettings}
-          onAssignModuleLocation={assignModuleLocation}
-          onSwitchVaultPath={switchToVaultPath}
-          onVaultRenamed={handleVaultRenamed}
-          onVaultDeleted={handleVaultDeleted}
-          onPickFolder={handleChangeVault}
-          onOpenCommitModal={() => setShowGitCommit(true)}
-          onGitStatusUpdated={setGitStatus}
-          onRecordGitSyncLog={recordGitSyncLog}
-          onClearGitSyncHistory={() => setGitSyncHistory([])}
-          onAfterGitPull={handleAfterGitPull}
-          onClose={() => setShowSettings(false)}
-        />
+        <Suspense fallback={null}>
+          <SettingsModal
+            settings={settings}
+            vaultPath={vaultPath}
+            lastGitSyncAt={lastGitSyncAt}
+            gitSyncHistory={gitSyncHistory}
+            initialTab={settingsInitialTab}
+            templateNotes={templateNotes}
+            onChange={setSettings}
+            onAssignModuleLocation={assignModuleLocation}
+            onSwitchVaultPath={switchToVaultPath}
+            onVaultRenamed={handleVaultRenamed}
+            onVaultDeleted={handleVaultDeleted}
+            onPickFolder={handleChangeVault}
+            onOpenCommitModal={() => setShowGitCommit(true)}
+            onGitStatusUpdated={setGitStatus}
+            onRecordGitSyncLog={recordGitSyncLog}
+            onClearGitSyncHistory={() => setGitSyncHistory([])}
+            onAfterGitPull={handleAfterGitPull}
+            onClose={() => setShowSettings(false)}
+          />
+        </Suspense>
       )}
 
       {showGitCommit && vaultPath && (
-        <GitCommitModal
-          vaultPath={vaultPath}
-          gitConfig={settings.gitSync}
-          onSyncComplete={(st, syncedIso) => {
-            setGitStatus(st);
-            if (syncedIso) setLastGitSyncAt(syncedIso);
-          }}
-          onRecordSyncLog={recordGitSyncLog}
-          onAfterPull={handleAfterGitPull}
-          onOpenGitSettings={() => openSettingsAt("git")}
-          onClose={() => setShowGitCommit(false)}
-        />
+        <Suspense fallback={null}>
+          <GitCommitModal
+            vaultPath={vaultPath}
+            gitConfig={settings.gitSync}
+            onSyncComplete={(st, syncedIso) => {
+              setGitStatus(st);
+              if (syncedIso) setLastGitSyncAt(syncedIso);
+            }}
+            onRecordSyncLog={recordGitSyncLog}
+            onAfterPull={handleAfterGitPull}
+            onOpenGitSettings={() => openSettingsAt("git")}
+            onClose={() => setShowGitCommit(false)}
+          />
+        </Suspense>
       )}
 
       {toastMsg && (

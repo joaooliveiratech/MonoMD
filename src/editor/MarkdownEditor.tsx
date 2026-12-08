@@ -38,6 +38,7 @@ import {
   unfoldPosition,
 } from "./livePreview";
 import { createFocusModeExtensions, setFocusModeEffect } from "./focusMode";
+import { loadKeymapModeExtension, type EditorKeymapMode } from "./keybindingModes";
 import { foldEffect, unfoldEffect } from "@codemirror/language";
 import {
   CustomShortcutAction,
@@ -51,6 +52,7 @@ import { t, useLanguage } from "../i18n";
 export interface MarkdownEditorHandle {
   focus: () => void;
   goToLine: (line: number) => void;
+  setScrollRatio: (ratio: number) => void;
   insertText: (text: string) => void;
   foldAll: () => void;
   unfoldAll: () => void;
@@ -68,6 +70,7 @@ interface MarkdownEditorProps {
   assets: Record<string, string>;
   foldedLines: number[];
   focusMode?: boolean;
+  editorKeymap?: EditorKeymapMode;
   editorShortcuts: Record<EditorShortcutId, string>;
   customShortcuts: CustomShortcutAction[];
   autoFocus?: boolean;
@@ -81,6 +84,7 @@ interface MarkdownEditorProps {
   onLeaveWikilink?: () => void;
   onPasteImageFile?: (file: File) => Promise<string | null>;
   onLoadTransclusion?: TransclusionLoader;
+  onScrollRatioChange?: (ratio: number) => void;
 }
 
 interface SelectionToolbarState {
@@ -380,6 +384,7 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
       assets,
       foldedLines,
       focusMode = false,
+      editorKeymap = "default",
       editorShortcuts,
       customShortcuts,
       autoFocus = true,
@@ -393,6 +398,7 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
       onLeaveWikilink,
       onPasteImageFile,
       onLoadTransclusion,
+      onScrollRatioChange,
     },
     ref
   ) {
@@ -400,6 +406,7 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
     const viewRef = useRef<EditorView | null>(null);
     const lang = useLanguage();
     const keymapCompartment = useRef(new Compartment());
+    const keymapModeCompartment = useRef(new Compartment());
     const placeholderCompartment = useRef(new Compartment());
     const modeRef = useRef<EditorMode>(mode);
     const focusModeRef = useRef<boolean>(focusMode);
@@ -422,6 +429,7 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
     const onLeaveWikilinkRef = useRef(onLeaveWikilink);
     const onPasteImageFileRef = useRef(onPasteImageFile);
     const onLoadTransclusionRef = useRef(onLoadTransclusion);
+    const onScrollRatioChangeRef = useRef(onScrollRatioChange);
 
     const [isDragOver, setIsDragOver] = useState(false);
     const [toolbar, setToolbar] = useState<SelectionToolbarState>({
@@ -457,6 +465,7 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
     onLeaveWikilinkRef.current = onLeaveWikilink;
     onPasteImageFileRef.current = onPasteImageFile;
     onLoadTransclusionRef.current = onLoadTransclusion;
+    onScrollRatioChangeRef.current = onScrollRatioChange;
 
     const buildCustomKeymap = (
       sc: Record<EditorShortcutId, string>,
@@ -657,6 +666,13 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
         });
         view.focus();
       },
+      setScrollRatio(ratio: number) {
+        const view = viewRef.current;
+        if (!view) return;
+        const el = view.scrollDOM;
+        const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+        el.scrollTop = Math.max(0, Math.min(1, ratio)) * maxScroll;
+      },
       insertText(text: string) {
         const view = viewRef.current;
         if (!view) return;
@@ -781,6 +797,7 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
         doc: content,
         extensions: [
           EditorState.allowMultipleSelections.of(true),
+          keymapModeCompartment.current.of([]),
           history(),
           drawSelection({ cursorBlinkRate: 900 }),
           highlightActiveLine(),
@@ -1077,6 +1094,11 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
           setToolbarFocused(false);
           setToolbar((prev) => (prev.visible ? { ...prev, visible: false } : prev));
         }
+        if (onScrollRatioChangeRef.current) {
+          const el = view.scrollDOM;
+          const maxScroll = el.scrollHeight - el.clientHeight;
+          onScrollRatioChangeRef.current(maxScroll > 0 ? el.scrollTop / maxScroll : 0);
+        }
       };
 
       window.addEventListener("mouseup", finishPointerSelection);
@@ -1118,6 +1140,21 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
         });
       }
     }, [content]);
+
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view) return;
+      let active = true;
+      void loadKeymapModeExtension(editorKeymap).then((ext) => {
+        if (!active || viewRef.current !== view) return;
+        view.dispatch({
+          effects: keymapModeCompartment.current.reconfigure(ext),
+        });
+      });
+      return () => {
+        active = false;
+      };
+    }, [editorKeymap, notePath]);
 
     useEffect(() => {
       const view = viewRef.current;

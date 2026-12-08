@@ -1,5 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, Copy, Check, Search, Table2, X } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowUp,
+  Check,
+  Columns3,
+  Copy,
+  Plus,
+  Search,
+  Table2,
+  X,
+} from "lucide-react";
 import {
   collectVaultPropertyKeys,
   executeDataviewQuery,
@@ -16,6 +26,14 @@ interface PropertiesTableModalProps {
   onSelectNote: (path: string) => void;
 }
 
+interface PropertyFilterRow {
+  id: number;
+  key: string;
+  val: string;
+}
+
+const BUILTIN_COLUMNS = ["tags", "folder", "words"] as const;
+
 export function PropertiesTableModal({
   open,
   notes,
@@ -24,21 +42,63 @@ export function PropertiesTableModal({
   onSelectNote,
 }: PropertiesTableModalProps) {
   useLanguage();
+  const propertyKeys = useMemo(() => collectVaultPropertyKeys(notes), [notes]);
+  const defaultPropKey = useMemo(() => {
+    if (propertyKeys.includes("status")) return "status";
+    return propertyKeys[0] || "";
+  }, [propertyKeys]);
+
   const [search, setSearch] = useState("");
   const [folder, setFolder] = useState("");
   const [tag, setTag] = useState("");
-  const [propKey, setPropKey] = useState("status");
-  const [propVal, setPropVal] = useState("");
+  const [propFilters, setPropFilters] = useState<PropertyFilterRow[]>(() =>
+    defaultPropKey ? [{ id: 1, key: defaultPropKey, val: "" }] : []
+  );
+  const [selectedColumns, setSelectedColumns] = useState<string[] | null>(null);
+  const [showColumnPicker, setShowColumnPicker] = useState(false);
   const [sortBy, setSortBy] = useState("name");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("asc");
+  const [selectedRowIdx, setSelectedRowIdx] = useState(0);
   const [copiedQuery, setCopiedQuery] = useState(false);
+  const nextFilterIdRef = useRef(2);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const colPickerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (open) {
       setTimeout(() => inputRef.current?.focus(), 20);
+      setSelectedRowIdx(0);
+    } else {
+      setShowColumnPicker(false);
     }
   }, [open]);
+
+  // Keep filter keys valid if vault changes and propertyKeys update
+  useEffect(() => {
+    if (propertyKeys.length === 0) {
+      setPropFilters([]);
+      return;
+    }
+    setPropFilters((prev) => {
+      if (prev.length === 0) {
+        return defaultPropKey ? [{ id: nextFilterIdRef.current++, key: defaultPropKey, val: "" }] : [];
+      }
+      return prev.map((f) =>
+        propertyKeys.includes(f.key) ? f : { ...f, key: defaultPropKey, val: "" }
+      );
+    });
+  }, [propertyKeys, defaultPropKey]);
+
+  useEffect(() => {
+    if (!showColumnPicker) return;
+    const onDown = (e: MouseEvent) => {
+      if (colPickerRef.current && !colPickerRef.current.contains(e.target as Node)) {
+        setShowColumnPicker(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [showColumnPicker]);
 
   const folders = useMemo(() => {
     const set = new Set<string>();
@@ -48,43 +108,67 @@ export function PropertiesTableModal({
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [notes]);
 
-  const propertyKeys = useMemo(() => collectVaultPropertyKeys(notes), [notes]);
-
-  const propertyValues = useMemo(() => {
-    if (!propKey) return [];
-    const set = new Set<string>();
-    for (const n of notes) {
-      for (const v of n.frontmatter?.[propKey] || []) {
-        if (v.trim()) set.add(v.trim());
+  const valuesByProperty = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const key of propertyKeys) {
+      const set = new Set<string>();
+      for (const n of notes) {
+        for (const v of n.frontmatter?.[key] || []) {
+          if (v.trim()) set.add(v.trim());
+        }
       }
+      map.set(key, Array.from(set).sort((a, b) => a.localeCompare(b)));
     }
-    return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [notes, propKey]);
+    return map;
+  }, [notes, propertyKeys]);
+
+  const allAvailableColumns = useMemo(() => {
+    const cols = [...propertyKeys];
+    for (const b of BUILTIN_COLUMNS) {
+      if (!cols.includes(b)) cols.push(b);
+    }
+    return cols;
+  }, [propertyKeys]);
 
   const columns = useMemo(() => {
+    if (selectedColumns) {
+      const valid = selectedColumns.filter((c) => allAvailableColumns.includes(c));
+      if (valid.length > 0) return valid;
+    }
     const base = propertyKeys.slice(0, 4);
     const cols = [...base];
     if (!cols.includes("tags")) cols.push("tags");
     if (!cols.includes("folder")) cols.push("folder");
     cols.push("words");
     return cols;
-  }, [propertyKeys]);
+  }, [selectedColumns, allAvailableColumns, propertyKeys]);
+
+  const activeFilters = useMemo(
+    () =>
+      propFilters
+        .filter((f) => f.key && f.val)
+        .map((f) => ({ field: f.key, op: "eq" as const, values: [f.val.toLowerCase()] })),
+    [propFilters]
+  );
 
   const result = useMemo(() => {
     return executeDataviewQuery(notes, {
       tags: tag ? [tag] : [],
       folder: folder || null,
       search: search.trim() ? search.trim().toLowerCase() : null,
-      filters:
-        propKey && propVal
-          ? [{ field: propKey, op: "eq", values: [propVal.toLowerCase()] }]
-          : [],
+      filters: activeFilters,
       columns,
       sortBy,
       sortDir,
       limit: 300,
     });
-  }, [notes, tag, folder, search, propKey, propVal, columns, sortBy, sortDir]);
+  }, [notes, tag, folder, search, activeFilters, columns, sortBy, sortDir]);
+
+  useEffect(() => {
+    setSelectedRowIdx((prev) =>
+      result.notes.length === 0 ? 0 : Math.min(prev, result.notes.length - 1)
+    );
+  }, [result.notes.length]);
 
   if (!open) return null;
 
@@ -97,11 +181,34 @@ export function PropertiesTableModal({
     }
   };
 
+  const toggleColumn = (col: string) => {
+    setSelectedColumns((prev) => {
+      const current = prev ?? columns;
+      if (current.includes(col)) {
+        if (current.length <= 1) return current;
+        return current.filter((c) => c !== col);
+      }
+      return [...current, col];
+    });
+  };
+
+  const addPropertyFilter = () => {
+    if (propertyKeys.length === 0) return;
+    const used = new Set(propFilters.map((f) => f.key));
+    const nextKey = propertyKeys.find((k) => !used.has(k)) || propertyKeys[0];
+    setPropFilters((prev) => [
+      ...prev,
+      { id: nextFilterIdRef.current++, key: nextKey, val: "" },
+    ]);
+  };
+
   const handleCopyQueryBlock = () => {
     const lines: string[] = ["```query"];
     if (folder) lines.push(`folder: ${folder}`);
     if (tag) lines.push(`tag: #${tag}`);
-    if (propKey && propVal) lines.push(`${propKey}: ${propVal}`);
+    for (const f of propFilters) {
+      if (f.key && f.val) lines.push(`${f.key}: ${f.val}`);
+    }
     if (search.trim()) lines.push(`search: ${search.trim()}`);
     lines.push(`sort: ${sortBy} ${sortDir}`);
     lines.push(`columns: ${columns.filter((c) => c !== "words").join(", ")}`);
@@ -115,11 +222,35 @@ export function PropertiesTableModal({
     <div className="modal-backdrop" onMouseDown={onClose}>
       <div
         className="modal-card dataview-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t("dataview.modalTitle")}
         onMouseDown={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
           if (e.key === "Escape") {
             e.preventDefault();
-            onClose();
+            if (showColumnPicker) {
+              setShowColumnPicker(false);
+            } else {
+              onClose();
+            }
+          } else if (e.key === "ArrowDown" && result.notes.length > 0) {
+            if ((e.target as HTMLElement)?.tagName === "SELECT") return;
+            e.preventDefault();
+            setSelectedRowIdx((idx) => (idx + 1) % result.notes.length);
+          } else if (e.key === "ArrowUp" && result.notes.length > 0) {
+            if ((e.target as HTMLElement)?.tagName === "SELECT") return;
+            e.preventDefault();
+            setSelectedRowIdx((idx) => (idx - 1 + result.notes.length) % result.notes.length);
+          } else if (e.key === "Enter" && result.notes.length > 0) {
+            const tagName = (e.target as HTMLElement)?.tagName;
+            if (tagName === "BUTTON" || tagName === "SELECT") return;
+            e.preventDefault();
+            const picked = result.notes[selectedRowIdx];
+            if (picked) {
+              onSelectNote(picked.path);
+              onClose();
+            }
           }
         }}
       >
@@ -132,6 +263,36 @@ export function PropertiesTableModal({
             </span>
           </div>
           <div className="dataview-modal-actions">
+            <div className="topbar-popover-anchor" ref={colPickerRef}>
+              <button
+                type="button"
+                className={`dataview-copy-btn ${showColumnPicker ? "active" : ""}`}
+                onClick={() => setShowColumnPicker((v) => !v)}
+                aria-expanded={showColumnPicker}
+                title={t("dataview.columnsTitle")}
+              >
+                <Columns3 size={13} />
+                <span>{t("dataview.columns")}</span>
+              </button>
+              {showColumnPicker && (
+                <div className="topbar-popover-menu dataview-col-picker" role="menu">
+                  <div className="topbar-popover-header">{t("dataview.columnsTitle")}</div>
+                  {allAvailableColumns.map((col) => {
+                    const checked = columns.includes(col);
+                    return (
+                      <label key={col} className="dataview-col-option">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleColumn(col)}
+                        />
+                        <span>{col}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
             <button
               type="button"
               className="dataview-copy-btn"
@@ -192,38 +353,79 @@ export function PropertiesTableModal({
             ))}
           </select>
 
-          {propertyKeys.length > 0 && (
-            <>
-              <select
-                className="dataview-select"
-                value={propKey}
-                onChange={(e) => {
-                  setPropKey(e.target.value);
-                  setPropVal("");
-                }}
-                aria-label={t("dataview.filterProperty")}
-              >
-                {propertyKeys.map((k) => (
-                  <option key={k} value={k}>
-                    {k}
-                  </option>
-                ))}
-              </select>
+          {propertyKeys.length > 0 &&
+            propFilters.map((filterRow) => {
+              const vals = valuesByProperty.get(filterRow.key) || [];
+              return (
+                <div key={filterRow.id} className="dataview-prop-filter-group">
+                  <select
+                    className="dataview-select"
+                    value={filterRow.key}
+                    onChange={(e) => {
+                      const nextKey = e.target.value;
+                      setPropFilters((prev) =>
+                        prev.map((f) =>
+                          f.id === filterRow.id ? { ...f, key: nextKey, val: "" } : f
+                        )
+                      );
+                    }}
+                    aria-label={t("dataview.filterProperty")}
+                  >
+                    {propertyKeys.map((k) => (
+                      <option key={k} value={k}>
+                        {k}
+                      </option>
+                    ))}
+                  </select>
 
-              <select
-                className="dataview-select"
-                value={propVal}
-                onChange={(e) => setPropVal(e.target.value)}
-                aria-label={t("dataview.filterValue")}
-              >
-                <option value="">{t("dataview.anyValue")}</option>
-                {propertyValues.map((v) => (
-                  <option key={v} value={v}>
-                    {v}
-                  </option>
-                ))}
-              </select>
-            </>
+                  <select
+                    className="dataview-select"
+                    value={filterRow.val}
+                    onChange={(e) => {
+                      const nextVal = e.target.value;
+                      setPropFilters((prev) =>
+                        prev.map((f) =>
+                          f.id === filterRow.id ? { ...f, val: nextVal } : f
+                        )
+                      );
+                    }}
+                    aria-label={t("dataview.filterValue")}
+                  >
+                    <option value="">{t("dataview.anyValue")}</option>
+                    {vals.map((v) => (
+                      <option key={v} value={v}>
+                        {v}
+                      </option>
+                    ))}
+                  </select>
+
+                  {propFilters.length > 1 && (
+                    <button
+                      type="button"
+                      className="icon-btn dataview-remove-filter-btn"
+                      onClick={() =>
+                        setPropFilters((prev) => prev.filter((f) => f.id !== filterRow.id))
+                      }
+                      aria-label={t("dataview.removeFilter")}
+                      title={t("dataview.removeFilter")}
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+
+          {propertyKeys.length > 0 && propFilters.length < 4 && (
+            <button
+              type="button"
+              className="dataview-add-filter-btn"
+              onClick={addPropertyFilter}
+              title={t("dataview.addFilter")}
+            >
+              <Plus size={12} />
+              <span>{t("dataview.addFilter")}</span>
+            </button>
           )}
         </div>
 
@@ -249,10 +451,11 @@ export function PropertiesTableModal({
                 </tr>
               </thead>
               <tbody>
-                {result.notes.map((note) => (
+                {result.notes.map((note, idx) => (
                   <tr
                     key={note.path}
-                    className="dv-row-clickable"
+                    className={`dv-row-clickable ${idx === selectedRowIdx ? "dv-row-selected" : ""}`}
+                    onMouseEnter={() => setSelectedRowIdx(idx)}
                     onClick={() => {
                       onSelectNote(note.path);
                       onClose();

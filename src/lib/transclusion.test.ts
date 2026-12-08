@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   extractMarkdownSection,
+  findBlockIdLine,
   parseTransclusionTarget,
   renderTranscludedMarkdownToHtml,
   stripFrontmatter,
@@ -63,5 +64,25 @@ describe("transclusion", () => {
     expect(html).toContain("<h2");
     expect(html).toContain("<strong");
     expect(html).toContain('data-wikilink="Other Note"');
+  });
+
+  it("extracts and locates block references (^block-id)", () => {
+    const md = [
+      "---",
+      "title: Refs",
+      "---",
+      "First paragraph line one.",
+      "Important insight here. ^key-insight",
+      "",
+      "- A single list item ^list-ref",
+    ].join("\n");
+
+    expect(findBlockIdLine(md, "^key-insight")).toBe(5);
+    expect(findBlockIdLine(md, "list-ref")).toBe(7);
+    expect(extractMarkdownSection(md, "^key-insight")).toBe(
+      "First paragraph line one.\nImportant insight here."
+    );
+    expect(extractMarkdownSection(md, "^list-ref")).toBe("- A single list item");
+    expect(extractMarkdownSection(md, "^missing")).toBeNull();
   });
 });

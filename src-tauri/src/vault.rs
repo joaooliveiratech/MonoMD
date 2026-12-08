@@ -352,6 +352,28 @@ pub fn rename_entry(vault_root: &Path, old_rel: &str, new_rel: &str) -> Result<S
 
 pub fn delete_entry(vault_root: &Path, rel_path: &str) -> Result<(), String> {
     let full = safe_resolve(vault_root, rel_path)?;
+    if !full.exists() {
+        return Ok(());
+    }
+
+    // Prefer moving to OS Trash on macOS instead of permanent deletion
+    #[cfg(target_os = "macos")]
+    {
+        let escaped = full
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        let script = format!("tell application \"Finder\" to delete POSIX file \"{}\"", escaped);
+        if let Ok(out) = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+        {
+            if out.status.success() && !full.exists() {
+                return Ok(());
+            }
+        }
+    }
+
     if full.is_dir() {
         fs::remove_dir_all(&full).map_err(|e| e.to_string())
     } else {
