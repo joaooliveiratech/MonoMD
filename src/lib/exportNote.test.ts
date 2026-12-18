@@ -74,4 +74,34 @@ describe("exportNote", () => {
     expect(html).toContain("Alpha");
     expect(html).toContain("@media print");
   });
+
+  it("sanitizes unsafe image schemes, preserves URLs with #anchors, and renders custom callout titles", async () => {
+    const clean = await buildCleanMarkdown("Keep `[[InlineCode]]` and convert [[RealNote]].");
+    expect(clean).toContain("`[[InlineCode]]`");
+    expect(clean).toContain("convert RealNote.");
+
+    const html = await buildStandaloneHtml({
+      title: "Security Export",
+      markdown: [
+        "![xss](javascript:alert(1))",
+        "[Docs](https://example.com/page#section)",
+        "",
+        "> [!TIP] Custom Heading",
+        "> Body line",
+        "",
+        "| Expr | Result |",
+        "| --- | --- |",
+        "| a \\| b | ok |",
+      ].join("\n"),
+      theme: "dark",
+      notes: [],
+      assets: {},
+      notePath: "Security Export.md",
+    });
+
+    expect(html).not.toContain("javascript:alert(1)");
+    expect(html).toContain('href="https://example.com/page#section"');
+    expect(html).toContain('<div class="callout-title">Custom Heading</div>');
+    expect(html).toContain("a | b");
+  });
 });

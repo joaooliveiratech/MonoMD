@@ -10,11 +10,11 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.4.0-brightgreen?style=flat-square" alt="Version v0.4.0" />
+  <img src="https://img.shields.io/badge/version-v0.5.0-brightgreen?style=flat-square" alt="Version v0.5.0" />
   <img src="https://img.shields.io/badge/platform-macOS-blue?style=flat-square&logo=apple" alt="macOS" />
   <img src="https://img.shields.io/badge/tauri-2.5-24C8D8?style=flat-square&logo=tauri" alt="Tauri 2.5" />
   <img src="https://img.shields.io/badge/rust-backend-orange?style=flat-square&logo=rust" alt="Rust Backend" />
-  <img src="https://img.shields.io/badge/tests-136%20passed-brightgreen?style=flat-square" alt="136 Tests Passed" />
+  <img src="https://img.shields.io/badge/tests-161%20passed-brightgreen?style=flat-square" alt="161 Tests Passed" />
   <img src="https://img.shields.io/badge/telemetry-zero-success?style=flat-square" alt="Zero Telemetry" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-lightgrey?style=flat-square" alt="MIT License" /></a>
 </p>
@@ -52,7 +52,9 @@ All notes live as standard `.md` files inside any folder on your machine (or any
 - **Bookmarks, Recent Notes & Rich Empty State:** Star favorite notes, jump straight to recent notes in the Quick Switcher (`⌘P`), and start from an informative vault dashboard when no tab is open.
 - **Drag-and-Drop File Tree & Reorderable Tabs:** Drag notes/folders across the file tree (with automatic `[[wikilink]]` updates across the vault), reorder open tabs, and click breadcrumb folders to reveal them in the sidebar.
 - **Unlinked Mentions:** Discover notes that mention the current note's title or frontmatter `aliases` in RAM (`< 1 ms`) and convert them into `[[wikilinks]]` with 1 click.
-- **Daily Notes Mini-Calendar:** Click the calendar button in the top bar to browse months with visual indicators on days that have daily notes and open/create any date.
+- **Daily, Weekly & Monthly Periodic Notes with Task Rollover:** Click the calendar button in the top bar for Daily Notes (with automatic rollover of unfinished `- [ ]` tasks from the previous daily note) or open Weekly (`YYYY-Www`) and Monthly (`YYYY-MM`) notes from the Command Palette.
+- **Full Alias Resolution, `#Heading` / `^block-id` Autocomplete & Extract-to-Note:** Resolve frontmatter `aliases` in Quick Switcher (`⌘P`), wikilink navigation, and `[[` autocomplete; complete `[[Note#Heading]]` and `[[#^block-id]]` inline; and extract any selected text into a new atomic note via Command Palette (`⌘K`).
+- **Hierarchical Tag Tree & Global Tag Rename:** Browse nested `#parent/child` tags as a collapsible tree and rename any tag (plus its subtags, across frontmatter and body) vault-wide in 1 click.
 
 ### Note, Section & Block Transclusion (`![[Note]]`, `![[Note#Heading]]`, `![[Note#^id]]`)
 - Embed entire notes, targeted heading sections, or specific block anchors (`^block-id`) inline in both **Live Preview** and **Preview Mode**, with rich hover previews (`[[wikilink]]` popover) and automatic cycle protection.
@@ -73,12 +75,12 @@ All notes live as standard `.md` files inside any folder on your machine (or any
 - **Global Search & Replace (`⌘⇧F`):** Sub-millisecond in-RAM search with **Regex (`.*`)**, **Case-Sensitive (`Aa`)**, folder/tag filters, and vault-wide **Replace All** with explicit confirmation.
 - **Note Version History (Git):** Inspect per-note commit history (`git log --follow`), color-coded diffs, and 1-click version restoration directly inside MonoMD.
 - **Orphan Attachments Manager:** Find unreferenced images/attachments in the vault with thumbnails and move them safely to macOS Trash (all note/folder deletions also move safely to OS Trash).
-- **Optional Vim & Emacs Keybindings:** Enable official CodeMirror 6 **Vim** (`@replit/codemirror-vim`, lazy-loaded) or **Emacs** keybindings in **Settings → Editor**.
+- **Optional Vim & Emacs Keybindings:** Enable official CodeMirror 6 **Vim** (`@replit/codemirror-vim`, lazy-loaded, with a live color-coded `NORMAL`/`INSERT`/`VISUAL`/`REPLACE` status bar indicator) or **Emacs** keybindings in **Settings → Editor**.
 
 ### Focus / Typewriter Mode, Offline Export & Living Knowledge Graph
 - **Focus / Typewriter Mode (`⌘⇧Y`) & Zen Mode (`⌘⇧Z`):** Vertically centered active line, dimmed surrounding paragraphs, and live reading time in the status bar.
 - **100% Offline Export:** Standalone themed HTML (with Mermaid SVGs, MathML/KaTeX, expanded transclusions, and base64 images), native macOS Print-to-PDF, and Clean Markdown.
-- **Living Force-Directed Knowledge Graph (`⌘G`):** Spatial-hashed `O(N)` Canvas graph with subtle organic ambient motion, cursor magnetism, animated edge pulses, tag filtering, and ghost-node creation.
+- **Living Force-Directed Knowledge Graph (`⌘G`):** Spatial-hashed `O(N)` Canvas graph with **Local Ego-Network (1–3 hops)** toggle, **Hide Orphans** and **Folder/Tag** filters, cursor magnetism, animated edge pulses, and ghost-node creation.
 - **Cloud Vaults, Git Sync (`⌘⇧G`), 8 Themes & 7 Accents:** Full English & Brazilian Portuguese localization.
 
 <p align="center">
@@ -137,7 +139,7 @@ npm install
 # Run in development mode (Vite + Tauri)
 make dev
 
-# Run full test suite (117 Vitest + 19 Rust Cargo tests)
+# Run full test suite (136 Vitest + 25 Rust Cargo tests)
 make test
 
 # Build release macOS .app bundle

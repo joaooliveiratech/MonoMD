@@ -2,15 +2,21 @@ import { describe, expect, it } from "vitest";
 import { EditorSelection, EditorState, Text } from "@codemirror/state";
 import { codeFolding, foldEffect, unfoldEffect } from "@codemirror/language";
 import {
+  computeAllHeadingFoldRanges,
   computeHeadingFoldRange,
+  createLivePreviewExtensions,
   detectFenceOpen,
   findEnclosingCodeBlock,
   findFrontmatterEndLine,
+  getAllFoldableHeadingLines,
   getFoldedHeadingLines,
   isFenceClose,
+  isLineInCachedCodeBlock,
   isTrailingBlockLine,
+  mapFoldedLinesAcrossChanges,
   parseFrontmatterLines,
   pointerSelectingField,
+  selectTopLevelFoldRanges,
   setPointerSelectingEffect,
   shouldRevealRange,
 } from "./livePreview";
@@ -153,5 +159,84 @@ describe("livePreview helpers", () => {
 
     const docWithTrailingLine = Text.of(["```json", '{"a": 1}', "```", ""]);
     expect(isTrailingBlockLine(docWithTrailingLine)).toBe(false);
+  });
+
+  it("computes all foldable heading ranges and resolves top-level vs nested folds", () => {
+    const doc = Text.of([
+      "## Codes",
+      "### 1Password",
+      "secret1",
+      "### Doc",
+      "doc body",
+      "## Castle",
+      "castle body",
+      "## Empty",
+    ]);
+
+    expect(getAllFoldableHeadingLines(doc)).toEqual([1, 2, 4, 6]);
+    const all = computeAllHeadingFoldRanges(doc);
+    expect(all.get(1)).toEqual({ from: doc.line(1).to, to: doc.line(5).to });
+    expect(all.get(2)).toEqual({ from: doc.line(2).to, to: doc.line(3).to });
+    expect(all.get(4)).toEqual({ from: doc.line(4).to, to: doc.line(5).to });
+    expect(all.get(6)).toEqual({ from: doc.line(6).to, to: doc.line(7).to });
+    expect(all.has(8)).toBe(false);
+
+    // When both parent (1) and children (2, 4) are in canonical state, only top-level (1, 6) are folded in CM6
+    expect(selectTopLevelFoldRanges(doc, [1, 2, 4, 6])).toEqual([
+      { from: doc.line(1).to, to: doc.line(5).to },
+      { from: doc.line(6).to, to: doc.line(7).to },
+    ]);
+
+    // Once parent (1) is unfolded, nested children (2, 4) immediately resolve as active top-level folds
+    expect(selectTopLevelFoldRanges(doc, [2, 4, 6])).toEqual([
+      { from: doc.line(2).to, to: doc.line(3).to },
+      { from: doc.line(4).to, to: doc.line(5).to },
+      { from: doc.line(6).to, to: doc.line(7).to },
+    ]);
+  });
+
+  it("maps folded heading lines accurately when lines are inserted or deleted above them", () => {
+    let state = EditorState.create({
+      doc: ["Intro", "## Codes", "body", "### Doc", "more", "## Castle", "end"].join("\n"),
+    });
+    const initialFolded = [2, 4, 6];
+
+    // Insert 2 new lines at top of document
+    const tr = state.update({ changes: { from: 0, to: 0, insert: "Line 1\nLine 2\n" } });
+    const mapped = mapFoldedLinesAcrossChanges(initialFolded, state.doc, tr.changes, tr.state.doc);
+    expect(mapped).toEqual([4, 6, 8]);
+
+    // Deleting a heading line removes it from folded list without affecting others
+    state = tr.state;
+    const docHeadingLine = state.doc.line(6);
+    const trDel = state.update({
+      changes: { from: docHeadingLine.from, to: docHeadingLine.to + 1, insert: "" },
+    });
+    const mappedAfterDel = mapFoldedLinesAcrossChanges(
+      mapped,
+      state.doc,
+      trDel.changes,
+      trDel.state.doc
+    );
+    expect(mappedAfterDel).toEqual([4, 7]);
+  });
+
+  it("uses cached fence spans for fast O(log F) code block detection and fast-maps prose edits", () => {
+    let state = EditorState.create({
+      doc: ["# Title", "hello", "```json", '{"a": 1}', "```", "footer"].join("\n"),
+      extensions: createLivePreviewExtensions("live", new Set()),
+    });
+
+    expect(isLineInCachedCodeBlock(state, 2)).toBe(false);
+    expect(isLineInCachedCodeBlock(state, 3)).toBe(true);
+    expect(isLineInCachedCodeBlock(state, 4)).toBe(true);
+    expect(isLineInCachedCodeBlock(state, 5)).toBe(true);
+    expect(isLineInCachedCodeBlock(state, 6)).toBe(false);
+
+    // Single-line prose edit should preserve cached fence spans via fast-path mapping
+    const line2 = state.doc.line(2);
+    state = state.update({ changes: { from: line2.to, to: line2.to, insert: " world" } }).state;
+    expect(isLineInCachedCodeBlock(state, 4)).toBe(true);
+    expect(isLineInCachedCodeBlock(state, 6)).toBe(false);
   });
 });

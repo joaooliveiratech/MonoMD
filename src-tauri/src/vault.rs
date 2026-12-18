@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileNode {
@@ -188,9 +191,17 @@ pub fn ensure_starter_vault(vault_root: &Path, lang: Option<&str>) -> Result<(),
     Ok(())
 }
 
+pub fn normalize_rel_path(rel_path: &str) -> String {
+    rel_path
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .to_string()
+}
+
 pub fn safe_resolve(vault_root: &Path, rel_path: &str) -> Result<PathBuf, String> {
-    let clean = rel_path.trim().trim_start_matches('/');
-    let rel = Path::new(clean);
+    let clean = normalize_rel_path(rel_path);
+    let rel = Path::new(&clean);
     for comp in rel.components() {
         if matches!(
             comp,
@@ -199,14 +210,63 @@ pub fn safe_resolve(vault_root: &Path, rel_path: &str) -> Result<PathBuf, String
             return Err("Invalid path outside vault".to_string());
         }
     }
-    Ok(vault_root.join(rel))
+    let candidate = vault_root.join(rel);
+    if vault_root.exists() {
+        let canon_root = fs::canonicalize(vault_root)
+            .map_err(|_| "Invalid vault root".to_string())?;
+        // Check every path component prefix to catch both valid and dangling symlinks
+        let mut prefix = vault_root.to_path_buf();
+        for comp in rel.components() {
+            prefix.push(comp);
+            if let Ok(meta) = fs::symlink_metadata(&prefix) {
+                if meta.file_type().is_symlink() {
+                    let canon_target = fs::canonicalize(&prefix)
+                        .map_err(|_| "Invalid symlink outside vault".to_string())?;
+                    if !canon_target.starts_with(&canon_root) {
+                        return Err("Invalid path outside vault".to_string());
+                    }
+                }
+            }
+        }
+        // Verify deepest existing ancestor stays within canonical vault root
+        let mut cur = candidate.as_path();
+        loop {
+            if cur.exists() {
+                let canon_cur = fs::canonicalize(cur)
+                    .map_err(|_| "Invalid path outside vault".to_string())?;
+                if !canon_cur.starts_with(&canon_root) {
+                    return Err("Invalid path outside vault".to_string());
+                }
+                break;
+            }
+            match cur.parent() {
+                Some(p) if !p.as_os_str().is_empty() => cur = p,
+                _ => break,
+            }
+        }
+    }
+    Ok(candidate)
 }
 
 pub fn list_file_tree(vault_root: &Path) -> Result<Vec<FileNode>, String> {
-    build_tree_recursive(vault_root, vault_root)
+    let canon_root = fs::canonicalize(vault_root).unwrap_or_else(|_| vault_root.to_path_buf());
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(canon_root.clone());
+    build_tree_recursive(vault_root, &canon_root, vault_root, &mut visited, 0)
 }
 
-fn build_tree_recursive(root: &Path, dir: &Path) -> Result<Vec<FileNode>, String> {
+const MAX_TREE_DEPTH: usize = 64;
+
+fn build_tree_recursive(
+    root: &Path,
+    canon_root: &Path,
+    dir: &Path,
+    visited: &mut std::collections::HashSet<PathBuf>,
+    depth: usize,
+) -> Result<Vec<FileNode>, String> {
+    if depth >= MAX_TREE_DEPTH {
+        return Ok(Vec::new());
+    }
     let mut dirs_vec = Vec::new();
     let mut files_vec = Vec::new();
 
@@ -223,11 +283,41 @@ fn build_tree_recursive(root: &Path, dir: &Path) -> Result<Vec<FileNode>, String
             .to_string_lossy()
             .replace('\\', "/");
 
-        if path.is_dir() {
-            let children = match build_tree_recursive(root, &path) {
-                Ok(c) => c,
-                Err(_) => continue,
+        let is_symlink = entry
+            .file_type()
+            .map(|ft| ft.is_symlink())
+            .unwrap_or(false);
+        if is_symlink {
+            // Only follow symlinks that resolve inside the vault and do not form cycles
+            let Ok(canon_target) = fs::canonicalize(&path) else {
+                continue;
             };
+            if !canon_target.starts_with(canon_root) {
+                continue;
+            }
+        }
+
+        let is_dir = match entry.file_type() {
+            Ok(ft) if ft.is_symlink() => path.is_dir(),
+            Ok(ft) => ft.is_dir(),
+            Err(_) => path.is_dir(),
+        };
+
+        if is_dir {
+            let Ok(canon_dir) = fs::canonicalize(&path) else {
+                continue;
+            };
+            if !canon_dir.starts_with(canon_root) || !visited.insert(canon_dir.clone()) {
+                continue;
+            }
+            let children = match build_tree_recursive(root, canon_root, &path, visited, depth + 1) {
+                Ok(c) => c,
+                Err(_) => {
+                    visited.remove(&canon_dir);
+                    continue;
+                }
+            };
+            visited.remove(&canon_dir);
             dirs_vec.push(FileNode {
                 name: file_name,
                 path: rel_path,
@@ -249,8 +339,8 @@ fn build_tree_recursive(root: &Path, dir: &Path) -> Result<Vec<FileNode>, String
         }
     }
 
-    dirs_vec.sort_by_key(|a| a.name.to_lowercase());
-    files_vec.sort_by_key(|a| a.name.to_lowercase());
+    dirs_vec.sort_by_cached_key(|a| a.name.to_lowercase());
+    files_vec.sort_by_cached_key(|a| a.name.to_lowercase());
     dirs_vec.extend(files_vec);
     Ok(dirs_vec)
 }
@@ -267,7 +357,13 @@ pub fn write_atomic(target: &Path, content: &str) -> Result<(), String> {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let tmp = parent.join(format!(".monomd-tmp-{}-{}", std::process::id(), nanos));
+        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(
+            ".monomd-tmp-{}-{}-{}",
+            std::process::id(),
+            nanos,
+            seq
+        ));
         if fs::write(&tmp, content).is_ok() {
             if fs::rename(&tmp, target).is_ok() {
                 return Ok(());
@@ -301,10 +397,11 @@ pub fn create_note(
     rel_path: &str,
     initial_content: Option<&str>,
 ) -> Result<String, String> {
-    let normalized = if rel_path.ends_with(".md") {
-        rel_path.to_string()
+    let clean = normalize_rel_path(rel_path);
+    let normalized = if clean.ends_with(".md") {
+        clean
     } else {
-        format!("{}.md", rel_path.trim())
+        format!("{}.md", clean)
     };
     let full = safe_resolve(vault_root, &normalized)?;
     if !full.exists() {
@@ -328,18 +425,21 @@ pub fn create_folder(vault_root: &Path, rel_path: &str) -> Result<(), String> {
 }
 
 pub fn rename_entry(vault_root: &Path, old_rel: &str, new_rel: &str) -> Result<String, String> {
-    let old_full = safe_resolve(vault_root, old_rel)?;
-    let trimmed_new = new_rel.trim();
+    let clean_old = normalize_rel_path(old_rel);
+    let old_full = safe_resolve(vault_root, &clean_old)?;
+    let trimmed_new = normalize_rel_path(new_rel);
     if trimmed_new.is_empty() {
         return Err("Target name cannot be empty".to_string());
     }
-    let target_rel = if old_full.is_file() && !trimmed_new.ends_with(".md") {
+    let is_md_file = old_full.is_file()
+        && old_full.extension().and_then(|s| s.to_str()) == Some("md");
+    let target_rel = if is_md_file && !trimmed_new.ends_with(".md") {
         format!("{}.md", trimmed_new)
     } else {
-        trimmed_new.to_string()
+        trimmed_new
     };
     let new_full = safe_resolve(vault_root, &target_rel)?;
-    let same_case_insensitive = old_rel.eq_ignore_ascii_case(&target_rel);
+    let same_case_insensitive = clean_old.to_lowercase() == target_rel.to_lowercase();
     if new_full.exists() && !same_case_insensitive {
         return Err(format!("Destination already exists: {}", target_rel));
     }
@@ -356,22 +456,9 @@ pub fn delete_entry(vault_root: &Path, rel_path: &str) -> Result<(), String> {
         return Ok(());
     }
 
-    // Prefer moving to OS Trash on macOS instead of permanent deletion
-    #[cfg(target_os = "macos")]
-    {
-        let escaped = full
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"");
-        let script = format!("tell application \"Finder\" to delete POSIX file \"{}\"", escaped);
-        if let Ok(out) = std::process::Command::new("osascript")
-            .args(["-e", &script])
-            .output()
-        {
-            if out.status.success() && !full.exists() {
-                return Ok(());
-            }
-        }
+    // Prefer moving to native OS Trash (fast, cross-platform, no Finder automation prompt)
+    if trash::delete(&full).is_ok() && !full.exists() {
+        return Ok(());
     }
 
     if full.is_dir() {
@@ -423,7 +510,16 @@ fn unique_attachment_path(dir: &Path, filename: &str) -> PathBuf {
             return next_path;
         }
     }
-    dir.join(format!("{}_{}", stem, std::process::id()))
+    let now_nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let fallback_name = if ext.is_empty() {
+        format!("{}_{}_{}", stem, std::process::id(), now_nanos)
+    } else {
+        format!("{}_{}_{}.{}", stem, std::process::id(), now_nanos, ext)
+    };
+    dir.join(fallback_name)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -468,6 +564,10 @@ pub fn save_attachment_bytes(
     })
 }
 
+const ALLOWED_IMAGE_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif",
+];
+
 pub fn copy_attachment_from_path(
     vault_root: &Path,
     attachments_folder: &str,
@@ -476,6 +576,17 @@ pub fn copy_attachment_from_path(
     let src = PathBuf::from(source_path);
     if !src.exists() || !src.is_file() {
         return Err(format!("Source file does not exist: {}", source_path));
+    }
+    let ext = src
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !ALLOWED_IMAGE_EXTENSIONS.contains(&ext.as_str()) {
+        return Err(format!(
+            "Unsupported attachment file type: .{}",
+            if ext.is_empty() { "unknown" } else { &ext }
+        ));
     }
     let bytes = fs::read(&src).map_err(|e| format!("Failed to read source image: {}", e))?;
     let filename = src
@@ -530,6 +641,33 @@ mod tests {
             save_attachment_bytes(&dir, "assets", "imagem_2026-12-03.png", b"png2").unwrap();
         assert_eq!(second.rel_path, "assets/imagem_2026-12-03_2.png");
         assert_eq!(second.file_name, "imagem_2026-12-03_2.png");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_dangling_symlink_escape() {
+        let dir = std::env::temp_dir().join("monomd_test_dangling_symlink");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("escape_dir");
+        std::os::unix::fs::symlink("/tmp/nonexistent_outside_monomd_target", &link).unwrap();
+
+        assert!(safe_resolve(&dir, "escape_dir/pwn.md").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_non_image_attachment_copy() {
+        let dir = std::env::temp_dir().join("monomd_test_att_ext");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let secret = dir.join("secret.txt");
+        fs::write(&secret, "top secret").unwrap();
+
+        let res = copy_attachment_from_path(&dir, "assets", secret.to_str().unwrap());
+        assert!(res.is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

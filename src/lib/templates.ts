@@ -128,3 +128,108 @@ export function buildPastedImageFilename(
   }
   return `${t("lib.pastedImage.prefix")}_${stamp}.${ext}`;
 }
+
+/**
+ * Computes ISO 8601 week year and week number (1-53).
+ */
+export function getIsoWeek(date: Date): { year: number; week: number } {
+  const d = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
+  const dayNum = d.getUTCDay() || 7;
+  d.setUTCDate(d.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+  const week = Math.ceil(((d.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
+  return { year: d.getUTCFullYear(), week };
+}
+
+export function buildWeeklyNotePath(
+  dailyNotesFolder: string,
+  date: Date = new Date()
+): { relPath: string; title: string } {
+  const { year, week } = getIsoWeek(date);
+  const title = `${year}-W${pad2(week)}`;
+  const cleanFolder = dailyNotesFolder.trim().replace(/^\/+|\/+$/g, "");
+  const relPath = cleanFolder ? `${cleanFolder}/${title}.md` : `${title}.md`;
+  return { relPath, title };
+}
+
+export function buildDefaultWeeklyNoteContent(date: Date = new Date()): string {
+  const { year, week } = getIsoWeek(date);
+  const title = `${year}-W${pad2(week)}`;
+  return `---
+period: weekly
+week: ${title}
+tags:
+  - weekly
+---
+
+# ${title}
+
+## ${t("lib.daily.focus")}
+- [ ] 
+
+## ${t("lib.daily.notes")}
+
+
+## ${t("lib.daily.review")}
+- 
+`;
+}
+
+export function buildMonthlyNotePath(
+  dailyNotesFolder: string,
+  date: Date = new Date()
+): { relPath: string; title: string } {
+  const title = formatDatePattern(date, "YYYY-MM");
+  const cleanFolder = dailyNotesFolder.trim().replace(/^\/+|\/+$/g, "");
+  const relPath = cleanFolder ? `${cleanFolder}/${title}.md` : `${title}.md`;
+  return { relPath, title };
+}
+
+export function buildDefaultMonthlyNoteContent(date: Date = new Date()): string {
+  const title = formatDatePattern(date, "YYYY-MM");
+  return `---
+period: monthly
+month: ${title}
+tags:
+  - monthly
+---
+
+# ${title}
+
+## ${t("lib.daily.focus")}
+- [ ] 
+
+## ${t("lib.daily.notes")}
+
+
+## ${t("lib.daily.review")}
+- 
+`;
+}
+
+/**
+ * Extracts unfinished Markdown tasks (`- [ ] ...`) outside fenced code blocks
+ * for automatic rollover into a new Daily Note.
+ */
+export function extractUnfinishedTasks(markdown: string): string[] {
+  const tasks: string[] = [];
+  let activeFence: { char: string; len: number } | null = null;
+  for (const rawLine of markdown.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (activeFence) {
+      const closeRe = new RegExp(`^${activeFence.char}{${activeFence.len},}\\s*$`);
+      if (closeRe.test(trimmed)) activeFence = null;
+      continue;
+    }
+    const openMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (openMatch) {
+      activeFence = { char: openMatch[1][0], len: openMatch[1].length };
+      continue;
+    }
+    const taskMatch = /^\s*[-*+]\s+\[\s\]\s+(.+)$/.exec(rawLine);
+    if (taskMatch && taskMatch[1].trim()) {
+      tasks.push(`- [ ] ${taskMatch[1].trim()}`);
+    }
+  }
+  return tasks;
+}

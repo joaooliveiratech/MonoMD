@@ -550,36 +550,55 @@ pub fn delete_vault_folder(vault_path: &str) -> Result<(), String> {
     if !target.exists() || !target.is_dir() {
         return Err(format!("Vault folder does not exist: {}", vault_path));
     }
+    let canon_target = fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
 
-    // Safety guard: refuse to delete home directory, root, or a cloud provider root itself
+    // Safety guard: refuse to delete home directory, protected system dirs, root, or a cloud provider root itself
     if let Some(home) = dirs::home_dir() {
-        if target == home || target == home.join("Documents") || target == home.join("Desktop") {
+        let canon_home = fs::canonicalize(&home).unwrap_or(home);
+        let protected = [
+            canon_home.clone(),
+            canon_home.join("Documents"),
+            canon_home.join("Desktop"),
+            canon_home.join("Downloads"),
+            canon_home.join("Library"),
+            canon_home.join(".ssh"),
+            canon_home.join(".gnupg"),
+            canon_home.join(".config"),
+            canon_home.join(".aws"),
+            PathBuf::from("/Applications"),
+            PathBuf::from("/Users"),
+        ];
+        if protected.iter().any(|p| {
+            let cp = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+            canon_target == cp
+        }) {
             return Err("Refusing to delete a protected system folder".to_string());
         }
+        // Also refuse to delete hidden dot-directories directly inside $HOME
+        if canon_target.parent() == Some(canon_home.as_path())
+            && canon_target
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.starts_with('.'))
+                .unwrap_or(false)
+        {
+            return Err("Refusing to delete a hidden home directory".to_string());
+        }
     }
-    if target.parent().is_none() {
+    if canon_target.parent().is_none() {
         return Err("Refusing to delete filesystem root".to_string());
     }
     let providers = detect_cloud_providers(None);
-    if providers.iter().any(|p| Path::new(&p.root_path) == target) {
+    if providers.iter().any(|p| {
+        let cp = fs::canonicalize(&p.root_path).unwrap_or_else(|_| PathBuf::from(&p.root_path));
+        cp == canon_target
+    }) {
         return Err("Refusing to delete a cloud provider root folder".to_string());
     }
 
-    // On macOS, prefer moving to Trash via Finder / osascript, fallback to remove_dir_all
-    #[cfg(target_os = "macos")]
-    {
-        let script = format!(
-            "tell application \"Finder\" to delete POSIX file \"{}\"",
-            vault_path.replace('\\', "\\\\").replace('"', "\\\"")
-        );
-        if let Ok(out) = std::process::Command::new("osascript")
-            .args(["-e", &script])
-            .output()
-        {
-            if out.status.success() && !target.exists() {
-                return Ok(());
-            }
-        }
+    // Prefer native OS Trash (fast, cross-platform, no Finder automation prompt), fallback to remove_dir_all
+    if trash::delete(&canon_target).is_ok() && !target.exists() {
+        return Ok(());
     }
 
     fs::remove_dir_all(&target).map_err(|e| format!("Failed to remove vault folder: {}", e))
@@ -592,35 +611,64 @@ pub fn reveal_in_file_manager(path: &str) -> Result<(), String> {
     }
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open")
-            .arg(&target)
+        // Use `open -R` for files and macOS bundles (.app, .pkg, etc.) so items are revealed in Finder, never executed.
+        let is_plain_dir = target.is_dir() && target.extension().is_none();
+        let mut cmd = std::process::Command::new("open");
+        if !is_plain_dir {
+            cmd.arg("-R");
+        }
+        cmd.arg(&target)
             .spawn()
             .map_err(|e| format!("Failed to open Finder: {}", e))?;
         Ok(())
     }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("explorer")
-            .arg(&target)
-            .spawn()
+        let mut cmd = std::process::Command::new("explorer");
+        if target.is_file() {
+            cmd.arg(format!("/select,{}", target.display()));
+        } else {
+            cmd.arg(&target);
+        }
+        cmd.spawn()
             .map_err(|e| format!("Failed to open Explorer: {}", e))?;
         return Ok(());
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        let open_dir = if target.is_dir() {
+            target.as_path()
+        } else {
+            target.parent().unwrap_or(target.as_path())
+        };
         std::process::Command::new("xdg-open")
-            .arg(&target)
+            .arg(open_dir)
             .spawn()
             .map_err(|e| format!("Failed to open file manager: {}", e))?;
         return Ok(());
     }
 }
 
-pub fn open_external_url(url: &str) -> Result<(), String> {
+pub fn validate_external_url(url: &str) -> Result<&str, String> {
     let trimmed = url.trim();
-    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
-        return Err("Only http/https URLs are allowed".to_string());
+    if trimmed.is_empty() {
+        return Err("URL cannot be empty".to_string());
     }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("URL contains invalid whitespace or control characters".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let allowed = lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || (lower.starts_with("mailto:") && trimmed.len() > "mailto:".len());
+    if !allowed {
+        return Err("Only http, https, and mailto URLs are allowed".to_string());
+    }
+    Ok(trimmed)
+}
+
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    let trimmed = validate_external_url(url)?;
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
@@ -631,8 +679,8 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", trimmed])
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", trimmed])
             .spawn()
             .map_err(|e| format!("Failed to open browser: {}", e))?;
         return Ok(());
@@ -683,5 +731,20 @@ mod tests {
         assert!(create_cloud_vault(cloud_root.to_str().unwrap(), "../escape", Some("en")).is_err());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validates_external_urls_strictly() {
+        assert_eq!(
+            validate_external_url(" https://example.com/path?a=1&b=2 ").unwrap(),
+            "https://example.com/path?a=1&b=2"
+        );
+        assert!(validate_external_url("http://localhost:3000").is_ok());
+        assert!(validate_external_url("mailto:user@example.com").is_ok());
+        assert!(validate_external_url("").is_err());
+        assert!(validate_external_url("file:///etc/passwd").is_err());
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("https://example.com/a b").is_err());
+        assert!(validate_external_url("https://example.com\nopen /Applications/Calculator.app").is_err());
     }
 }

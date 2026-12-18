@@ -1310,7 +1310,8 @@ textarea:focus-visible {
   outline-offset: 1px;
 }
 
-.editor-host :focus-visible,
+.editor-host .cm-content:focus-visible,
+.editor-host .cm-scroller:focus-visible,
 .preview-readonly:focus-visible,
 .quick-input:focus-visible,
 .dataview-search-box input:focus-visible {

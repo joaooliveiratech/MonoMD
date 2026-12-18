@@ -251,11 +251,15 @@ function renderInlineSnippet(
   notePath: string
 ): string {
   const codeTokens: string[] = [];
-  let text = raw.replace(/`([^`\n]+)`/g, (_m, code) => {
+  const stash = (html: string): string => {
     const idx = codeTokens.length;
-    codeTokens.push(`<code class="cm-md-inline-code">${escapeHtml(code)}</code>`);
+    codeTokens.push(html);
     return `\u0000CODE${idx}\u0000`;
-  });
+  };
+
+  let text = raw.replace(/`([^`\n]+)`/g, (_m, code) =>
+    stash(`<code class="cm-md-inline-code">${escapeHtml(code)}</code>`)
+  );
 
   text = escapeHtml(text);
 
@@ -269,14 +273,18 @@ function renderInlineSnippet(
         const src = resolveImageSrc(meta.target, assets, notePath);
         if (src) {
           const widthStyle = meta.width ? ` style="width:${meta.width}px"` : "";
-          return `<span class="cm-md-image-wrap"><img class="cm-md-image" loading="lazy" src="${escapeHtml(src)}" alt="${escapeHtml(meta.alt)}"${widthStyle} /></span>`;
+          return stash(
+            `<span class="cm-md-image-wrap"><img class="cm-md-image" loading="lazy" src="${escapeHtml(src)}" alt="${escapeHtml(meta.alt)}"${widthStyle} /></span>`
+          );
         }
       }
       const notePart = rawTarget.split("#")[0].trim();
       const label = (pipe ? unescapeHtml(pipe) : rawTarget).trim();
       const exists = existingKeys.has(notePart.replace(/\.md$/i, "").toLowerCase());
       const cls = exists ? "cm-md-wikilink" : "cm-md-wikilink cm-md-wikilink-ghost";
-      return `<span class="${cls}" data-wikilink="${escapeHtml(rawTarget)}">${escapeHtml(label)}</span>`;
+      return stash(
+        `<span class="${cls}" data-wikilink="${escapeHtml(rawTarget)}">${escapeHtml(label)}</span>`
+      );
     }
   );
 
@@ -287,22 +295,49 @@ function renderInlineSnippet(
     const label = (alias ? unescapeHtml(alias) : rawTarget).trim();
     const exists = existingKeys.has(notePart.replace(/\.md$/i, "").toLowerCase());
     const cls = exists ? "cm-md-wikilink" : "cm-md-wikilink cm-md-wikilink-ghost";
-    return `<span class="${cls}" data-wikilink="${escapeHtml(rawTarget)}">${escapeHtml(label)}</span>`;
+    return stash(
+      `<span class="${cls}" data-wikilink="${escapeHtml(rawTarget)}">${escapeHtml(label)}</span>`
+    );
   });
 
-  // External links
+  // External links: [label](https://... | http://... | mailto:...)
   text = text.replace(
-    /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g,
+    /\[([^\]\n]+)\]\(((?:https?:\/\/|mailto:)[^\s)]+)\)/gi,
     (_m, label, url) =>
-      `<a class="cm-md-link" href="${url}" data-external-url="${url}">${label}</a>`
+      stash(
+        `<a class="cm-md-link" href="${url}" data-external-url="${url}" title="${url}">${label}</a>`
+      )
   );
+
+  // Bare URLs: https://... or http://...
+  if (text.includes("http://") || text.includes("https://")) {
+    text = text.replace(
+      /https?:\/\/(?:(?!&(?:lt|gt|quot);)[^\s<>"'`])+/gi,
+      (match) => {
+        const decoded = unescapeHtml(match);
+        const trimmed = decoded.replace(/[.,;:!?'"`]+$/, "");
+        if (!trimmed || trimmed === "http://" || trimmed === "https://") return match;
+        const suffix = decoded.slice(trimmed.length);
+        const escapedUrl = escapeHtml(trimmed);
+        return `${stash(
+          `<a class="cm-md-link" href="${escapedUrl}" data-external-url="${escapedUrl}" title="${escapedUrl}">${escapedUrl}</a>`
+        )}${escapeHtml(suffix)}`;
+      }
+    );
+  }
 
   text = text.replace(
     /\*\*\*([^*\n]+)\*\*\*/g,
     `<strong class="cm-md-bold"><em class="cm-md-italic">$1</em></strong>`
   );
+  text = text.replace(
+    /(?<!\w)___([^_\n]+)___(?!\w)/g,
+    `<strong class="cm-md-bold"><em class="cm-md-italic">$1</em></strong>`
+  );
   text = text.replace(/\*\*([^*\n]+)\*\*/g, `<strong class="cm-md-bold">$1</strong>`);
+  text = text.replace(/(?<!\w)__([^_\n]+)__(?!\w)/g, `<strong class="cm-md-bold">$1</strong>`);
   text = text.replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, `<em class="cm-md-italic">$1</em>`);
+  text = text.replace(/(?<!\w)_([^_\n]+)_(?!\w)/g, `<em class="cm-md-italic">$1</em>`);
   text = text.replace(/~~([^~\n]+)~~/g, `<del class="cm-md-strike">$1</del>`);
   text = text.replace(/==([^=\n]+)==/g, `<mark class="cm-md-highlight">$1</mark>`);
 

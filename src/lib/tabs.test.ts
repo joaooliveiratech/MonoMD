@@ -4,6 +4,9 @@ import {
   closeOtherTabs,
   closeSingleTab,
   closeTabsToRight,
+  getAdjacentTabPath,
+  getTabNumberShortcut,
+  getTabPathByNumber,
   isPathAffectedByDelete,
   normalizeTabsWithPinned,
   remapPathAfterRename,
@@ -104,5 +107,35 @@ describe("tab operations", () => {
     );
     expect(isPathAffectedByDelete("Conceitos/Sub/A.md", "Conceitos", true)).toBe(true);
     expect(isPathAffectedByDelete("Conceitos2/A.md", "Conceitos", true)).toBe(false);
+  });
+
+  it("resolves tabs by number (Cmd+1..8 and Cmd+9 for last tab)", () => {
+    const tabs = ["1.md", "2.md", "3.md", "4.md"];
+    expect(getTabPathByNumber(tabs, 1)).toBe("1.md");
+    expect(getTabPathByNumber(tabs, 3)).toBe("3.md");
+    expect(getTabPathByNumber(tabs, 5)).toBeNull();
+    expect(getTabPathByNumber(tabs, 9)).toBe("4.md");
+    expect(getTabPathByNumber([], 1)).toBeNull();
+
+    const many = Array.from({ length: 11 }, (_, i) => `n${i + 1}.md`);
+    expect(getTabPathByNumber(many, 8)).toBe("n8.md");
+    expect(getTabPathByNumber(many, 9)).toBe("n11.md");
+  });
+
+  it("cycles adjacent tabs with wrap-around", () => {
+    const tabs = ["a.md", "b.md", "c.md"];
+    expect(getAdjacentTabPath(tabs, "a.md", 1)).toBe("b.md");
+    expect(getAdjacentTabPath(tabs, "c.md", 1)).toBe("a.md");
+    expect(getAdjacentTabPath(tabs, "a.md", -1)).toBe("c.md");
+    expect(getAdjacentTabPath(tabs, null, 1)).toBe("a.md");
+    expect(getAdjacentTabPath([], null, 1)).toBeNull();
+  });
+
+  it("computes Cmd+1..9 shortcut badges for tabs", () => {
+    expect(getTabNumberShortcut(0, 3)).toBe("⌘1");
+    expect(getTabNumberShortcut(2, 3)).toBe("⌘3");
+    expect(getTabNumberShortcut(7, 12)).toBe("⌘8");
+    expect(getTabNumberShortcut(8, 12)).toBe("");
+    expect(getTabNumberShortcut(11, 12)).toBe("⌘9");
   });
 });

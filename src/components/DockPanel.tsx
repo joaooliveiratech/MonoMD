@@ -11,6 +11,9 @@ import {
   ChevronDown,
   ChevronRight,
   Cloud,
+  Columns2,
+  Copy,
+  CopyPlus,
   Edit3,
   FilePlus,
   FileText,
@@ -24,6 +27,7 @@ import {
   Link2,
   ListTree,
   Network,
+  Pencil,
   Plus,
   Rows2,
   Search,
@@ -38,8 +42,10 @@ import { t, useLanguage } from "../i18n";
 import {
   DockConfig,
   DockSide,
+  formatShortcut,
   MODULE_META,
   PanelModuleId,
+  ShortcutActionId,
 } from "../lib/settings";
 import type {
   BacklinkItem,
@@ -56,6 +62,10 @@ interface FlatItem {
   node: FileNode;
   depth: number;
 }
+
+type TreeContextMenuState =
+  | { kind: "node"; node: FileNode; x: number; y: number }
+  | { kind: "root"; x: number; y: number };
 
 export interface DockPanelProps {
   side: DockSide;
@@ -88,12 +98,17 @@ export interface DockPanelProps {
   onAddModuleToDock: (mod: PanelModuleId, side: DockSide) => void;
   onSelectNote: (relPath: string, line?: number) => void;
   onSelectTag: (tag: string | null) => void;
+  onRenameTag?: (tag: string) => void;
   onCreateNote: (folder?: string) => void;
-  onCreateFolder: () => void;
+  onCreateFolder: (parentFolder?: string) => void;
   onRenameEntry: (node: FileNode) => void;
   onMoveEntry: (oldRel: string, targetFolder: string) => void;
   onDeleteEntry: (node: FileNode) => void;
   onToggleBookmark: (relPath: string) => void;
+  onOpenInSplit: (relPath: string) => void;
+  onDuplicateNote: (relPath: string) => void;
+  onRevealEntry: (relPath: string) => void;
+  onCopyText: (text: string) => void;
   onChangeVault: () => void;
   onSwitchVaultPath: (path: string) => void;
   onOpenCloudSettings: () => void;
@@ -103,6 +118,7 @@ export interface DockPanelProps {
   onSelectGraphNode: (node: GraphNode) => void;
   onOpenGlobalGraph: () => void;
   onFocusEditor: () => void;
+  shortcuts?: Record<ShortcutActionId, string>;
 }
 
 export const DockPanel = memo(function DockPanel({
@@ -131,12 +147,17 @@ export const DockPanel = memo(function DockPanel({
   onAddModuleToDock,
   onSelectNote,
   onSelectTag,
+  onRenameTag,
   onCreateNote,
   onCreateFolder,
   onRenameEntry,
   onMoveEntry,
   onDeleteEntry,
   onToggleBookmark,
+  onOpenInSplit,
+  onDuplicateNote,
+  onRevealEntry,
+  onCopyText,
   onChangeVault,
   onSwitchVaultPath,
   onOpenCloudSettings,
@@ -146,18 +167,64 @@ export const DockPanel = memo(function DockPanel({
   onSelectGraphNode,
   onOpenGlobalGraph,
   onFocusEditor,
+  shortcuts,
 }: DockPanelProps) {
   useLanguage();
   const [cursorIdx, setCursorIdx] = useState(0);
   const [showAddMenu, setShowAddMenu] = useState(false);
   const [tagFilter, setTagFilter] = useState("");
   const [tagSort, setTagSort] = useState<"count" | "alpha">("count");
+  const [collapsedTagGroups, setCollapsedTagGroups] = useState<Set<string>>(() => new Set());
   const [bookmarksOpen, setBookmarksOpen] = useState(true);
   const [showVaultMenu, setShowVaultMenu] = useState(false);
   const vaultMenuRef = useRef<HTMLDivElement | null>(null);
   const [draggingEntryPath, setDraggingEntryPath] = useState<string | null>(null);
   const [dropFolderTarget, setDropFolderTarget] = useState<string | null>(null);
+  const [treeCtxMenu, setTreeCtxMenu] = useState<TreeContextMenuState | null>(null);
+  const treeCtxMenuRef = useRef<HTMLDivElement | null>(null);
   const bookmarkSet = useMemo(() => new Set(bookmarks), [bookmarks]);
+
+  const openTreeContextMenu = (
+    e: React.MouseEvent,
+    target: { kind: "node"; node: FileNode } | { kind: "root" }
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const menuWidth = 224;
+    const menuHeight =
+      target.kind === "root" ? 130 : target.node.is_dir ? 280 : 340;
+    const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuWidth - 8));
+    const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuHeight - 8));
+    setTreeCtxMenu(
+      target.kind === "node"
+        ? { kind: "node", node: target.node, x, y }
+        : { kind: "root", x, y }
+    );
+  };
+
+  useEffect(() => {
+    if (!treeCtxMenu) return;
+    const onDown = (e: MouseEvent) => {
+      if (
+        treeCtxMenuRef.current &&
+        !treeCtxMenuRef.current.contains(e.target as Node)
+      ) {
+        setTreeCtxMenu(null);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setTreeCtxMenu(null);
+    };
+    const onClose = () => setTreeCtxMenu(null);
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("blur", onClose);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("blur", onClose);
+    };
+  }, [treeCtxMenu]);
 
   useEffect(() => {
     if (!showVaultMenu) return;
@@ -214,9 +281,14 @@ export const DockPanel = memo(function DockPanel({
     return res;
   }, [tree, expandedDirs]);
 
+  const dockAsideRef = useRef<HTMLElement | null>(null);
+
   useEffect(() => {
-    if (focused && treeRef.current) {
+    if (!focused) return;
+    if (treeRef.current) {
       treeRef.current.focus();
+    } else if (dockAsideRef.current) {
+      dockAsideRef.current.focus();
     }
   }, [focused]);
 
@@ -278,6 +350,25 @@ export const DockPanel = memo(function DockPanel({
       e.preventDefault();
       const cur = flatItems[cursorIdx]?.node;
       if (cur) onDeleteEntry(cur);
+    } else if (e.key === "n" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      const cur = flatItems[cursorIdx]?.node;
+      const folder = cur ? (cur.is_dir ? cur.path : cur.path.split("/").slice(0, -1).join("/")) : undefined;
+      onCreateNote(folder || undefined);
+    } else if (e.key === "N" && e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      const cur = flatItems[cursorIdx]?.node;
+      const folder = cur ? (cur.is_dir ? cur.path : cur.path.split("/").slice(0, -1).join("/")) : undefined;
+      onCreateFolder(folder || undefined);
+    } else if (e.key === "b" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      const cur = flatItems[cursorIdx]?.node;
+      if (cur && !cur.is_dir) {
+        e.preventDefault();
+        onToggleBookmark(cur.path);
+      }
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      onFocusEditor();
     }
   };
 
@@ -434,6 +525,9 @@ export const DockPanel = memo(function DockPanel({
     const target = e.target as HTMLElement | null;
     if (target?.closest("button")) return;
 
+    // Prevent WebKit/WKWebView from initiating text selection across the editor during drag
+    e.preventDefault();
+
     const startX = e.clientX;
     const startY = e.clientY;
     let isDragging = false;
@@ -452,10 +546,32 @@ export const DockPanel = memo(function DockPanel({
       }
     };
 
+    const finishDrag = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("blur", onCancel);
+      activeDragCleanupRef.current = null;
+
+      document.body.classList.remove("is-dragging-panel");
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      if (ghostEl) {
+        ghostEl.remove();
+        ghostEl = null;
+      }
+      clearHighlights();
+    };
+
+    const onCancel = () => {
+      finishDrag();
+    };
+
     const onMove = (ev: MouseEvent) => {
       if (!isDragging) {
         if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 6) return;
         isDragging = true;
+        window.getSelection()?.removeAllRanges();
+        document.body.classList.add("is-dragging-panel");
         document.body.style.cursor = "grabbing";
         document.body.style.userSelect = "none";
 
@@ -464,6 +580,8 @@ export const DockPanel = memo(function DockPanel({
         ghostEl.textContent = MODULE_META[mod].label;
         document.body.appendChild(ghostEl);
       }
+
+      ev.preventDefault();
 
       if (ghostEl) {
         ghostEl.style.left = `${ev.clientX + 12}px`;
@@ -486,23 +604,15 @@ export const DockPanel = memo(function DockPanel({
     };
 
     const onUp = (ev: MouseEvent) => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+      const wasDragging = isDragging;
+      finishDrag();
 
-      if (!isDragging) return;
+      if (!wasDragging) return;
 
       suppressNextClickRef.current = true;
       setTimeout(() => {
         suppressNextClickRef.current = false;
       }, 60);
-
-      document.body.style.cursor = "";
-      document.body.style.userSelect = "";
-      if (ghostEl) {
-        ghostEl.remove();
-        ghostEl = null;
-      }
-      clearHighlights();
 
       const els = document.elementsFromPoint(ev.clientX, ev.clientY) as HTMLElement[];
       const dockEl = els.find((el) => el.hasAttribute("data-drop-dock"));
@@ -518,8 +628,10 @@ export const DockPanel = memo(function DockPanel({
       onMoveModuleToSide(mod, side, targetSide, targetMod);
     };
 
+    activeDragCleanupRef.current = finishDrag;
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
+    window.addEventListener("blur", onCancel);
   };
 
   const moduleIcon = (mod: PanelModuleId) => {
@@ -545,17 +657,77 @@ export const DockPanel = memo(function DockPanel({
   };
 
   const vaultName = vaultPath.split("/").filter(Boolean).pop() || "Vault";
-  const tagEntries = useMemo(() => {
+  interface TagTreeNode {
+    segment: string;
+    fullPath: string;
+    directNotes: string[];
+    allNotes: string[];
+    children: TagTreeNode[];
+  }
+
+  const tagTree = useMemo<TagTreeNode[]>(() => {
     const q = tagFilter.trim().toLowerCase().replace(/^#/, "");
-    const list = Object.entries(tags).filter(
+    const filtered = Object.entries(tags).filter(
       ([tag]) => !q || tag.toLowerCase().includes(q)
     );
-    if (tagSort === "alpha") {
-      list.sort((a, b) => a[0].localeCompare(b[0]));
-    } else {
-      list.sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
+    const rootMap = new Map<string, TagTreeNode & { _childMap: Map<string, TagTreeNode & { _childMap: Map<string, unknown> }>; _noteSet: Set<string> }>();
+
+    const ensureNode = (
+      map: Map<string, any>,
+      segment: string,
+      fullPath: string
+    ) => {
+      let node = map.get(segment);
+      if (!node) {
+        node = {
+          segment,
+          fullPath,
+          directNotes: [],
+          allNotes: [],
+          children: [],
+          _childMap: new Map(),
+          _noteSet: new Set<string>(),
+        };
+        map.set(segment, node);
+      }
+      return node;
+    };
+
+    for (const [tag, notePaths] of filtered) {
+      const parts = tag.split("/").filter(Boolean);
+      if (parts.length === 0) continue;
+      let curMap: Map<string, any> = rootMap;
+      let acc = "";
+      let lastNode: any = null;
+      for (const seg of parts) {
+        acc = acc ? `${acc}/${seg}` : seg;
+        const node = ensureNode(curMap, seg, acc);
+        for (const p of notePaths) node._noteSet.add(p);
+        lastNode = node;
+        curMap = node._childMap;
+      }
+      if (lastNode) {
+        lastNode.directNotes = notePaths;
+      }
     }
-    return list;
+
+    const finalize = (map: Map<string, any>): TagTreeNode[] => {
+      const list: TagTreeNode[] = Array.from(map.values()).map((n) => ({
+        segment: n.segment,
+        fullPath: n.fullPath,
+        directNotes: n.directNotes,
+        allNotes: Array.from(n._noteSet),
+        children: finalize(n._childMap),
+      }));
+      if (tagSort === "alpha") {
+        list.sort((a, b) => a.segment.localeCompare(b.segment));
+      } else {
+        list.sort((a, b) => b.allNotes.length - a.allNotes.length || a.segment.localeCompare(b.segment));
+      }
+      return list;
+    };
+
+    return finalize(rootMap);
   }, [tags, tagFilter, tagSort]);
   const hiddenModules = ALL_MODULES.filter(
     (m) => !config.modules.includes(m) && !otherSideModules.includes(m)
@@ -577,6 +749,7 @@ export const DockPanel = memo(function DockPanel({
                 aria-expanded={showVaultMenu}
                 aria-haspopup="menu"
                 title={t("dock.vaultTitle", { path: vaultPath })}
+                data-shortcut="⌘O"
               >
                 <FolderInput size={13} />
                 <span className="truncate">{vaultName}</span>
@@ -638,10 +811,20 @@ export const DockPanel = memo(function DockPanel({
               )}
             </div>
             <div className="sidebar-actions">
-              <button className="icon-btn" onClick={() => onCreateNote()} title={t("dock.newNote")}>
+              <button
+                className="icon-btn"
+                onClick={() => onCreateNote()}
+                title={t("dock.newNote")}
+                data-shortcut={shortcuts?.newNote ? formatShortcut(shortcuts.newNote) : undefined}
+              >
                 <FilePlus size={13} />
               </button>
-              <button className="icon-btn" onClick={onCreateFolder} title={t("dock.newFolder")}>
+              <button
+                className="icon-btn"
+                onClick={() => onCreateFolder()}
+                title={t("dock.newFolder")}
+                data-shortcut={shortcuts?.newFolder ? formatShortcut(shortcuts.newFolder) : undefined}
+              >
                 <FolderPlus size={13} />
               </button>
             </div>
@@ -654,33 +837,49 @@ export const DockPanel = memo(function DockPanel({
                 onClick={() => setBookmarksOpen((v) => !v)}
               >
                 {bookmarksOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
-                <Star size={11} className="bookmark-star-filled" />
-                <span>{t("dock.bookmarks", { count: bookmarks.length })}</span>
+                <span>{t("dock.bookmarksLabel")}</span>
+                <span className="bookmarks-count">{bookmarks.length}</span>
               </button>
               {bookmarksOpen && (
                 <div className="bookmarks-list">
                   {bookmarks.map((bmPath) => {
                     const bmName = bmPath.split("/").pop()?.replace(/\.md$/i, "") || bmPath;
                     const isAct = bmPath === activePath;
+                    const bmNode: FileNode = {
+                      name: bmName,
+                      path: bmPath,
+                      is_dir: false,
+                      children: [],
+                    };
+                    const isCtxTarget =
+                      treeCtxMenu?.kind === "node" && treeCtxMenu.node.path === bmPath;
                     return (
                       <div
                         key={bmPath}
-                        className={`tree-row bookmark-row ${isAct ? "selected" : ""}`}
+                        className={`tree-row bookmark-row ${isAct ? "selected" : ""} ${isCtxTarget ? "ctx-active" : ""}`}
                         onClick={() => onSelectNote(bmPath)}
+                        onContextMenu={(e) =>
+                          openTreeContextMenu(e, { kind: "node", node: bmNode })
+                        }
                         title={bmPath}
                       >
-                        <Star size={12} className="bookmark-star-filled" />
-                        <span className="tree-label truncate">{bmName}</span>
-                        <span className="tree-row-actions" onClick={(e) => e.stopPropagation()}>
-                          <button
-                            type="button"
-                            className="mini-btn"
-                            title={t("dock.unbookmark")}
-                            onClick={() => onToggleBookmark(bmPath)}
-                          >
-                            <X size={11} />
-                          </button>
+                        <span className="tree-icon">
+                          <FileText size={13} />
                         </span>
+                        <span className="tree-label truncate">{bmName}</span>
+                        <button
+                          type="button"
+                          className="bookmark-remove-btn"
+                          title={t("dock.unbookmark")}
+                          aria-label={t("dock.unbookmark")}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onToggleBookmark(bmPath);
+                          }}
+                        >
+                          <Star size={11} className="bookmark-star-filled bookmark-remove-star" />
+                          <X size={12} className="bookmark-remove-x" />
+                        </button>
                       </div>
                     );
                   })}
@@ -693,6 +892,7 @@ export const DockPanel = memo(function DockPanel({
             tabIndex={0}
             className={`tree-list ${dropFolderTarget === "" ? "tree-root-drop" : ""}`}
             onKeyDown={handleTreeKeyDown}
+            onContextMenu={(e) => openTreeContextMenu(e, { kind: "root" })}
             onDragOver={(e) => {
               if (!draggingEntryPath) return;
               e.preventDefault();
@@ -729,10 +929,15 @@ export const DockPanel = memo(function DockPanel({
                   dropFolderTarget === node.path &&
                   draggingEntryPath !== node.path &&
                   !(draggingEntryPath && node.path.startsWith(`${draggingEntryPath}/`));
+                const isCtxTarget =
+                  treeCtxMenu?.kind === "node" && treeCtxMenu.node.path === node.path;
                 return (
                   <div
                     key={node.path}
                     draggable
+                    onContextMenu={(e) =>
+                      openTreeContextMenu(e, { kind: "node", node })
+                    }
                     onDragStart={(e) => {
                       setDraggingEntryPath(node.path);
                       e.dataTransfer.effectAllowed = "move";
@@ -774,7 +979,7 @@ export const DockPanel = memo(function DockPanel({
                       setDraggingEntryPath(null);
                       setDropFolderTarget(null);
                     }}
-                    className={`tree-row ${isSelected ? "selected" : ""} ${isCursor ? "kb-cursor" : ""} ${isDropHere ? "tree-drop-target" : ""}`}
+                    className={`tree-row ${isSelected ? "selected" : ""} ${isCursor ? "kb-cursor" : ""} ${isDropHere ? "tree-drop-target" : ""} ${isCtxTarget ? "ctx-active" : ""}`}
                     style={{ paddingLeft: 10 + depth * 14 }}
                     onClick={() => {
                       setCursorIdx(idx);
@@ -795,26 +1000,66 @@ export const DockPanel = memo(function DockPanel({
                       )}
                     </span>
                     <span className="tree-label truncate">{node.name}</span>
+                    {isBookmarked && (
+                      <button
+                        type="button"
+                        className="tree-bookmark-indicator"
+                        title={t("dock.unbookmark")}
+                        aria-label={t("dock.unbookmark")}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onToggleBookmark(node.path);
+                        }}
+                      >
+                        <Star size={11} className="bookmark-star-filled" />
+                      </button>
+                    )}
                     <span className="tree-row-actions" onClick={(e) => e.stopPropagation()}>
+                      {node.is_dir && (
+                        <>
+                          <button
+                            type="button"
+                            className="mini-btn"
+                            title={t("dock.ctx.newNoteHere")}
+                            onClick={() => onCreateNote(node.path)}
+                          >
+                            <FilePlus size={11} />
+                          </button>
+                          <button
+                            type="button"
+                            className="mini-btn"
+                            title={t("dock.ctx.newSubfolder")}
+                            onClick={() => onCreateFolder(node.path)}
+                          >
+                            <FolderPlus size={11} />
+                          </button>
+                        </>
+                      )}
                       {!node.is_dir && (
                         <button
+                          type="button"
                           className={`mini-btn ${isBookmarked ? "active" : ""}`}
                           title={isBookmarked ? t("dock.unbookmark") : t("dock.bookmark")}
+                          data-shortcut={shortcuts?.toggleBookmark ? formatShortcut(shortcuts.toggleBookmark) : undefined}
                           onClick={() => onToggleBookmark(node.path)}
                         >
                           <Star size={11} className={isBookmarked ? "bookmark-star-filled" : ""} />
                         </button>
                       )}
                       <button
+                        type="button"
                         className="mini-btn"
                         title={t("dock.rename")}
+                        data-shortcut="F2"
                         onClick={() => onRenameEntry(node)}
                       >
                         <Edit3 size={11} />
                       </button>
                       <button
+                        type="button"
                         className="mini-btn danger"
                         title={t("dock.delete")}
+                        data-shortcut="⌘⌫"
                         onClick={() => onDeleteEntry(node)}
                       >
                         <Trash2 size={11} />
@@ -863,45 +1108,94 @@ export const DockPanel = memo(function DockPanel({
             </button>
           </div>
           <div className="tag-list">
-            {tagEntries.length === 0 ? (
+            {tagTree.length === 0 ? (
               <div className="empty-hint">
                 {tagFilter
                   ? t("dock.noTagsFor", { filter: tagFilter })
                   : t("dock.noTagsHint")}
               </div>
             ) : (
-              tagEntries.map(([tag, notePaths]) => {
-                const isSelected = activeTag === tag;
-                const isNested = tag.includes("/");
-                return (
-                  <div key={tag} className="tag-group">
-                    <button
-                      className={`tag-row ${isSelected ? "selected" : ""} ${isNested ? "nested" : ""}`}
-                      onClick={() => onSelectTag(isSelected ? null : tag)}
-                    >
-                      <Hash size={12} />
-                      <span className="truncate">{tag}</span>
-                      <span className="badge">{notePaths.length}</span>
-                    </button>
-                    {isSelected && (
-                      <div className="tag-notes">
-                        {notePaths.map((p) => (
+              (() => {
+                const renderTagNode = (node: TagTreeNode, depth: number): React.ReactNode => {
+                  const hasChildren = node.children.length > 0;
+                  const isCollapsed = collapsedTagGroups.has(node.fullPath) && !tagFilter.trim();
+                  const isSelected = activeTag === node.fullPath;
+                  const displayNotes = node.directNotes.length > 0 ? node.directNotes : node.allNotes;
+                  return (
+                    <div key={node.fullPath} className="tag-group">
+                      <div
+                        className={`tag-row ${isSelected ? "selected" : ""} ${depth > 0 ? "nested" : ""}`}
+                        style={{ paddingLeft: `${8 + depth * 14}px` }}
+                      >
+                        {hasChildren ? (
                           <button
-                            key={p}
-                            className={`tag-note-item ${p === activePath ? "selected" : ""}`}
-                            onClick={() => onSelectNote(p)}
+                            type="button"
+                            className="tag-chevron-btn"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setCollapsedTagGroups((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(node.fullPath)) next.delete(node.fullPath);
+                                else next.add(node.fullPath);
+                                return next;
+                              });
+                            }}
+                            aria-label={isCollapsed ? "Expand" : "Collapse"}
                           >
-                            <FileText size={12} />
-                            <span className="truncate">
-                              {p.split("/").pop()?.replace(/\.md$/i, "")}
-                            </span>
+                            {isCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
                           </button>
-                        ))}
+                        ) : (
+                          <Hash size={12} />
+                        )}
+                        <button
+                          type="button"
+                          className="tag-label-btn truncate"
+                          onClick={() => onSelectTag(isSelected ? null : node.fullPath)}
+                        >
+                          <span className="truncate">{depth > 0 ? node.segment : `#${node.segment}`}</span>
+                        </button>
+                        {onRenameTag && (
+                          <button
+                            type="button"
+                            className="tag-rename-btn"
+                            title={t("dock.renameTag")}
+                            aria-label={t("dock.renameTag")}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onRenameTag(node.fullPath);
+                            }}
+                          >
+                            <Pencil size={11} />
+                          </button>
+                        )}
+                        <span className="badge">{node.allNotes.length}</span>
                       </div>
-                    )}
-                  </div>
-                );
-              })
+                      {isSelected && (
+                        <div className="tag-notes" style={{ paddingLeft: `${12 + depth * 12}px` }}>
+                          {displayNotes.map((p) => (
+                            <button
+                              key={p}
+                              className={`tag-note-item ${p === activePath ? "selected" : ""}`}
+                              onClick={() => onSelectNote(p)}
+                            >
+                              <FileText size={12} />
+                              <span className="truncate">
+                                {p.split("/").pop()?.replace(/\.md$/i, "")}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      {hasChildren && !isCollapsed && (
+                        <div className="tag-children">
+                          {node.children.map((child) => renderTagNode(child, depth + 1))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                };
+                return tagTree.map((node) => renderTagNode(node, 0));
+              })()
             )}
           </div>
         </div>
@@ -1042,23 +1336,48 @@ export const DockPanel = memo(function DockPanel({
 
   return (
     <aside
+      ref={dockAsideRef}
+      tabIndex={-1}
       className={`dock-panel dock-${side} ${focused ? "zone-focused" : ""}`}
       style={{ width: config.width }}
       data-drop-dock={side}
+      onKeyDown={(e) => {
+        if (e.key === "Escape" && !treeCtxMenu && !showVaultMenu && !showAddMenu) {
+          e.preventDefault();
+          onFocusEditor();
+        }
+      }}
     >
       {/* Dock Header */}
       <div className="dock-toolbar">
-        <span className="dock-title">
+        <span
+          className="dock-title"
+          title={side === "left" ? t("dock.left") : t("dock.right")}
+          data-shortcut={
+            side === "left"
+              ? shortcuts?.toggleLeftDock
+                ? formatShortcut(shortcuts.toggleLeftDock)
+                : undefined
+              : shortcuts?.toggleRightDock
+                ? formatShortcut(shortcuts.toggleRightDock)
+                : undefined
+          }
+        >
           {side === "left" ? t("dock.left") : t("dock.right")}
         </span>
         <div className="dock-toolbar-actions">
           <button
             className="mini-btn"
             onClick={() =>
-              onUpdateDock((prev) => ({
-                ...prev,
-                mode: prev.mode === "tabs" ? "stacked" : "tabs",
-              }))
+              onUpdateDock((prev) => {
+                const nextMode = prev.mode === "tabs" ? "stacked" : "tabs";
+                return {
+                  ...prev,
+                  mode: nextMode,
+                  // When switching to stacked (split) mode, expand all sections so they visibly split the panel
+                  collapsed: nextMode === "stacked" ? [] : prev.collapsed,
+                };
+              })
             }
             title={
               config.mode === "tabs"
@@ -1260,6 +1579,288 @@ export const DockPanel = memo(function DockPanel({
           })}
         </div>
       )}
+
+      {/* File tree context menu */}
+      {treeCtxMenu && (() => {
+        if (treeCtxMenu.kind === "root") {
+          return (
+            <div
+              ref={treeCtxMenuRef}
+              className="tab-context-menu"
+              style={{ left: treeCtxMenu.x, top: treeCtxMenu.y }}
+              role="menu"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                className="tab-context-item"
+                onClick={() => {
+                  setTreeCtxMenu(null);
+                  onCreateNote();
+                }}
+              >
+                <FilePlus size={13} />
+                <span>{t("dock.newNote")}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="tab-context-item"
+                onClick={() => {
+                  setTreeCtxMenu(null);
+                  onCreateFolder();
+                }}
+              >
+                <FolderPlus size={13} />
+                <span>{t("dock.newFolder")}</span>
+              </button>
+              <div className="tab-context-sep" />
+              <button
+                type="button"
+                role="menuitem"
+                className="tab-context-item"
+                onClick={() => {
+                  setTreeCtxMenu(null);
+                  onRevealEntry("");
+                }}
+              >
+                <FolderOpen size={13} />
+                <span>{t("dock.ctx.revealVault")}</span>
+              </button>
+            </div>
+          );
+        }
+
+        const targetNode = treeCtxMenu.node;
+        if (targetNode.is_dir) {
+          const isOpen = expandedDirs.has(targetNode.path);
+          return (
+            <div
+              ref={treeCtxMenuRef}
+              className="tab-context-menu"
+              style={{ left: treeCtxMenu.x, top: treeCtxMenu.y }}
+              role="menu"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                className="tab-context-item"
+                onClick={() => {
+                  setTreeCtxMenu(null);
+                  onCreateNote(targetNode.path);
+                }}
+              >
+                <FilePlus size={13} />
+                <span>{t("dock.ctx.newNoteHere")}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="tab-context-item"
+                onClick={() => {
+                  setTreeCtxMenu(null);
+                  onCreateFolder(targetNode.path);
+                }}
+              >
+                <FolderPlus size={13} />
+                <span>{t("dock.ctx.newSubfolder")}</span>
+              </button>
+              <div className="tab-context-sep" />
+              <button
+                type="button"
+                role="menuitem"
+                className="tab-context-item"
+                onClick={() => {
+                  setTreeCtxMenu(null);
+                  onToggleDir(targetNode.path);
+                }}
+              >
+                {isOpen ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                <span>
+                  {isOpen ? t("dock.ctx.collapseFolder") : t("dock.ctx.expandFolder")}
+                </span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="tab-context-item"
+                onClick={() => {
+                  setTreeCtxMenu(null);
+                  onRenameEntry(targetNode);
+                }}
+              >
+                <Edit3 size={13} />
+                <span>{t("dock.rename")}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="tab-context-item"
+                onClick={() => {
+                  setTreeCtxMenu(null);
+                  onCopyText(targetNode.path);
+                }}
+              >
+                <Copy size={13} />
+                <span>{t("dock.ctx.copyPath")}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="tab-context-item"
+                onClick={() => {
+                  setTreeCtxMenu(null);
+                  onRevealEntry(targetNode.path);
+                }}
+              >
+                <FolderOpen size={13} />
+                <span>{t("dock.ctx.revealInFinder")}</span>
+              </button>
+              <div className="tab-context-sep" />
+              <button
+                type="button"
+                role="menuitem"
+                className="tab-context-item danger"
+                onClick={() => {
+                  setTreeCtxMenu(null);
+                  onDeleteEntry(targetNode);
+                }}
+              >
+                <Trash2 size={13} />
+                <span>{t("dock.ctx.deleteFolder")}</span>
+              </button>
+            </div>
+          );
+        }
+
+        const isBookmarked = bookmarkSet.has(targetNode.path);
+        const parentDir = targetNode.path.includes("/")
+          ? targetNode.path.slice(0, targetNode.path.lastIndexOf("/"))
+          : undefined;
+        const noteBaseName =
+          targetNode.path.split("/").pop()?.replace(/\.md$/i, "") || targetNode.name;
+
+        return (
+          <div
+            ref={treeCtxMenuRef}
+            className="tab-context-menu"
+            style={{ left: treeCtxMenu.x, top: treeCtxMenu.y }}
+            role="menu"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              className="tab-context-item"
+              onClick={() => {
+                setTreeCtxMenu(null);
+                onOpenInSplit(targetNode.path);
+              }}
+            >
+              <Columns2 size={13} />
+              <span>{t("dock.ctx.openSplit")}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="tab-context-item"
+              onClick={() => {
+                setTreeCtxMenu(null);
+                onToggleBookmark(targetNode.path);
+              }}
+            >
+              <Star size={13} className={isBookmarked ? "bookmark-star-filled" : ""} />
+              <span>{isBookmarked ? t("dock.unbookmark") : t("dock.bookmark")}</span>
+            </button>
+            <div className="tab-context-sep" />
+            <button
+              type="button"
+              role="menuitem"
+              className="tab-context-item"
+              onClick={() => {
+                setTreeCtxMenu(null);
+                onCreateNote(parentDir);
+              }}
+            >
+              <FilePlus size={13} />
+              <span>{t("dock.ctx.newNoteHere")}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="tab-context-item"
+              onClick={() => {
+                setTreeCtxMenu(null);
+                onDuplicateNote(targetNode.path);
+              }}
+            >
+              <CopyPlus size={13} />
+              <span>{t("dock.ctx.duplicateNote")}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="tab-context-item"
+              onClick={() => {
+                setTreeCtxMenu(null);
+                onRenameEntry(targetNode);
+              }}
+            >
+              <Edit3 size={13} />
+              <span>{t("dock.rename")}</span>
+            </button>
+            <div className="tab-context-sep" />
+            <button
+              type="button"
+              role="menuitem"
+              className="tab-context-item"
+              onClick={() => {
+                setTreeCtxMenu(null);
+                onCopyText(`[[${noteBaseName}]]`);
+              }}
+            >
+              <Link2 size={13} />
+              <span>{t("dock.ctx.copyWikilink")}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="tab-context-item"
+              onClick={() => {
+                setTreeCtxMenu(null);
+                onCopyText(targetNode.path);
+              }}
+            >
+              <Copy size={13} />
+              <span>{t("dock.ctx.copyPath")}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="tab-context-item"
+              onClick={() => {
+                setTreeCtxMenu(null);
+                onRevealEntry(targetNode.path);
+              }}
+            >
+              <FolderOpen size={13} />
+              <span>{t("dock.ctx.revealInFinder")}</span>
+            </button>
+            <div className="tab-context-sep" />
+            <button
+              type="button"
+              role="menuitem"
+              className="tab-context-item danger"
+              onClick={() => {
+                setTreeCtxMenu(null);
+                onDeleteEntry(targetNode);
+              }}
+            >
+              <Trash2 size={13} />
+              <span>{t("dock.ctx.deleteNote")}</span>
+            </button>
+          </div>
+        );
+      })()}
 
       {/* Resize handle */}
       <div

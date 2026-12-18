@@ -71,4 +71,31 @@ describe("dataview query engine", () => {
       "Reading List",
     ]);
   });
+
+  it("uses exact matching for eq/neq, ~ for contains, and numeric comparisons for < and >", () => {
+    const notes: NoteMeta[] = [
+      {
+        path: "A.md",
+        name: "A",
+        folder: "",
+        outgoing_links: [],
+        tags: [],
+        word_count: 10,
+        frontmatter: { status: ["not-done"], score: ["10"] },
+      },
+      {
+        path: "B.md",
+        name: "B",
+        folder: "",
+        outgoing_links: [],
+        tags: [],
+        word_count: 10,
+        frontmatter: { status: ["done"], score: ["2"] },
+      },
+    ];
+    expect(executeDataviewQuery(notes, parseQueryBlock("status: done")).notes.map((n) => n.name)).toEqual(["B"]);
+    expect(executeDataviewQuery(notes, parseQueryBlock("status: ~done")).notes.map((n) => n.name)).toEqual(["A", "B"]);
+    expect(executeDataviewQuery(notes, parseQueryBlock("score: > 2")).notes.map((n) => n.name)).toEqual(["A"]);
+    expect(executeDataviewQuery(notes, parseQueryBlock("score: < 10")).notes.map((n) => n.name)).toEqual(["B"]);
+  });
 });

@@ -13,6 +13,7 @@ export interface NoteMeta {
   tags: string[];
   word_count: number;
   frontmatter?: Record<string, string[]>;
+  headings?: string[];
 }
 
 export interface BacklinkItem {

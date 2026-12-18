@@ -117,3 +117,15 @@ Supported directives: `tag:` / `tags:`, `folder:` / `from:`, `search:`, `<field>
 
 - **Offline Export (`⌘K` or File menu):** Export as **Standalone HTML** (themed, with Mermaid SVGs, MathML/KaTeX, transclusions, Dataview tables, and base64 images), **PDF (Native Print Dialog)**, or **Clean Markdown**.
 - **Cloud Vaults & Git Sync (`⌘⇧G`):** Native detection for iCloud Drive, Google Drive, OneDrive, Dropbox, Box, Proton Drive, pCloud, MEGA, and Nextcloud; plus built-in Git Sync for GitHub, GitLab, Bitbucket, Codeberg, Gitea, or custom remotes with scheduled auto-sync.
+
+---
+
+## v0.5.0 Highlights
+
+- **Local Ego-Network Graph (1–3 Hops) & Advanced Filters:** Toggle between **Local** (1, 2, or 3 hops via BFS around the active note) and **Global** views directly in both the dock mini-graph and full modal (`⌘G`), plus **Hide Orphans** and **Folder** filters.
+- **Full Frontmatter `aliases` & `[[Note#Heading]]` / `[[#^block-id]]` Autocomplete:** Frontmatter `aliases` now resolve across Quick Switcher (`⌘P`), wikilink clicks, and `[[` autocomplete; `[[Note#` completes indexed headings across the vault and `[[#^` completes live block anchors.
+- **Atomic Note Refactoring ("Extract selection to new note"):** Select any text in the editor and run **Extract selection to new note…** from the Command Palette (`⌘K`) to create a linked atomic note and replace the selection with `[[New Note]]`.
+- **Hierarchical Tag Tree & Global Tag Rename:** Nested `#parent/child` tags render as a collapsible tree in the Tags panel, with 1-click vault-wide tag renaming across YAML frontmatter and Markdown body (preserving code blocks and inline code).
+- **Periodic Notes (Weekly & Monthly) & Daily Task Rollover:** Open or create Weekly (`YYYY-Www`) and Monthly (`YYYY-MM`) notes from `⌘K`; creating a new Daily Note automatically carries over unfinished `- [ ]` tasks from the most recent previous Daily Note.
+- **Live Vim Mode Indicator:** Displays a color-coded `NORMAL` / `INSERT` / `VISUAL` / `REPLACE` badge in the status bar whenever Vim keybindings are enabled.
+- **Security Hardening & Native Performance:** Strict offline-first Tauri CSP, hardened symlink/attachment/export sandboxing, native `notify` filesystem watcher for real-time external changes, cross-platform `trash` crate (replacing `osascript`), `O(Notes + Assets)` orphan attachment detection, and `O(log F)` cached code-block navigation.

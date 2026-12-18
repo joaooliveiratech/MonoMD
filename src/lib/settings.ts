@@ -38,15 +38,23 @@ export type ShortcutActionId =
   | "toggleRightDock"
   | "cycleFocus"
   | "newNote"
+  | "newFolder"
   | "renameNote"
   | "closeTab"
+  | "nextTab"
+  | "prevTab"
+  | "pinTab"
+  | "toggleBookmark"
   | "historyBack"
   | "historyForward"
   | "toggleFullWidth"
   | "zenMode"
   | "focusMode"
   | "propertiesTable"
+  | "openTasks"
+  | "openNoteHistory"
   | "openSettings"
+  | "shortcutsHelp"
   | "gitCommit";
 
 export interface ThemePreset {
@@ -202,15 +210,23 @@ export const SHORTCUT_LABELS: Record<ShortcutActionId, string> = {
   get toggleRightDock() { return t("lib.shortcut.toggleRightDock"); },
   get cycleFocus() { return t("lib.shortcut.cycleFocus"); },
   get newNote() { return t("lib.shortcut.newNote"); },
+  get newFolder() { return t("lib.shortcut.newFolder"); },
   get renameNote() { return t("lib.shortcut.renameNote"); },
   get closeTab() { return t("lib.shortcut.closeTab"); },
+  get nextTab() { return t("lib.shortcut.nextTab"); },
+  get prevTab() { return t("lib.shortcut.prevTab"); },
+  get pinTab() { return t("lib.shortcut.pinTab"); },
+  get toggleBookmark() { return t("lib.shortcut.toggleBookmark"); },
   get historyBack() { return t("lib.shortcut.historyBack"); },
   get historyForward() { return t("lib.shortcut.historyForward"); },
   get toggleFullWidth() { return t("lib.shortcut.toggleFullWidth"); },
   get zenMode() { return t("lib.shortcut.zenMode"); },
   get focusMode() { return t("lib.shortcut.focusMode"); },
   get propertiesTable() { return t("lib.shortcut.propertiesTable"); },
+  get openTasks() { return t("lib.shortcut.openTasks"); },
+  get openNoteHistory() { return t("lib.shortcut.openNoteHistory"); },
   get openSettings() { return t("lib.shortcut.openSettings"); },
+  get shortcutsHelp() { return t("lib.shortcut.shortcutsHelp"); },
   get gitCommit() { return t("lib.shortcut.gitCommit"); },
 };
 
@@ -229,15 +245,23 @@ export const DEFAULT_SHORTCUTS: Record<ShortcutActionId, string> = {
   toggleRightDock: "Mod+Shift+B",
   cycleFocus: "Mod+\\",
   newNote: "Mod+N",
+  newFolder: "Mod+Shift+N",
   renameNote: "Mod+Shift+R",
   closeTab: "Mod+W",
+  nextTab: "Mod+Shift+]",
+  prevTab: "Mod+Shift+[",
+  pinTab: "Mod+Alt+P",
+  toggleBookmark: "Mod+Shift+M",
   historyBack: "Mod+[",
   historyForward: "Mod+]",
   toggleFullWidth: "Mod+Alt+W",
   zenMode: "Mod+Shift+Z",
   focusMode: "Mod+Shift+Y",
   propertiesTable: "Mod+Shift+P",
+  openTasks: "Mod+Shift+A",
+  openNoteHistory: "Mod+Alt+G",
   openSettings: "Mod+,",
+  shortcutsHelp: "Mod+/",
   gitCommit: "Mod+Shift+G",
 };
 
@@ -408,6 +432,8 @@ export interface CustomShortcutAction {
 }
 
 export const NATIVE_SELECTION_TIPS: { label: string; combo: string }[] = [
+  { get label() { return t("lib.nativeTip.tabNumber"); }, combo: "⌘1 – ⌘9" },
+  { get label() { return t("lib.nativeTip.tabCycle"); }, combo: "⌃Tab / ⌃⇧Tab" },
   { get label() { return t("lib.nativeTip.0"); }, combo: "⌥⇧← / ⌥⇧→" },
   { get label() { return t("lib.nativeTip.1"); }, combo: "⌘⇧← / ⌘⇧→" },
   { get label() { return t("lib.nativeTip.2"); }, combo: "⌥⌫" },
@@ -598,6 +624,7 @@ export interface VaultWorkspaceState {
   splitRatio?: number;
   lastGitSyncAt?: string | null;
   gitSyncHistory?: GitSyncLogEntry[];
+  savedAt?: number;
 }
 
 const WORKSPACE_STORAGE_PREFIX = "monomd-workspace-v1:";
@@ -660,6 +687,7 @@ export function loadWorkspaceState(vaultPath: string): VaultWorkspaceState | nul
       gitSyncHistory: Array.isArray(parsed.gitSyncHistory)
         ? parsed.gitSyncHistory.slice(0, 15)
         : [],
+      savedAt: typeof parsed.savedAt === "number" ? parsed.savedAt : undefined,
     };
   } catch {
     return null;
@@ -727,6 +755,13 @@ export function parsePersistedBundle(raw: string | null): PersistedAppBundle | n
           gitSyncHistory: Array.isArray(ws.gitSyncHistory)
             ? ws.gitSyncHistory.slice(0, 15)
             : [],
+          bookmarks: Array.isArray(ws.bookmarks)
+            ? ws.bookmarks.filter((p): p is string => typeof p === "string")
+            : [],
+          recentNotes: Array.isArray(ws.recentNotes)
+            ? ws.recentNotes.filter((p): p is string => typeof p === "string").slice(0, 15)
+            : [],
+          savedAt: typeof ws.savedAt === "number" ? ws.savedAt : undefined,
         };
       }
     }
@@ -812,15 +847,17 @@ const CODE_TO_KEY: Record<string, string> = {
 
 function normalizeEventKey(e: KeyboardEvent): string {
   const code = e.code || "";
-  if (e.altKey || e.key === "Dead" || e.key === "Unidentified") {
-    if (code.startsWith("Key") && code.length === 4) {
-      return code.slice(3).toUpperCase();
-    }
-    if (code.startsWith("Digit") && code.length === 6) {
-      return code.slice(5);
-    }
+  if (e.altKey || e.shiftKey || e.key === "Dead" || e.key === "Unidentified") {
     if (CODE_TO_KEY[code]) {
       return CODE_TO_KEY[code];
+    }
+    if (e.altKey || e.key === "Dead" || e.key === "Unidentified") {
+      if (code.startsWith("Key") && code.length === 4) {
+        return code.slice(3).toUpperCase();
+      }
+      if (code.startsWith("Digit") && code.length === 6) {
+        return code.slice(5);
+      }
     }
   }
   const key = e.key;

@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useR
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { setLanguage, t, useLanguage } from "./i18n";
 import {
   ArrowLeftRight,
@@ -77,7 +78,9 @@ import {
   WikilinkHoverPreview,
   WikilinkHoverState,
 } from "./components/WikilinkHoverPreview";
+import { HoverTooltip } from "./components/HoverTooltip";
 import { MarkdownEditor, MarkdownEditorHandle } from "./editor/MarkdownEditor";
+import type { VimModeLabel } from "./editor/keybindingModes";
 import { MarkdownPreview, MarkdownPreviewHandle } from "./editor/MarkdownPreview";
 import { estimateReadingTimeMinutes } from "./editor/focusMode";
 import { clearMermaidCache } from "./editor/mermaidRenderer";
@@ -93,7 +96,12 @@ import {
   applyTemplateVariables,
   buildDailyNotePath,
   buildDefaultDailyNoteContent,
+  buildDefaultMonthlyNoteContent,
+  buildDefaultWeeklyNoteContent,
+  buildMonthlyNotePath,
   buildPastedImageFilename,
+  buildWeeklyNotePath,
+  extractUnfinishedTasks,
   findTemplateNotes,
 } from "./lib/templates";
 import { expandCommitMessage, isGitAutoSyncDue } from "./lib/gitSchedule";
@@ -122,6 +130,9 @@ import {
   closeOtherTabs,
   closeSingleTab,
   closeTabsToRight,
+  getAdjacentTabPath,
+  getTabNumberShortcut,
+  getTabPathByNumber,
   isPathAffectedByDelete,
   normalizeTabsWithPinned,
   remapPathAfterRename,
@@ -149,8 +160,10 @@ import {
   pickVaultFolder,
   readNoteFile,
   readPersistedState,
+  renameTagInVault,
   renameVaultEntry,
   replaceInVault,
+  revealInFileManager,
   saveAttachmentBytes,
   saveExportFile,
   saveNoteFile,
@@ -204,7 +217,6 @@ const EMPTY_INDEX: VaultIndex = {
 };
 
 const EMPTY_FOLDED_LINES: number[] = [];
-const NOOP_FOLDED_LINES_CHANGE = (_lines: number[]) => {};
 
 function countWordsFast(text: string): number {
   let count = 0;
@@ -283,6 +295,7 @@ export function App() {
   const [foldedHeadings, setFoldedHeadings] = useState<Record<string, number[]>>({});
   const [zenMode, setZenMode] = useState(false);
   const [activeTag, setActiveTag] = useState<string | null>(null);
+  const [vimMode, setVimMode] = useState<VimModeLabel | null>(null);
   const [focusZone, setFocusZone] = useState<FocusZone>("editor");
 
   const [modalKind, setModalKind] = useState<ModalKind>(null);
@@ -378,6 +391,11 @@ export function App() {
   const workspaceReadyRef = useRef(false);
   const persistedWorkspacesRef = useRef<Record<string, VaultWorkspaceState>>({});
   const diskSaveTimerRef = useRef<number | null>(null);
+  const latestWorkspacePersistRef = useRef<{
+    vaultPath: string;
+    wsState: VaultWorkspaceState;
+    bundle: PersistedAppBundle;
+  } | null>(null);
   const tabMenuRef = useRef<HTMLDivElement | null>(null);
   const activeNoteMtimeRef = useRef<number>(0);
   const toastTimerRef = useRef<number | null>(null);
@@ -456,11 +474,11 @@ export function App() {
     });
   }, []);
 
-  const handleFoldedLinesChange = useCallback(
-    (lines: number[]) => {
-      if (!activePath) return;
+  const updateFoldedHeadingsForPath = useCallback(
+    (targetPath: string | null, lines: number[]) => {
+      if (!targetPath) return;
       setFoldedHeadings((prev) => {
-        const current = prev[activePath] || [];
+        const current = prev[targetPath] || [];
         if (
           current.length === lines.length &&
           current.every((v, idx) => v === lines[idx])
@@ -469,13 +487,27 @@ export function App() {
         }
         if (lines.length === 0) {
           const next = { ...prev };
-          delete next[activePath];
+          delete next[targetPath];
           return next;
         }
-        return { ...prev, [activePath]: lines };
+        return { ...prev, [targetPath]: lines };
       });
     },
-    [activePath]
+    []
+  );
+
+  const handleFoldedLinesChange = useCallback(
+    (lines: number[]) => {
+      updateFoldedHeadingsForPath(activePath, lines);
+    },
+    [activePath, updateFoldedHeadingsForPath]
+  );
+
+  const handleSplitFoldedLinesChange = useCallback(
+    (lines: number[]) => {
+      updateFoldedHeadingsForPath(splitPath, lines);
+    },
+    [splitPath, updateFoldedHeadingsForPath]
   );
 
   // Persist workspace & settings durably to Application Support/state.json + localStorage (debounced to avoid I/O storms during drag/resize)
@@ -496,24 +528,28 @@ export function App() {
       splitRatio,
       lastGitSyncAt,
       gitSyncHistory,
+      savedAt: Date.now(),
     };
     persistedWorkspacesRef.current = {
       ...persistedWorkspacesRef.current,
       [vaultPath]: wsState,
     };
-    if (diskSaveTimerRef.current) window.clearTimeout(diskSaveTimerRef.current);
     const bundle: PersistedAppBundle = {
       version: 1,
       lastVaultPath: vaultPath,
       settings,
       workspaces: persistedWorkspacesRef.current,
     };
+    latestWorkspacePersistRef.current = { vaultPath, wsState, bundle };
+    // Debounce both localStorage and disk persistence to avoid sync JSON I/O on every drag/resize frame
+    // (abrupt quits flush immediately via latestWorkspacePersistRef in onCloseRequested / beforeunload)
+    if (diskSaveTimerRef.current) window.clearTimeout(diskSaveTimerRef.current);
     diskSaveTimerRef.current = window.setTimeout(() => {
       diskSaveTimerRef.current = null;
       saveWorkspaceState(vaultPath, wsState);
       saveSettings(settings);
       writePersistedState(JSON.stringify(bundle));
-    }, 450);
+    }, 200);
     return () => {
       if (diskSaveTimerRef.current) {
         window.clearTimeout(diskSaveTimerRef.current);
@@ -620,10 +656,16 @@ export function App() {
         // Same-side reorder
         if (fromSide === toSide) {
           const dock = prev[srcKey];
+          const origIdx = dock.modules.indexOf(mod);
+          const origTargetIdx = targetMod ? dock.modules.indexOf(targetMod) : -1;
           const without = dock.modules.filter((m) => m !== mod);
           if (targetMod && without.includes(targetMod)) {
             const targetIdx = without.indexOf(targetMod);
-            without.splice(targetIdx, 0, mod);
+            const insertIdx =
+              origIdx !== -1 && origTargetIdx !== -1 && origIdx < origTargetIdx
+                ? targetIdx + 1
+                : targetIdx;
+            without.splice(insertIdx, 0, mod);
           } else {
             without.push(mod);
           }
@@ -632,6 +674,7 @@ export function App() {
             [srcKey]: {
               ...dock,
               modules: without,
+              collapsed: dock.collapsed.filter((m) => m !== mod),
             },
           };
         }
@@ -792,6 +835,7 @@ export function App() {
   }, []);
 
   const flushPendingSave = useCallback(async () => {
+    editorRef.current?.flushContent();
     if (saveTimerRef.current) {
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
@@ -811,15 +855,18 @@ export function App() {
   }, [refreshVault]);
 
   useEffect(() => {
-    const onBeforeUnload = () => {
+    const flushAllSyncBestEffort = () => {
+      editorRef.current?.flushContent();
+      splitEditorRef.current?.flushContent();
       const pending = pendingSaveRef.current;
+      const tasks: Promise<unknown>[] = [];
       if (pending) {
         if (saveTimerRef.current) {
           window.clearTimeout(saveTimerRef.current);
           saveTimerRef.current = null;
         }
         pendingSaveRef.current = null;
-        void saveNoteFile(pending.vaultPath, pending.relPath, pending.content);
+        tasks.push(saveNoteFile(pending.vaultPath, pending.relPath, pending.content));
       }
       const splitPending = splitPendingSaveRef.current;
       if (splitPending) {
@@ -828,15 +875,57 @@ export function App() {
           splitSaveTimerRef.current = null;
         }
         splitPendingSaveRef.current = null;
-        void saveNoteFile(
-          splitPending.vaultPath,
-          splitPending.relPath,
-          splitPending.content
+        tasks.push(
+          saveNoteFile(
+            splitPending.vaultPath,
+            splitPending.relPath,
+            splitPending.content
+          )
         );
       }
+      const latestWs = latestWorkspacePersistRef.current;
+      if (latestWs) {
+        if (diskSaveTimerRef.current) {
+          window.clearTimeout(diskSaveTimerRef.current);
+          diskSaveTimerRef.current = null;
+        }
+        saveWorkspaceState(latestWs.vaultPath, latestWs.wsState);
+        saveSettings(latestWs.bundle.settings);
+        tasks.push(writePersistedState(JSON.stringify(latestWs.bundle)));
+      }
+      return tasks;
+    };
+
+    const onBeforeUnload = () => {
+      void Promise.allSettled(flushAllSyncBestEffort());
     };
     window.addEventListener("beforeunload", onBeforeUnload);
-    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+
+    let unlistenClose: (() => void) | null = null;
+    let isClosing = false;
+    if (isTauri()) {
+      const appWindow = getCurrentWindow();
+      void appWindow
+        .onCloseRequested(async (event) => {
+          if (isClosing) return;
+          const tasks = flushAllSyncBestEffort();
+          if (tasks.length > 0) {
+            isClosing = true;
+            event.preventDefault();
+            await Promise.allSettled(tasks);
+            await appWindow.destroy();
+          }
+        })
+        .then((fn) => {
+          unlistenClose = fn;
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      unlistenClose?.();
+    };
   }, []);
 
   const openNote = useCallback(
@@ -847,6 +936,9 @@ export function App() {
       const vPath = opts?.vaultOverride ?? vaultPath;
       if (!vPath) return;
       const reqId = ++openRequestIdRef.current;
+      if (activePathRef.current && activePathRef.current !== relPath) {
+        editorRef.current?.flushContent();
+      }
       if (
         pendingSaveRef.current &&
         (pendingSaveRef.current.relPath !== relPath ||
@@ -916,8 +1008,14 @@ export function App() {
         localStorage.setItem("monomd-vault", vPath);
         const idx = await refreshVault(vPath);
         const validPaths = new Set(idx.notes.map((n) => n.path));
+        const diskWs = diskBundle?.workspaces[vPath] ?? null;
+        const localWs = loadWorkspaceState(vPath);
         const savedWs =
-          diskBundle?.workspaces[vPath] || loadWorkspaceState(vPath);
+          diskWs && localWs
+            ? (localWs.savedAt ?? 0) > (diskWs.savedAt ?? 0)
+              ? localWs
+              : diskWs
+            : diskWs || localWs;
 
         if (savedWs) {
           setExpandedDirs(new Set(savedWs.expandedDirs));
@@ -994,26 +1092,37 @@ export function App() {
       setNoteContent(next);
       if (splitOpenRef.current && splitPathRef.current === activePath) {
         setSplitContent(next);
+        // Cancel competing split autosave timer for the same file
+        if (splitSaveTimerRef.current) {
+          window.clearTimeout(splitSaveTimerRef.current);
+          splitSaveTimerRef.current = null;
+        }
+        if (splitPendingSaveRef.current?.relPath === activePath) {
+          splitPendingSaveRef.current = null;
+        }
       }
       if (!vaultPath || !activePath) return;
-      setSaveState("saving");
+      setSaveState((prev) => (prev === "saving" ? prev : "saving"));
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
       const targetVault = vaultPath;
       const targetPath = activePath;
-      pendingSaveRef.current = {
+      const pendingEntry = {
         vaultPath: targetVault,
         relPath: targetPath,
         content: next,
       };
+      pendingSaveRef.current = pendingEntry;
       saveTimerRef.current = window.setTimeout(async () => {
         saveTimerRef.current = null;
         const pending = pendingSaveRef.current;
-        if (!pending || pending.relPath !== targetPath || pending.vaultPath !== targetVault) {
+        if (!pending || pending !== pendingEntry) {
           return;
         }
-        pendingSaveRef.current = null;
         try {
           await saveNoteFile(targetVault, targetPath, next);
+          if (pendingSaveRef.current === pendingEntry) {
+            pendingSaveRef.current = null;
+          }
           getNoteMtime(targetVault, targetPath)
             .then((ms) => {
               if (activePathRef.current === targetPath) activeNoteMtimeRef.current = ms;
@@ -1023,6 +1132,9 @@ export function App() {
           if (activePathRef.current === targetPath) {
             setHeadings(nextHeadings);
             setSaveState("saved");
+          }
+          if (splitOpenRef.current && splitPathRef.current === targetPath) {
+            setSplitSaveState("saved");
           }
           scheduleIndexRefresh(targetVault);
           if (gitStatus?.is_repo) {
@@ -1034,14 +1146,19 @@ export function App() {
           }
         } catch (err) {
           console.error("Auto-save failed:", err);
+          if (activePathRef.current === targetPath) {
+            setSaveState("saved");
+          }
+          showToast(String(err));
         }
       }, effectiveAutoSaveMs);
     },
-    [vaultPath, activePath, scheduleIndexRefresh, effectiveAutoSaveMs, gitStatus?.is_repo]
+    [vaultPath, activePath, scheduleIndexRefresh, effectiveAutoSaveMs, gitStatus?.is_repo, showToast]
   );
 
   // Split View secondary pane handlers
   const flushSplitPendingSave = useCallback(async () => {
+    splitEditorRef.current?.flushContent();
     if (splitSaveTimerRef.current) {
       window.clearTimeout(splitSaveTimerRef.current);
       splitSaveTimerRef.current = null;
@@ -1111,38 +1228,67 @@ export function App() {
       if (!vaultPath || !targetPath) return;
       if (activePathRef.current === targetPath) {
         setNoteContent(next);
+        // Cancel competing primary autosave timer for the same file
+        if (saveTimerRef.current) {
+          window.clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = null;
+        }
+        if (pendingSaveRef.current?.relPath === targetPath) {
+          pendingSaveRef.current = null;
+        }
       }
       setSplitSaveState("saving");
       if (splitSaveTimerRef.current) window.clearTimeout(splitSaveTimerRef.current);
       const targetVault = vaultPath;
-      splitPendingSaveRef.current = {
+      const pendingEntry = {
         vaultPath: targetVault,
         relPath: targetPath,
         content: next,
       };
+      splitPendingSaveRef.current = pendingEntry;
       splitSaveTimerRef.current = window.setTimeout(async () => {
         splitSaveTimerRef.current = null;
         const pending = splitPendingSaveRef.current;
-        if (!pending || pending.relPath !== targetPath || pending.vaultPath !== targetVault) {
+        if (!pending || pending !== pendingEntry) {
           return;
         }
-        splitPendingSaveRef.current = null;
         try {
           await saveNoteFile(targetVault, targetPath, next);
+          if (splitPendingSaveRef.current === pendingEntry) {
+            splitPendingSaveRef.current = null;
+          }
+          if (activePathRef.current === targetPath) {
+            getNoteMtime(targetVault, targetPath)
+              .then((ms) => {
+                if (activePathRef.current === targetPath) activeNoteMtimeRef.current = ms;
+              })
+              .catch(() => {});
+            const nextHeadings = await getNoteHeadings(next);
+            if (activePathRef.current === targetPath) {
+              setHeadings(nextHeadings);
+              setSaveState("saved");
+            }
+          }
           if (splitPathRef.current === targetPath) {
             setSplitSaveState("saved");
           }
           scheduleIndexRefresh(targetVault);
         } catch (err) {
           console.error("Split auto-save failed:", err);
+          if (splitPathRef.current === targetPath) {
+            setSplitSaveState("saved");
+          }
+          showToast(String(err));
         }
       }, effectiveAutoSaveMs);
     },
-    [vaultPath, scheduleIndexRefresh, effectiveAutoSaveMs]
+    [vaultPath, scheduleIndexRefresh, effectiveAutoSaveMs, showToast]
   );
 
   const handleSwapSplitPanes = useCallback(async () => {
     if (!splitOpenRef.current || !activePathRef.current || !splitPathRef.current) return;
+    await flushPendingSave();
+    await flushSplitPendingSave();
     const prevPrimaryPath = activePathRef.current;
     const prevPrimaryContent = noteContentRef.current;
     const prevPrimaryMode = editorModeRef.current;
@@ -1158,7 +1304,7 @@ export function App() {
     setSplitMode(prevPrimaryMode);
     const parsedHeadings = await getNoteHeadings(prevSplitContent);
     setHeadings(parsedHeadings);
-  }, [splitMode]);
+  }, [splitMode, flushPendingSave, flushSplitPendingSave]);
 
   const handleSplitResizeMouseDown = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
@@ -1197,10 +1343,12 @@ export function App() {
       document.body.style.userSelect = "";
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("blur", onUp);
     };
 
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
+    window.addEventListener("blur", onUp);
   }, []);
 
   // Paste & Drop Images to Vault
@@ -1299,6 +1447,28 @@ export function App() {
         // fallback to default daily template
       }
     }
+    // Automatic Task Rollover: carry over unfinished `- [ ]` tasks from the most recent previous Daily Note
+    try {
+      const cleanDailyFolder = settings.dailyNotesFolder.trim().replace(/^\/+|\/+$/g, "").toLowerCase();
+      const prevDailyNotes = vaultIndex.notes
+        .filter((n) => {
+          const nf = n.folder.replace(/^\/+|\/+$/g, "").toLowerCase();
+          if (cleanDailyFolder && nf !== cleanDailyFolder) return false;
+          return /^\d{4}-\d{2}-\d{2}$/.test(n.name) && n.name < title;
+        })
+        .sort((a, b) => b.name.localeCompare(a.name));
+      if (prevDailyNotes.length > 0) {
+        const prevNote = prevDailyNotes[0];
+        const prevContent = await readNoteFile(vaultPath, prevNote.path);
+        const unfinished = extractUnfinishedTasks(prevContent);
+        if (unfinished.length > 0) {
+          const rolloverSection = `\n## ${t("app.daily.rolloverHeading", { date: prevNote.name })}\n${unfinished.join("\n")}\n`;
+          initialContent = `${initialContent.trimEnd()}\n${rolloverSection}`;
+        }
+      }
+    } catch {
+      // ignore rollover read errors
+    }
     try {
       const created = await createNoteFile(vaultPath, relPath, initialContent);
       await refreshVault(vaultPath);
@@ -1315,6 +1485,104 @@ export function App() {
     openNote,
     refreshVault,
   ]);
+
+  const openOrCreateWeeklyNote = useCallback(async () => {
+    if (!vaultPath) return;
+    const now = new Date();
+    const { relPath } = buildWeeklyNotePath(settings.dailyNotesFolder, now);
+    const existing = vaultIndex.notes.find(
+      (n) => n.path.toLowerCase() === relPath.toLowerCase()
+    );
+    if (existing) {
+      await openNote(existing.path);
+      return;
+    }
+    try {
+      const created = await createNoteFile(
+        vaultPath,
+        relPath,
+        buildDefaultWeeklyNoteContent(now)
+      );
+      await refreshVault(vaultPath);
+      await openNote(created);
+      editorRef.current?.focus();
+    } catch (err) {
+      console.error("Failed to create weekly note:", err);
+    }
+  }, [vaultPath, vaultIndex.notes, settings.dailyNotesFolder, openNote, refreshVault]);
+
+  const openOrCreateMonthlyNote = useCallback(async () => {
+    if (!vaultPath) return;
+    const now = new Date();
+    const { relPath } = buildMonthlyNotePath(settings.dailyNotesFolder, now);
+    const existing = vaultIndex.notes.find(
+      (n) => n.path.toLowerCase() === relPath.toLowerCase()
+    );
+    if (existing) {
+      await openNote(existing.path);
+      return;
+    }
+    try {
+      const created = await createNoteFile(
+        vaultPath,
+        relPath,
+        buildDefaultMonthlyNoteContent(now)
+      );
+      await refreshVault(vaultPath);
+      await openNote(created);
+      editorRef.current?.focus();
+    } catch (err) {
+      console.error("Failed to create monthly note:", err);
+    }
+  }, [vaultPath, vaultIndex.notes, settings.dailyNotesFolder, openNote, refreshVault]);
+
+  const handleRenameTag = useCallback(
+    (oldTag: string) => {
+      if (!vaultPath) return;
+      setPromptDialog({
+        title: t("app.dialog.renameTag.title", { tag: oldTag }),
+        placeholder: t("app.dialog.renameTag.placeholder"),
+        initialValue: oldTag,
+        confirmLabel: t("app.dialog.rename"),
+        onConfirm: async (rawNext) => {
+          const nextTag = rawNext.trim().replace(/^#+/, "");
+          if (!nextTag || nextTag === oldTag) return;
+          try {
+            await flushPendingSave();
+            await flushSplitPendingSave();
+            const res = await renameTagInVault(vaultPath, oldTag, nextTag);
+            if (res.files_updated > 0) {
+              if (activePathRef.current && res.updated_paths.includes(activePathRef.current)) {
+                const reloaded = await readNoteFile(vaultPath, activePathRef.current);
+                setNoteContent(reloaded);
+              }
+              if (
+                splitOpenRef.current &&
+                splitPathRef.current &&
+                res.updated_paths.includes(splitPathRef.current)
+              ) {
+                const reloaded = await readNoteFile(vaultPath, splitPathRef.current);
+                setSplitContent(reloaded);
+              }
+              if (activeTag === oldTag) setActiveTag(nextTag);
+              await refreshVault(vaultPath);
+            }
+            showToast(
+              t("app.renameTag.done", {
+                old: oldTag,
+                next: nextTag,
+                count: res.replacements,
+                files: res.files_updated,
+              })
+            );
+          } catch (err) {
+            showToast(String(err));
+          }
+        },
+      });
+    },
+    [vaultPath, activeTag, flushPendingSave, flushSplitPendingSave, refreshVault, showToast]
+  );
 
   const handleSelectTemplate = useCallback(
     async (tpl: NoteMeta, mode: "insert" | "new") => {
@@ -1451,11 +1719,19 @@ export function App() {
       if (!noteTarget) return;
 
       const key = noteTarget.replace(/\.md$/i, "").toLowerCase();
-      const existing = vaultIndex.notes.find(
-        (n) =>
-          n.name.toLowerCase() === key ||
-          n.path.replace(/\.md$/i, "").toLowerCase() === key
-      );
+      const existing =
+        vaultIndex.notes.find(
+          (n) =>
+            n.name.toLowerCase() === key ||
+            n.path.replace(/\.md$/i, "").toLowerCase() === key
+        ) ||
+        vaultIndex.notes.find((n) => {
+          const aliases = [
+            ...(n.frontmatter?.aliases || []),
+            ...(n.frontmatter?.alias || []),
+          ];
+          return aliases.some((a) => a.trim().toLowerCase() === key);
+        });
       if (existing) {
         if (existing.path === activePathRef.current && headingTarget) {
           if (headingTarget.startsWith("^")) {
@@ -1506,6 +1782,18 @@ export function App() {
       if (!vaultPath || !name.trim()) return;
       try {
         const rel = await createNoteFile(vaultPath, name.trim());
+        if (rel.includes("/")) {
+          const parts = rel.split("/").slice(0, -1);
+          setExpandedDirs((prev) => {
+            const next = new Set(prev);
+            let acc = "";
+            for (const part of parts) {
+              acc = acc ? `${acc}/${part}` : part;
+              next.add(acc);
+            }
+            return next;
+          });
+        }
         await refreshVault(vaultPath);
         await openNote(rel);
         editorRef.current?.focus();
@@ -1531,24 +1819,39 @@ export function App() {
     [createNoteByName]
   );
 
-  const openNewFolderPrompt = useCallback(() => {
-    setPromptInput("");
-    setPromptDialog({
-      title: t("app.dialog.newFolder.title"),
-      placeholder: t("app.dialog.newFolder.placeholder"),
-      initialValue: "",
-      confirmLabel: t("app.dialog.create"),
-      onConfirm: async (val) => {
-        if (!vaultPath || !val.trim()) return;
-        try {
-          await createVaultFolder(vaultPath, val.trim());
-          await refreshVault(vaultPath);
-        } catch (err) {
-          console.error("Failed to create folder:", err);
-        }
-      },
-    });
-  }, [vaultPath, refreshVault]);
+  const openNewFolderPrompt = useCallback(
+    (parentFolder?: string) => {
+      const prefix = parentFolder ? `${parentFolder}/` : "";
+      setPromptInput(prefix);
+      setPromptDialog({
+        title: t("app.dialog.newFolder.title"),
+        placeholder: t("app.dialog.newFolder.placeholder"),
+        initialValue: prefix,
+        confirmLabel: t("app.dialog.create"),
+        onConfirm: async (val) => {
+          const trimmed = val.trim().replace(/^\/+|\/+$/g, "");
+          if (!vaultPath || !trimmed) return;
+          try {
+            await createVaultFolder(vaultPath, trimmed);
+            const parts = trimmed.split("/");
+            setExpandedDirs((prev) => {
+              const next = new Set(prev);
+              let acc = "";
+              for (const part of parts) {
+                acc = acc ? `${acc}/${part}` : part;
+                next.add(acc);
+              }
+              return next;
+            });
+            await refreshVault(vaultPath);
+          } catch (err) {
+            console.error("Failed to create folder:", err);
+          }
+        },
+      });
+    },
+    [vaultPath, refreshVault]
+  );
 
   const openRenamePrompt = useCallback(
     (node: FileNode) => {
@@ -1572,6 +1875,8 @@ export function App() {
               remapPathAfterRename(p, node.path, updated, node.is_dir);
             setOpenTabs((prev) => prev.map(remap));
             setPinnedTabs((prev) => prev.map(remap));
+            setBookmarks((prev) => prev.map(remap));
+            setRecentNotes((prev) => prev.map(remap));
             setHistory((prev) => ({
               ...prev,
               stack: prev.stack.map(remap),
@@ -1663,6 +1968,8 @@ export function App() {
             const nextPinned = pinnedTabsRef.current.filter((t) => !isAffected(t));
             setOpenTabs(nextTabs);
             setPinnedTabs(nextPinned);
+            setBookmarks((prev) => prev.filter((p) => !isAffected(p)));
+            setRecentNotes((prev) => prev.filter((p) => !isAffected(p)));
             setHistory((prev) => {
               const nextStack = prev.stack.filter((p) => !isAffected(p));
               const nextIdx = Math.min(prev.idx, nextStack.length - 1);
@@ -1715,6 +2022,8 @@ export function App() {
       localStorage.setItem("monomd-vault", vPath);
       setOpenTabs([]);
       setPinnedTabs([]);
+      setBookmarks([]);
+      setRecentNotes([]);
       setActivePath(null);
       setNoteContent("");
       setHeadings([]);
@@ -1734,6 +2043,8 @@ export function App() {
         setFoldedHeadings(savedWs.foldedHeadings || {});
         setLastGitSyncAt(savedWs.lastGitSyncAt ?? null);
         setGitSyncHistory(savedWs.gitSyncHistory ?? []);
+        setBookmarks((savedWs.bookmarks || []).filter((p) => validPaths.has(p)));
+        setRecentNotes((savedWs.recentNotes || []).filter((p) => validPaths.has(p)).slice(0, 15));
         if (savedWs.editorMode) {
           setEditorMode(savedWs.editorMode);
           if (savedWs.editorMode === "live" || savedWs.editorMode === "raw") {
@@ -1828,19 +2139,27 @@ export function App() {
       return;
     }
     const checkExternal = async () => {
-      if (pendingSaveRef.current || !activePathRef.current) return;
+      const targetPath = activePathRef.current;
+      if (pendingSaveRef.current || splitPendingSaveRef.current || !targetPath) return;
       try {
-        const diskMtime = await getNoteMtime(vaultPath, activePathRef.current);
+        const diskMtime = await getNoteMtime(vaultPath, targetPath);
+        if (activePathRef.current !== targetPath || pendingSaveRef.current) return;
         if (activeNoteMtimeRef.current > 0 && diskMtime > activeNoteMtimeRef.current + 500) {
-          const fresh = await readNoteFile(vaultPath, activePathRef.current);
+          const fresh = await readNoteFile(vaultPath, targetPath);
+          if (activePathRef.current !== targetPath || pendingSaveRef.current) return;
           activeNoteMtimeRef.current = diskMtime;
           setNoteContent((cur) => {
             if (cur === fresh) return cur;
             showToast(t("app.externalReload"));
             return fresh;
           });
+          if (splitOpenRef.current && splitPathRef.current === targetPath) {
+            setSplitContent(fresh);
+          }
           const nextHeadings = await getNoteHeadings(fresh);
-          setHeadings(nextHeadings);
+          if (activePathRef.current === targetPath) {
+            setHeadings(nextHeadings);
+          }
           scheduleIndexRefresh(vaultPath);
         }
       } catch {
@@ -1850,15 +2169,35 @@ export function App() {
 
     const onFocus = () => void checkExternal();
     window.addEventListener("focus", onFocus);
-    // Battery-friendly: only poll disk while window is actually focused; focus event handles returning from background
+
+    // Native Rust `notify` filesystem watcher delivers real-time external change events
+    let unlistenFs: (() => void) | null = null;
+    void listen<string[]>("vault:external-change", (event) => {
+      const changed = event.payload || [];
+      if (changed.length === 0) return;
+      const curActive = activePathRef.current;
+      if (curActive && changed.includes(curActive)) {
+        void checkExternal();
+      }
+      if (!pendingSaveRef.current && !splitPendingSaveRef.current) {
+        scheduleIndexRefresh(vaultPath);
+      }
+    })
+      .then((fn) => {
+        unlistenFs = fn;
+      })
+      .catch(() => {});
+
+    // Low-frequency fallback poll for cloud/network mounts where OS FS events can lag
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible" && document.hasFocus()) {
         void checkExternal();
       }
-    }, 15_000);
+    }, 60_000);
 
     return () => {
       window.removeEventListener("focus", onFocus);
+      unlistenFs?.();
       window.clearInterval(timer);
     };
   }, [vaultPath, activePath, settings.cloudSync.watchExternalChanges, scheduleIndexRefresh, showToast]);
@@ -2079,11 +2418,23 @@ export function App() {
       if (!vaultPath) {
         return { files_updated: 0, replacements: 0, updated_paths: [] };
       }
+      await flushPendingSave();
+      await flushSplitPendingSave();
       const res = await replaceInVault(vaultPath, options, replacement);
       if (res.files_updated > 0) {
         if (activePathRef.current && res.updated_paths.includes(activePathRef.current)) {
-          const reloaded = await readNoteFile(vaultPath, activePathRef.current);
+          const curActive = activePathRef.current;
+          const reloaded = await readNoteFile(vaultPath, curActive);
           setNoteContent(reloaded);
+          const nextHeadings = await getNoteHeadings(reloaded);
+          if (activePathRef.current === curActive) {
+            setHeadings(nextHeadings);
+          }
+          getNoteMtime(vaultPath, curActive)
+            .then((ms) => {
+              if (activePathRef.current === curActive) activeNoteMtimeRef.current = ms;
+            })
+            .catch(() => {});
         }
         if (
           splitOpenRef.current &&
@@ -2097,7 +2448,7 @@ export function App() {
       }
       return res;
     },
-    [vaultPath, refreshVault]
+    [vaultPath, refreshVault, flushPendingSave, flushSplitPendingSave]
   );
 
   const commands = useMemo<PaletteCommand[]>(
@@ -2113,6 +2464,16 @@ export function App() {
         label: t("app.cmd.dailyNote"),
         shortcut: formatShortcut(settings.shortcuts.openDailyNote),
         action: () => void openOrCreateDailyNote(),
+      },
+      {
+        id: "weekly-note",
+        label: t("app.cmd.weeklyNote"),
+        action: () => void openOrCreateWeeklyNote(),
+      },
+      {
+        id: "monthly-note",
+        label: t("app.cmd.monthlyNote"),
+        action: () => void openOrCreateMonthlyNote(),
       },
       {
         id: "insert-template",
@@ -2152,6 +2513,7 @@ export function App() {
       {
         id: "new-folder",
         label: t("app.cmd.newFolder"),
+        shortcut: formatShortcut(settings.shortcuts.newFolder),
         action: () => openNewFolderPrompt(),
       },
       {
@@ -2160,6 +2522,55 @@ export function App() {
         shortcut: formatShortcut(settings.shortcuts.renameNote),
         action: () => {
           if (activePath) openRenamePath(activePath);
+        },
+      },
+      {
+        id: "extract-selection",
+        label: t("app.cmd.extractSelection"),
+        action: () => {
+          if (!vaultPath || !activePath) return;
+          const selected = editorRef.current?.getSelectedText() || "";
+          if (!selected.trim()) {
+            showToast(t("app.extractSelection.empty"));
+            return;
+          }
+          const firstLine =
+            selected
+              .split(/\r?\n/)
+              .map((l) => l.trim().replace(/^#+\s+/, "").replace(/^[-*+]\s+(\[[ xX]\]\s+)?/, ""))
+              .find(Boolean) || "New Note";
+          const suggestedName = firstLine
+            .replace(/[\\/:*?"<>|]/g, " ")
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 48);
+          const curFolder = activePath.includes("/")
+            ? activePath.slice(0, activePath.lastIndexOf("/"))
+            : "";
+          const defaultVal = curFolder ? `${curFolder}/${suggestedName}` : suggestedName;
+          setPromptDialog({
+            title: t("app.dialog.extractSelection.title"),
+            placeholder: t("app.dialog.extractSelection.placeholder"),
+            initialValue: defaultVal,
+            confirmLabel: t("app.dialog.create"),
+            onConfirm: async (rawName) => {
+              const clean = rawName.trim().replace(/\.md$/i, "");
+              if (!clean) return;
+              const targetRel = `${clean}.md`;
+              const baseTitle = clean.split("/").pop() || clean;
+              const body = selected.trimStart().startsWith("#")
+                ? selected.trim() + "\n"
+                : `# ${baseTitle}\n\n${selected.trim()}\n`;
+              try {
+                await createNoteFile(vaultPath, targetRel, body);
+                editorRef.current?.replaceSelection(`[[${baseTitle}]]`);
+                await refreshVault(vaultPath);
+                showToast(t("app.extractSelection.done", { name: baseTitle }));
+              } catch (err) {
+                showToast(String(err));
+              }
+            },
+          });
         },
       },
       {
@@ -2216,11 +2627,13 @@ export function App() {
       {
         id: "open-tasks-aggregator",
         label: t("tasks.cmdOpen"),
+        shortcut: formatShortcut(settings.shortcuts.openTasks),
         action: () => setShowTasksModal(true),
       },
       {
         id: "open-note-history",
         label: t("history.cmdOpen"),
+        shortcut: formatShortcut(settings.shortcuts.openNoteHistory),
         action: () => {
           if (activePathRef.current) setShowNoteHistory(true);
         },
@@ -2242,17 +2655,17 @@ export function App() {
       {
         id: "export-html",
         label: t("app.cmd.exportHtml"),
-        action: () => void handleExportHtml(),
+        action: () => void exportHandlersRef.current.html(),
       },
       {
         id: "export-pdf",
         label: t("app.cmd.exportPdf"),
-        action: () => void handleExportPdf(),
+        action: () => void exportHandlersRef.current.pdf(),
       },
       {
         id: "export-markdown",
         label: t("app.cmd.exportMarkdown"),
-        action: () => void handleExportMarkdown(),
+        action: () => void exportHandlersRef.current.md(),
       },
       {
         id: "toggle-left",
@@ -2316,6 +2729,12 @@ export function App() {
         action: () => openSettingsAt("appearance"),
       },
       {
+        id: "open-shortcuts-help",
+        label: t("app.cmd.shortcutsHelp"),
+        shortcut: formatShortcut(settings.shortcuts.shortcutsHelp),
+        action: () => openSettingsAt("shortcuts"),
+      },
+      {
         id: "open-cloud-settings",
         label: t("app.cmd.cloudSettings"),
         action: () => openSettingsAt("cloud"),
@@ -2367,11 +2786,30 @@ export function App() {
         },
       },
       {
+        id: "next-tab",
+        label: t("app.cmd.nextTab"),
+        shortcut: formatShortcut(settings.shortcuts.nextTab),
+        action: () => {
+          const next = getAdjacentTabPath(openTabs, activePath, 1);
+          if (next && next !== activePath) void openNote(next);
+        },
+      },
+      {
+        id: "prev-tab",
+        label: t("app.cmd.prevTab"),
+        shortcut: formatShortcut(settings.shortcuts.prevTab),
+        action: () => {
+          const prev = getAdjacentTabPath(openTabs, activePath, -1);
+          if (prev && prev !== activePath) void openNote(prev);
+        },
+      },
+      {
         id: "toggle-pin-tab",
         label:
           activePath && pinnedTabs.includes(activePath)
             ? t("app.cmd.unpinTab")
             : t("app.cmd.pinTab"),
+        shortcut: formatShortcut(settings.shortcuts.pinTab),
         action: () => {
           if (activePath) handleTogglePinTab(activePath);
         },
@@ -2402,14 +2840,19 @@ export function App() {
       settings.theme,
       settings.codeWordWrap,
       settings.editorFullWidth,
+      settings.focusMode,
       editorMode,
       lastEditMode,
       zenMode,
       splitOpen,
       activePath,
+      openTabs,
       pinnedTabs,
+      openNote,
       openNewNotePrompt,
       openOrCreateDailyNote,
+      openOrCreateWeeklyNote,
+      openOrCreateMonthlyNote,
       toggleSplitView,
       openNewFolderPrompt,
       openRenamePath,
@@ -2452,18 +2895,60 @@ export function App() {
         if (lightbox) setLightbox(null);
         else if (wikilinkHover) setWikilinkHover(null);
         else if (tabContextMenu) setTabContextMenu(null);
+        else if (showTabsDropdown) setShowTabsDropdown(false);
+        else if (showTopbarMenu) setShowTopbarMenu(false);
+        else if (showDailyCalendar) setShowDailyCalendar(false);
         else if (promptDialog) setPromptDialog(null);
         else if (showGitCommit) setShowGitCommit(false);
+        else if (showNoteHistory) setShowNoteHistory(false);
+        else if (showTasksModal) setShowTasksModal(false);
+        else if (showOrphanAttachments) setShowOrphanAttachments(false);
+        else if (showPropertiesTable) setShowPropertiesTable(false);
         else if (showGlobalGraph) setShowGlobalGraph(false);
         else if (modalKind) setModalKind(null);
         else if (zenMode) setZenMode(false);
         return;
       }
 
+      // Built-in Cmd+1..9 direct tab navigation (1..8 = tab index, 9 = last tab)
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && !promptDialog && !lightbox) {
+        let digit = 0;
+        if (e.code && e.code.startsWith("Digit") && e.code.length === 6) {
+          digit = Number(e.code.slice(5));
+        } else if (e.key >= "1" && e.key <= "9") {
+          digit = Number(e.key);
+        }
+        if (digit >= 1 && digit <= 9) {
+          const targetTab = getTabPathByNumber(openTabs, digit);
+          if (targetTab) {
+            e.preventDefault();
+            if (targetTab !== activePath) {
+              void openNote(targetTab);
+            }
+            setFocusZone("editor");
+            setTimeout(() => editorRef.current?.focus(), 20);
+            return;
+          }
+        }
+      }
+
+      // Built-in Ctrl+Tab / Ctrl+Shift+Tab tab cycling
+      if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === "Tab" && !promptDialog && !lightbox) {
+        const targetTab = getAdjacentTabPath(openTabs, activePath, e.shiftKey ? -1 : 1);
+        if (targetTab) {
+          e.preventDefault();
+          if (targetTab !== activePath) void openNote(targetTab);
+          return;
+        }
+      }
+
       const sc = settings.shortcuts;
       if (matchesShortcut(e, sc.openSettings)) {
         e.preventDefault();
         openSettingsAt("appearance");
+      } else if (matchesShortcut(e, sc.shortcutsHelp)) {
+        e.preventDefault();
+        openSettingsAt("shortcuts");
       } else if (matchesShortcut(e, sc.gitCommit)) {
         e.preventDefault();
         setShowGitCommit((v) => !v);
@@ -2515,16 +3000,26 @@ export function App() {
       } else if (matchesShortcut(e, sc.cycleFocus)) {
         e.preventDefault();
         setFocusZone((z) => {
+          if (z === "editor") {
+            if (showLeftDock) return "sidebar";
+            if (showRightDock) return "right";
+            setShowLeftDock(true);
+            return "sidebar";
+          }
           if (z === "sidebar") {
+            if (showRightDock) return "right";
             editorRef.current?.focus();
             return "editor";
           }
-          setShowLeftDock(true);
-          return "sidebar";
+          editorRef.current?.focus();
+          return "editor";
         });
       } else if (matchesShortcut(e, sc.newNote)) {
         e.preventDefault();
         openNewNotePrompt();
+      } else if (matchesShortcut(e, sc.newFolder)) {
+        e.preventDefault();
+        openNewFolderPrompt();
       } else if (matchesShortcut(e, sc.renameNote)) {
         e.preventDefault();
         if (activePath) openRenamePath(activePath);
@@ -2534,6 +3029,24 @@ export function App() {
       } else if (matchesShortcut(e, sc.closeTab)) {
         e.preventDefault();
         if (activePath) closeTab(activePath);
+      } else if (matchesShortcut(e, sc.nextTab)) {
+        e.preventDefault();
+        const next = getAdjacentTabPath(openTabs, activePath, 1);
+        if (next && next !== activePath) void openNote(next);
+      } else if (matchesShortcut(e, sc.prevTab)) {
+        e.preventDefault();
+        const prev = getAdjacentTabPath(openTabs, activePath, -1);
+        if (prev && prev !== activePath) void openNote(prev);
+      } else if (matchesShortcut(e, sc.pinTab)) {
+        e.preventDefault();
+        if (activePath) handleTogglePinTab(activePath);
+      } else if (matchesShortcut(e, sc.toggleBookmark)) {
+        e.preventDefault();
+        if (activePath) {
+          setBookmarks((prev) =>
+            prev.includes(activePath) ? prev.filter((p) => p !== activePath) : [activePath, ...prev]
+          );
+        }
       } else if (matchesShortcut(e, sc.historyBack)) {
         e.preventDefault();
         navigateHistory(-1);
@@ -2549,6 +3062,12 @@ export function App() {
       } else if (matchesShortcut(e, sc.propertiesTable)) {
         e.preventDefault();
         setShowPropertiesTable((v) => !v);
+      } else if (matchesShortcut(e, sc.openTasks)) {
+        e.preventDefault();
+        setShowTasksModal((v) => !v);
+      } else if (matchesShortcut(e, sc.openNoteHistory)) {
+        e.preventDefault();
+        if (activePath) setShowNoteHistory((v) => !v);
       }
     };
 
@@ -2560,16 +3079,29 @@ export function App() {
     lightbox,
     wikilinkHover,
     activePath,
+    openTabs,
+    openNote,
     closeTab,
+    handleTogglePinTab,
     modalKind,
     navigateHistory,
     openNewNotePrompt,
+    openNewFolderPrompt,
     openOrCreateDailyNote,
     toggleSplitView,
     openRenamePath,
     promptDialog,
     showGitCommit,
+    showNoteHistory,
+    showTasksModal,
+    showOrphanAttachments,
+    showPropertiesTable,
+    showDailyCalendar,
+    showTopbarMenu,
+    showTabsDropdown,
     showGlobalGraph,
+    showLeftDock,
+    showRightDock,
     tabContextMenu,
     zenMode,
     togglePreviewMode,
@@ -2582,8 +3114,10 @@ export function App() {
   menuHandlerRef.current = (actionId: string) => {
     switch (actionId) {
       case "open-settings":
-      case "open-shortcuts":
         openSettingsAt("appearance");
+        break;
+      case "open-shortcuts":
+        openSettingsAt("shortcuts");
         break;
       case "open-cloud-settings":
         openSettingsAt("cloud");
@@ -2851,6 +3385,17 @@ export function App() {
     }
   }, [handleLoadTransclusion, showToast]);
 
+  const exportHandlersRef = useRef({
+    html: handleExportHtml,
+    pdf: handleExportPdf,
+    md: handleExportMarkdown,
+  });
+  exportHandlersRef.current = {
+    html: handleExportHtml,
+    pdf: handleExportPdf,
+    md: handleExportMarkdown,
+  };
+
   const handlePrimaryScrollRatio = useCallback((ratio: number) => {
     if (
       !splitOpenRef.current ||
@@ -3023,9 +3568,21 @@ export function App() {
     );
   }, []);
 
+  const isBacklinksVisible =
+    !zenMode &&
+    ((showLeftDock &&
+      settings.leftDock.modules.includes("backlinks") &&
+      ((settings.leftDock.mode === "stacked" && !settings.leftDock.collapsed.includes("backlinks")) ||
+        settings.leftDock.activeTab === "backlinks")) ||
+      (showRightDock &&
+        settings.rightDock.modules.includes("backlinks") &&
+        ((settings.rightDock.mode === "stacked" &&
+          !settings.rightDock.collapsed.includes("backlinks")) ||
+          settings.rightDock.activeTab === "backlinks")));
+
   useEffect(() => {
-    if (!vaultPath || !activePath) {
-      setUnlinkedMentions([]);
+    if (!vaultPath || !activePath || !isBacklinksVisible) {
+      if (!vaultPath || !activePath) setUnlinkedMentions([]);
       return;
     }
     let active = true;
@@ -3039,7 +3596,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [vaultPath, activePath, vaultIndex]);
+  }, [vaultPath, activePath, vaultIndex, isBacklinksVisible]);
 
   const handleLinkUnlinkedMention = useCallback(
     async (mention: UnlinkedMention) => {
@@ -3074,27 +3631,57 @@ export function App() {
       const targetRel = targetFolder ? `${targetFolder}/${base}` : base;
       if (targetRel === oldRel) return;
       try {
+        await flushPendingSave();
+        await flushSplitPendingSave();
         const updatedRel = await renameVaultEntry(vaultPath, oldRel, targetRel);
-        const isDir = !oldRel.endsWith(".md");
+        const findNodeIsDir = (nodes: FileNode[], p: string): boolean | null => {
+          for (const n of nodes) {
+            if (n.path === p) return n.is_dir;
+            if (n.children.length > 0) {
+              const found = findNodeIsDir(n.children, p);
+              if (found !== null) return found;
+            }
+          }
+          return null;
+        };
+        const isDir = findNodeIsDir(tree, oldRel) ?? !oldRel.endsWith(".md");
         const remap = (p: string) => remapPathAfterRename(p, oldRel, updatedRel, isDir);
         setOpenTabs((prev) => prev.map(remap));
         setPinnedTabs((prev) => prev.map(remap));
         setBookmarks((prev) => prev.map(remap));
         setRecentNotes((prev) => prev.map(remap));
-        if (activePathRef.current) {
-          const nextActive = remap(activePathRef.current);
-          if (nextActive !== activePathRef.current) setActivePath(nextActive);
-        }
+        setHistory((prev) => ({
+          ...prev,
+          stack: prev.stack.map(remap),
+        }));
+        setFoldedHeadings((prev) => {
+          const next: Record<string, number[]> = {};
+          for (const [k, v] of Object.entries(prev)) {
+            next[remap(k)] = v;
+          }
+          return next;
+        });
+        setExpandedDirs((prev) => {
+          const next = new Set(Array.from(prev).map(remap));
+          if (targetFolder) next.add(targetFolder);
+          return next;
+        });
         if (splitPathRef.current) {
           const nextSplit = remap(splitPathRef.current);
           if (nextSplit !== splitPathRef.current) setSplitPath(nextSplit);
         }
-        if (targetFolder) {
-          setExpandedDirs((prev) => {
-            const next = new Set(prev);
-            next.add(targetFolder);
-            return next;
-          });
+        if (activePathRef.current) {
+          const nextActive = remap(activePathRef.current);
+          if (nextActive !== activePathRef.current) {
+            setActivePath(nextActive);
+          } else {
+            try {
+              const reloaded = await readNoteFile(vaultPath, activePathRef.current);
+              setNoteContent(reloaded);
+            } catch {
+              // ignore
+            }
+          }
         }
         await refreshVault(vaultPath);
         showToast(t("dock.movedTo", { name: base, folder: targetFolder || "/" }));
@@ -3102,7 +3689,7 @@ export function App() {
         showToast(String(err));
       }
     },
-    [vaultPath, refreshVault, showToast]
+    [vaultPath, tree, flushPendingSave, flushSplitPendingSave, refreshVault, showToast]
   );
 
   // Discover known vaults from persisted workspaces + detected cloud vaults for 1-click switching
@@ -3130,6 +3717,51 @@ export function App() {
     };
   }, [vaultPath]);
 
+  const handleDuplicateNote = useCallback(
+    async (relPath: string) => {
+      if (!vaultPath) return;
+      try {
+        await flushPendingSave();
+        const content = await readNoteFile(vaultPath, relPath);
+        const dir = relPath.includes("/") ? relPath.slice(0, relPath.lastIndexOf("/")) : "";
+        const base = (relPath.split("/").pop() || relPath).replace(/\.md$/i, "");
+        const existingSet = new Set(vaultIndex.notes.map((n) => n.path.toLowerCase()));
+        let candidateBase = `${base} copy`;
+        let counter = 2;
+        const makeRel = (name: string) => (dir ? `${dir}/${name}.md` : `${name}.md`);
+        while (existingSet.has(makeRel(candidateBase).toLowerCase())) {
+          candidateBase = `${base} copy ${counter++}`;
+        }
+        const created = await createNoteFile(vaultPath, makeRel(candidateBase), content);
+        await refreshVault(vaultPath);
+        await openNote(created);
+        showToast(t("dock.noteDuplicated", { name: candidateBase }));
+      } catch (err) {
+        console.error("Failed to duplicate note:", err);
+      }
+    },
+    [vaultPath, flushPendingSave, vaultIndex.notes, refreshVault, openNote, showToast]
+  );
+
+  const handleRevealEntry = useCallback(
+    (relPath: string) => {
+      if (!vaultPath) return;
+      const fullPath = relPath ? `${vaultPath}/${relPath}` : vaultPath;
+      void revealInFileManager(fullPath);
+    },
+    [vaultPath]
+  );
+
+  const handleCopyText = useCallback(
+    (text: string) => {
+      navigator.clipboard
+        ?.writeText(text)
+        .then(() => showToast(t("dock.copiedToClipboard", { text })))
+        .catch(() => {});
+    },
+    [showToast]
+  );
+
   const sharedDockProps = useMemo(
     () => ({
       vaultPath,
@@ -3152,12 +3784,17 @@ export function App() {
       onAddModuleToDock: addModuleToDock,
       onSelectNote: handleSelectNoteFromDock,
       onSelectTag: setActiveTag,
+      onRenameTag: handleRenameTag,
       onCreateNote: openNewNotePrompt,
       onCreateFolder: openNewFolderPrompt,
       onRenameEntry: openRenamePrompt,
       onMoveEntry: handleMoveEntry,
       onDeleteEntry: openDeleteConfirm,
       onToggleBookmark: handleToggleBookmark,
+      onOpenInSplit: (p: string) => void openInSplitPane(p),
+      onDuplicateNote: (p: string) => void handleDuplicateNote(p),
+      onRevealEntry: handleRevealEntry,
+      onCopyText: handleCopyText,
       onChangeVault: handleChangeVault,
       onSwitchVaultPath: (p: string) => void switchToVaultPath(p),
       onOpenCloudSettings: () => openSettingsAt("cloud"),
@@ -3167,8 +3804,10 @@ export function App() {
       onSelectGraphNode: handleSelectGraphNode,
       onOpenGlobalGraph: handleOpenGlobalGraph,
       onFocusEditor: handleFocusEditor,
+      shortcuts: settings.shortcuts,
     }),
     [
+      settings.shortcuts,
       vaultPath,
       knownVaults,
       tree,
@@ -3194,6 +3833,10 @@ export function App() {
       handleMoveEntry,
       openDeleteConfirm,
       handleToggleBookmark,
+      openInSplitPane,
+      handleDuplicateNote,
+      handleRevealEntry,
+      handleCopyText,
       handleChangeVault,
       switchToVaultPath,
       openSettingsAt,
@@ -3203,6 +3846,7 @@ export function App() {
       handleSelectGraphNode,
       handleOpenGlobalGraph,
       handleFocusEditor,
+      handleRenameTag,
     ]
   );
 
@@ -3253,11 +3897,12 @@ export function App() {
           </div>
 
           <div className="tabs-bar" role="tablist" aria-label={t("app.tabs.openTabs")} data-tauri-drag-region>
-            {openTabs.map((tabPath) => {
+            {openTabs.map((tabPath, tabIdx) => {
               const title = tabPath.split("/").pop()?.replace(/\.md$/i, "") || tabPath;
               const isActive = tabPath === activePath;
               const isPinned = pinnedSet.has(tabPath);
               const isDragOver = dragOverTabPath === tabPath && draggingTabPath !== tabPath;
+              const tabShortcut = getTabNumberShortcut(tabIdx, openTabs.length);
               return (
                 <div
                   key={tabPath}
@@ -3309,6 +3954,7 @@ export function App() {
                     title,
                     pinned: isPinned ? t("app.tab.pinnedSuffix") : "",
                   })}
+                  data-shortcut={tabShortcut || undefined}
                 >
                   {isPinned && (
                     <button
@@ -3318,6 +3964,7 @@ export function App() {
                         handleTogglePinTab(tabPath);
                       }}
                       title={t("app.tab.unpin")}
+                      data-shortcut={formatShortcut(settings.shortcuts.pinTab) || undefined}
                     >
                       <Pin size={11} />
                     </button>
@@ -3332,6 +3979,7 @@ export function App() {
                           handleTogglePinTab(tabPath);
                         }}
                         title={t("app.tab.pin")}
+                        data-shortcut={formatShortcut(settings.shortcuts.pinTab) || undefined}
                       >
                         <Pin size={10} />
                       </button>
@@ -3370,10 +4018,11 @@ export function App() {
                   <div className="topbar-popover-header">
                     {t("app.tabs.openTabs")} ({openTabs.length})
                   </div>
-                  {openTabs.map((tabPath) => {
+                  {openTabs.map((tabPath, tabIdx) => {
                     const tabTitle = tabPath.split("/").pop()?.replace(/\.md$/i, "") || tabPath;
                     const isAct = tabPath === activePath;
                     const isPin = pinnedSet.has(tabPath);
+                    const tabShortcut = getTabNumberShortcut(tabIdx, openTabs.length);
                     return (
                       <button
                         key={tabPath}
@@ -3387,6 +4036,7 @@ export function App() {
                       >
                         <span className="truncate">{tabTitle}</span>
                         {isPin && <Pin size={11} className="muted-icon" />}
+                        {tabShortcut && <kbd>{tabShortcut}</kbd>}
                       </button>
                     );
                   })}
@@ -3501,6 +4151,11 @@ export function App() {
                           })
                         : t("app.topbar.sync", { branch: gitStatus.branch })
                   }
+                  data-shortcut={
+                    gitStatus.is_repo
+                      ? formatShortcut(settings.shortcuts.gitCommit) || undefined
+                      : formatShortcut(settings.shortcuts.openSettings) || undefined
+                  }
                 >
                   <RefreshCw size={13} className={gitSyncing ? "spin-icon" : ""} />
                   <span>Sync</span>
@@ -3520,6 +4175,7 @@ export function App() {
                 aria-expanded={showTopbarMenu}
                 aria-haspopup="menu"
                 title={t("app.topbar.more")}
+                data-shortcut={formatShortcut(settings.shortcuts.commands) || undefined}
               >
                 <MoreHorizontal size={15} />
               </button>
@@ -3549,6 +4205,7 @@ export function App() {
                   >
                     <CheckSquare size={14} />
                     <span>{t("tasks.modalTitle")}</span>
+                    <kbd>{formatShortcut(settings.shortcuts.openTasks)}</kbd>
                   </button>
                   <button
                     type="button"
@@ -3720,6 +4377,7 @@ export function App() {
                         className="icon-btn"
                         onClick={() => setShowNoteHistory(true)}
                         title={t("history.cmdOpen")}
+                        data-shortcut={formatShortcut(settings.shortcuts.openNoteHistory) || undefined}
                       >
                         <History size={13} />
                       </button>
@@ -3733,6 +4391,7 @@ export function App() {
                           ? t("dock.unbookmark")
                           : t("dock.bookmark")
                       }
+                      data-shortcut={formatShortcut(settings.shortcuts.toggleBookmark) || undefined}
                     >
                       <Star
                         size={13}
@@ -3802,6 +4461,7 @@ export function App() {
                     foldedLines={foldedHeadings[activePath] || EMPTY_FOLDED_LINES}
                     focusMode={settings.focusMode}
                     editorKeymap={settings.editorKeymap}
+                    onVimModeChange={setVimMode}
                     editorShortcuts={settings.editorShortcuts}
                     customShortcuts={settings.customShortcuts}
                     onChange={handleContentChange}
@@ -3865,21 +4525,21 @@ export function App() {
                           <button
                             className={splitMode === "live" ? "active" : ""}
                             onClick={() => setSplitMode("live")}
-                            title="Live"
+                            title={t("app.mode.live", { shortcut: formatShortcut(settings.shortcuts.toggleLiveRaw) })}
                           >
                             <Eye size={11} />
                           </button>
                           <button
                             className={splitMode === "raw" ? "active" : ""}
                             onClick={() => setSplitMode("raw")}
-                            title="Raw"
+                            title={t("app.mode.raw", { shortcut: formatShortcut(settings.shortcuts.toggleLiveRaw) })}
                           >
                             <Code2 size={11} />
                           </button>
                           <button
                             className={splitMode === "preview" ? "active" : ""}
                             onClick={() => setSplitMode("preview")}
-                            title="Preview"
+                            title={t("app.mode.preview", { shortcut: formatShortcut(settings.shortcuts.togglePreview) })}
                           >
                             <BookOpen size={11} />
                           </button>
@@ -3941,7 +4601,7 @@ export function App() {
                         assets={vaultIndex.assets}
                         foldedLines={foldedHeadings[splitPath] || EMPTY_FOLDED_LINES}
                         autoFocus={false}
-                        onFoldedLinesChange={NOOP_FOLDED_LINES_CHANGE}
+                        onFoldedLinesChange={handleSplitFoldedLinesChange}
                         onUpdateContent={handleSplitContentChange}
                         onFollowLink={handleSplitFollowLink}
                         onClickTag={handleClickTagInNote}
@@ -3964,11 +4624,12 @@ export function App() {
                         foldedLines={foldedHeadings[splitPath] || EMPTY_FOLDED_LINES}
                         focusMode={settings.focusMode}
                         editorKeymap={settings.editorKeymap}
+                    onVimModeChange={setVimMode}
                         editorShortcuts={settings.editorShortcuts}
                         customShortcuts={settings.customShortcuts}
                         autoFocus={false}
                         onChange={handleSplitContentChange}
-                        onFoldedLinesChange={NOOP_FOLDED_LINES_CHANGE}
+                        onFoldedLinesChange={handleSplitFoldedLinesChange}
                         onLoadTransclusion={handleLoadTransclusion}
                         onFollowLink={handleSplitFollowLink}
                         onClickTag={handleClickTagInNote}
@@ -4120,6 +4781,24 @@ export function App() {
                 </span>
               </>
             )}
+            {settings.editorKeymap === "vim" && vimMode && (
+              <>
+                <span>·</span>
+                <span
+                  className={`status-vim-badge ${
+                    vimMode === "INSERT"
+                      ? "vim-insert"
+                      : vimMode === "REPLACE"
+                        ? "vim-replace"
+                        : vimMode.startsWith("V")
+                          ? "vim-visual"
+                          : "vim-normal"
+                  }`}
+                >
+                  {vimMode}
+                </span>
+              </>
+            )}
             {settings.focusMode && (
               <>
                 <span>·</span>
@@ -4174,6 +4853,11 @@ export function App() {
                         ? t(`git.provider.${gitStatus.provider}`)
                         : "Git",
                   })}
+                  data-shortcut={
+                    gitStatus.is_repo
+                      ? formatShortcut(settings.shortcuts.gitCommit) || undefined
+                      : formatShortcut(settings.shortcuts.openSettings) || undefined
+                  }
                 >
                   <GitBranch size={11} />
                   <span>
@@ -4194,25 +4878,60 @@ export function App() {
           </div>
           <div className="status-right">
             {settings.shortcuts.switcher && (
-              <span>
+              <button
+                type="button"
+                className="status-shortcut-btn"
+                onClick={() => setModalKind("switcher")}
+                title={t("lib.shortcut.switcher")}
+                data-shortcut={formatShortcut(settings.shortcuts.switcher)}
+              >
                 <kbd>{formatShortcut(settings.shortcuts.switcher)}</kbd> {t("app.status.notes")}
-              </span>
+              </button>
             )}
             {settings.shortcuts.commands && (
-              <span>
+              <button
+                type="button"
+                className="status-shortcut-btn"
+                onClick={() => setModalKind("commands")}
+                title={t("lib.shortcut.commands")}
+                data-shortcut={formatShortcut(settings.shortcuts.commands)}
+              >
                 <kbd>{formatShortcut(settings.shortcuts.commands)}</kbd> {t("app.status.commands")}
-              </span>
+              </button>
             )}
             {settings.shortcuts.togglePreview && (
-              <span>
+              <button
+                type="button"
+                className="status-shortcut-btn"
+                onClick={togglePreviewMode}
+                title={t("lib.shortcut.togglePreview")}
+                data-shortcut={formatShortcut(settings.shortcuts.togglePreview)}
+              >
                 <kbd>{formatShortcut(settings.shortcuts.togglePreview)}</kbd>{" "}
                 {editorMode === "preview" ? t("app.status.edit") : t("app.status.preview")}
-              </span>
+              </button>
+            )}
+            {settings.shortcuts.shortcutsHelp && (
+              <button
+                type="button"
+                className="status-shortcut-btn"
+                onClick={() => openSettingsAt("shortcuts")}
+                title={t("lib.shortcut.shortcutsHelp")}
+                data-shortcut={formatShortcut(settings.shortcuts.shortcutsHelp)}
+              >
+                <kbd>{formatShortcut(settings.shortcuts.shortcutsHelp)}</kbd>
+              </button>
             )}
             {settings.shortcuts.openSettings && (
-              <span>
+              <button
+                type="button"
+                className="status-shortcut-btn"
+                onClick={() => openSettingsAt("appearance")}
+                title={t("lib.shortcut.openSettings")}
+                data-shortcut={formatShortcut(settings.shortcuts.openSettings)}
+              >
                 <kbd>{formatShortcut(settings.shortcuts.openSettings)}</kbd> {t("app.status.config")}
-              </span>
+              </button>
             )}
           </div>
         </footer>
@@ -4291,8 +5010,32 @@ export function App() {
             onClose={() => setShowTasksModal(false)}
             onSelectTask={(p, line) => void openNote(p, { line })}
             onTaskToggled={(relPath, updatedContent) => {
+              if (pendingSaveRef.current?.relPath === relPath) {
+                if (saveTimerRef.current) {
+                  window.clearTimeout(saveTimerRef.current);
+                  saveTimerRef.current = null;
+                }
+                pendingSaveRef.current = null;
+              }
+              if (splitPendingSaveRef.current?.relPath === relPath) {
+                if (splitSaveTimerRef.current) {
+                  window.clearTimeout(splitSaveTimerRef.current);
+                  splitSaveTimerRef.current = null;
+                }
+                splitPendingSaveRef.current = null;
+              }
               if (activePathRef.current === relPath) {
                 setNoteContent(updatedContent);
+                getNoteHeadings(updatedContent)
+                  .then((nextH) => {
+                    if (activePathRef.current === relPath) setHeadings(nextH);
+                  })
+                  .catch(() => {});
+                getNoteMtime(vaultPath, relPath)
+                  .then((ms) => {
+                    if (activePathRef.current === relPath) activeNoteMtimeRef.current = ms;
+                  })
+                  .catch(() => {});
               }
               if (splitOpenRef.current && splitPathRef.current === relPath) {
                 setSplitContent(updatedContent);
@@ -4591,6 +5334,7 @@ export function App() {
           </div>
         </div>
       )}
+      <HoverTooltip />
     </div>
   );
 }

@@ -85,4 +85,17 @@ describe("transclusion", () => {
     expect(extractMarkdownSection(md, "^list-ref")).toBe("- A single list item");
     expect(extractMarkdownSection(md, "^missing")).toBeNull();
   });
+
+  it("linkifies bare URLs and protects URL attributes from formatting regexes", () => {
+    const html = renderTranscludedMarkdownToHtml(
+      "Visit https://example.com/a==b==c?x=1&y=2. Also [doc](https://example.com/*test*).",
+      new Set(),
+      {},
+      "Note.md"
+    );
+    expect(html).toContain('data-external-url="https://example.com/a==b==c?x=1&amp;y=2"');
+    expect(html).toContain('data-external-url="https://example.com/*test*"');
+    expect(html).not.toContain("<mark");
+    expect(html).not.toContain("<em");
+  });
 });

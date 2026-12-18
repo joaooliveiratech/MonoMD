@@ -1,5 +1,5 @@
 import { forwardRef, memo, useEffect, useImperativeHandle, useRef, useState } from "react";
-import { Compartment, EditorSelection, EditorState } from "@codemirror/state";
+import { Annotation, Compartment, EditorSelection, EditorState, Transaction } from "@codemirror/state";
 import { EditorView, drawSelection, highlightActiveLine, keymap, placeholder } from "@codemirror/view";
 import {
   copyLineDown,
@@ -18,16 +18,17 @@ import { autocompletion } from "@codemirror/autocomplete";
 import { searchKeymap, selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
 import { Bold, Italic, Code, Link2, Strikethrough, Highlighter } from "lucide-react";
 import {
-  applyFoldedHeadingLines,
+  computeAllHeadingFoldRanges,
   createLivePreviewExtensions,
   createVaultAutocomplete,
   exitBlockDown,
   exitCodeBlockModEnter,
   extractWikilinkAtPos,
-  findEnclosingCodeBlock,
   foldAllHeadings,
-  getFoldedHeadingLines,
+  isLineInCachedCodeBlock,
   isTrailingBlockLine,
+  mapFoldedLinesAcrossChanges,
+  reconcileFoldedLines,
   setEditorModeEffect,
   setExistingNotesEffect,
   setPointerSelectingEffect,
@@ -38,22 +39,48 @@ import {
   unfoldPosition,
 } from "./livePreview";
 import { createFocusModeExtensions, setFocusModeEffect } from "./focusMode";
-import { loadKeymapModeExtension, type EditorKeymapMode } from "./keybindingModes";
+import {
+  loadKeymapModeExtension,
+  type EditorKeymapMode,
+  type VimModeLabel,
+} from "./keybindingModes";
 import { foldEffect, unfoldEffect } from "@codemirror/language";
 import {
   CustomShortcutAction,
   EditorShortcutId,
+  formatShortcut,
   toCodeMirrorKey,
 } from "../lib/settings";
 import type { EditorMode, NoteMeta } from "../types";
 import type { TransclusionLoader } from "../lib/transclusion";
+import { openExternalUrl } from "../lib/vaultApi";
 import { t, useLanguage } from "../i18n";
+
+const externalSyncAnnotation = Annotation.define<boolean>();
+
+function extractExternalUrlFromTarget(targetEl: HTMLElement | null): string | null {
+  const dataEl = targetEl?.closest?.("[data-external-url]") as HTMLElement | null;
+  if (dataEl) {
+    const url = dataEl.getAttribute("data-external-url");
+    if (url && /^(https?:\/\/|mailto:)/i.test(url)) return url;
+  }
+  const anchorEl = targetEl?.closest?.("a[href]") as HTMLAnchorElement | null;
+  if (anchorEl) {
+    const href = anchorEl.getAttribute("href");
+    if (href && /^(https?:\/\/|mailto:)/i.test(href)) return href;
+  }
+  return null;
+}
 
 export interface MarkdownEditorHandle {
   focus: () => void;
   goToLine: (line: number) => void;
   setScrollRatio: (ratio: number) => void;
   insertText: (text: string) => void;
+  getSelectedText: () => string;
+  replaceSelection: (text: string) => void;
+  getContent: () => string | null;
+  flushContent: () => string | null;
   foldAll: () => void;
   unfoldAll: () => void;
   toggleFold: () => void;
@@ -71,6 +98,7 @@ interface MarkdownEditorProps {
   foldedLines: number[];
   focusMode?: boolean;
   editorKeymap?: EditorKeymapMode;
+  onVimModeChange?: (mode: VimModeLabel | null) => void;
   editorShortcuts: Record<EditorShortcutId, string>;
   customShortcuts: CustomShortcutAction[];
   autoFocus?: boolean;
@@ -94,12 +122,12 @@ interface SelectionToolbarState {
 }
 
 const TOOLBAR_ACTIONS = [
-  { id: "bold", get title() { return t("editor.tb.bold"); }, before: "**", after: "**", key: "b" },
-  { id: "italic", get title() { return t("editor.tb.italic"); }, before: "*", after: "*", key: "i" },
-  { id: "strike", get title() { return t("editor.tb.strike"); }, before: "~~", after: "~~", key: "s" },
-  { id: "highlight", get title() { return t("editor.tb.highlight"); }, before: "==", after: "==", key: "h" },
-  { id: "code", get title() { return t("editor.tb.code"); }, before: "`", after: "`", key: "c" },
-  { id: "link", get title() { return t("editor.tb.link"); }, before: "[[", after: "]]", key: "l" },
+  { id: "bold", shortcutId: "formatBold" as EditorShortcutId, get title() { return t("editor.tb.bold"); }, before: "**", after: "**", key: "b" },
+  { id: "italic", shortcutId: "formatItalic" as EditorShortcutId, get title() { return t("editor.tb.italic"); }, before: "*", after: "*", key: "i" },
+  { id: "strike", shortcutId: "formatStrike" as EditorShortcutId, get title() { return t("editor.tb.strike"); }, before: "~~", after: "~~", key: "s" },
+  { id: "highlight", shortcutId: "formatHighlight" as EditorShortcutId, get title() { return t("editor.tb.highlight"); }, before: "==", after: "==", key: "h" },
+  { id: "code", shortcutId: "formatInlineCode" as EditorShortcutId, get title() { return t("editor.tb.code"); }, before: "`", after: "`", key: "c" },
+  { id: "link", shortcutId: "insertWikilink" as EditorShortcutId, get title() { return t("editor.tb.link"); }, before: "[[", after: "]]", key: "l" },
 ] as const;
 
 function addCursorVertically(view: EditorView, direction: -1 | 1): boolean {
@@ -139,41 +167,41 @@ function buildNoteKeySet(notes: NoteMeta[]): Set<string> {
 }
 
 function toggleWrapInView(view: EditorView, before: string, after: string): boolean {
-  const { from, to } = view.state.selection.main;
   const doc = view.state.doc;
-  const selected = doc.sliceString(from, to);
+  const spec = view.state.changeByRange((range) => {
+    const { from, to } = range;
+    const selected = doc.sliceString(from, to);
 
-  // If already wrapped inside or right outside selection, unwrap cleanly
-  if (
-    selected.startsWith(before) &&
-    selected.endsWith(after) &&
-    selected.length >= before.length + after.length
-  ) {
-    const inner = selected.slice(before.length, selected.length - after.length);
-    view.dispatch({
-      changes: { from, to, insert: inner },
-      selection: { anchor: from, head: from + inner.length },
-    });
-    return true;
-  }
+    if (
+      selected.startsWith(before) &&
+      selected.endsWith(after) &&
+      selected.length >= before.length + after.length
+    ) {
+      const inner = selected.slice(before.length, selected.length - after.length);
+      return {
+        changes: { from, to, insert: inner },
+        range: EditorSelection.range(from, from + inner.length),
+      };
+    }
 
-  if (
-    from >= before.length &&
-    to + after.length <= doc.length &&
-    doc.sliceString(from - before.length, from) === before &&
-    doc.sliceString(to, to + after.length) === after
-  ) {
-    view.dispatch({
-      changes: { from: from - before.length, to: to + after.length, insert: selected },
-      selection: { anchor: from - before.length, head: to - before.length },
-    });
-    return true;
-  }
+    if (
+      from >= before.length &&
+      to + after.length <= doc.length &&
+      doc.sliceString(from - before.length, from) === before &&
+      doc.sliceString(to, to + after.length) === after
+    ) {
+      return {
+        changes: { from: from - before.length, to: to + after.length, insert: selected },
+        range: EditorSelection.range(from - before.length, to - before.length),
+      };
+    }
 
-  view.dispatch({
-    changes: { from, to, insert: `${before}${selected}${after}` },
-    selection: { anchor: from + before.length, head: to + before.length },
+    return {
+      changes: { from, to, insert: `${before}${selected}${after}` },
+      range: EditorSelection.range(from + before.length, to + before.length),
+    };
   });
+  view.dispatch(spec);
   return true;
 }
 
@@ -233,23 +261,31 @@ function insertCalloutInView(view: EditorView): boolean {
 }
 
 function toggleChecklistInView(view: EditorView): boolean {
-  const line = view.state.doc.lineAt(view.state.selection.main.head);
-  const match = /^(\s*)([-*+]\s+\[[ xX]\]\s+)/.exec(line.text);
-  if (match) {
-    view.dispatch({
-      changes: {
-        from: line.from + match[1].length,
-        to: line.from + match[1].length + match[2].length,
-        insert: "",
-      },
-    });
-    return true;
-  }
-  const indent = /^(\s*)/.exec(line.text)?.[1] || "";
-  view.dispatch({
-    changes: { from: line.from + indent.length, to: line.from + indent.length, insert: "- [ ] " },
-    selection: { anchor: line.to + 6 },
+  const doc = view.state.doc;
+  const seenLines = new Set<number>();
+  const spec = view.state.changeByRange((range) => {
+    const line = doc.lineAt(range.head);
+    if (seenLines.has(line.number)) {
+      return { range };
+    }
+    seenLines.add(line.number);
+    const match = /^(\s*)([-*+]\s+\[[ xX]\]\s+)/.exec(line.text);
+    if (match) {
+      const start = line.from + match[1].length;
+      const end = start + match[2].length;
+      return {
+        changes: { from: start, to: end, insert: "" },
+        range: EditorSelection.cursor(Math.max(start, range.head - match[2].length)),
+      };
+    }
+    const indent = /^(\s*)/.exec(line.text)?.[1] || "";
+    const pos = line.from + indent.length;
+    return {
+      changes: { from: pos, to: pos, insert: "- [ ] " },
+      range: EditorSelection.cursor(range.head + 6),
+    };
   });
+  view.dispatch(spec);
   return true;
 }
 
@@ -259,7 +295,7 @@ function executeCustomShortcutInView(view: EditorView, action: CustomShortcutAct
   }
   const { from, to } = view.state.selection.main;
   const selected = view.state.doc.sliceString(from, to);
-  let text = action.before.replace(/\$SELECTION/g, selected);
+  let text = action.before.replace(/\$SELECTION/g, () => selected);
   const cursorMarker = "$CURSOR";
   const cursorIdx = text.indexOf(cursorMarker);
   if (cursorIdx !== -1) {
@@ -306,10 +342,39 @@ function executeFormatActionInView(view: EditorView, actionId: EditorShortcutId)
   }
 }
 
+function arraysEqual(a: number[], b: number[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 function continueMarkdownListOnEnter(view: EditorView): boolean {
   const sel = view.state.selection.main;
   if (!sel.empty) return false;
   const line = view.state.doc.lineAt(sel.head);
+  if (isLineInCachedCodeBlock(view.state, line.number)) return false;
+
+  // Blockquote / callout continuation: "> text" -> "\n> ", empty "> " -> clear line
+  const quoteMatch = /^(\s*>\s?)(.*)$/.exec(line.text);
+  if (quoteMatch && sel.head >= line.from + quoteMatch[1].length) {
+    if (quoteMatch[2].trim() === "") {
+      view.dispatch({
+        changes: { from: line.from, to: line.to, insert: "" },
+        selection: { anchor: line.from },
+      });
+      return true;
+    }
+    const prefix = quoteMatch[1].endsWith(" ") ? quoteMatch[1] : `${quoteMatch[1]} `;
+    const insert = `\n${prefix}`;
+    view.dispatch({
+      changes: { from: sel.head, to: sel.head, insert },
+      selection: { anchor: sel.head + insert.length },
+      scrollIntoView: true,
+    });
+    return true;
+  }
 
   // Task list: - [ ] item or - [x] item
   const taskMatch = /^(\s*)([-*+])\s+\[[ xX]\]\s+(.*)$/.exec(line.text);
@@ -385,6 +450,7 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
       foldedLines,
       focusMode = false,
       editorKeymap = "default",
+      onVimModeChange,
       editorShortcuts,
       customShortcuts,
       autoFocus = true,
@@ -414,9 +480,13 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
     const tagsRef = useRef<string[]>(tags);
     const assetsRef = useRef<Record<string, string>>(assets);
     const foldedLinesRef = useRef<number[]>(foldedLines);
+    const canonicalFoldedLinesRef = useRef<number[]>(foldedLines);
     const restoringFoldsRef = useRef(false);
     const isPointerSelectingRef = useRef(false);
     const lastEmittedContentRef = useRef<string | null>(null);
+    const lastPropContentRef = useRef<string>(content);
+    const pendingContentEmitRef = useRef<number | null>(null);
+    const hasUnemittedDocRef = useRef(false);
     const shortcutsRef = useRef(editorShortcuts);
     const customShortcutsRef = useRef(customShortcuts);
     const onChangeRef = useRef(onChange);
@@ -430,6 +500,7 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
     const onPasteImageFileRef = useRef(onPasteImageFile);
     const onLoadTransclusionRef = useRef(onLoadTransclusion);
     const onScrollRatioChangeRef = useRef(onScrollRatioChange);
+    const pendingExternalLinkRef = useRef<{ url: string; x: number; y: number } | null>(null);
 
     const [isDragOver, setIsDragOver] = useState(false);
     const [toolbar, setToolbar] = useState<SelectionToolbarState>({
@@ -659,7 +730,27 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
         if (!view) return;
         const clamped = Math.max(1, Math.min(lineNumber, view.state.doc.lines));
         const line = view.state.doc.line(clamped);
-        unfoldPosition(view, line.from);
+        // Only unfold headings whose range actually encloses target line
+        const allRanges = computeAllHeadingFoldRanges(view.state.doc);
+        const enclosingLines = new Set<number>();
+        for (const hLine of canonicalFoldedLinesRef.current) {
+          const r = allRanges.get(hLine);
+          if (r && line.from >= r.from && line.from <= r.to) {
+            enclosingLines.add(hLine);
+          }
+        }
+        if (enclosingLines.size > 0) {
+          const nextCanonical = canonicalFoldedLinesRef.current.filter(
+            (ln) => !enclosingLines.has(ln)
+          );
+          canonicalFoldedLinesRef.current = nextCanonical;
+          restoringFoldsRef.current = true;
+          reconcileFoldedLines(view, nextCanonical);
+          restoringFoldsRef.current = false;
+          onFoldedLinesChangeRef.current(nextCanonical);
+        } else {
+          unfoldPosition(view, line.from);
+        }
         view.dispatch({
           selection: { anchor: line.from },
           effects: EditorView.scrollIntoView(line.from, { y: "center" }),
@@ -683,11 +774,59 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
         });
         view.focus();
       },
+      getSelectedText() {
+        const view = viewRef.current;
+        if (!view) return "";
+        const { from, to } = view.state.selection.main;
+        if (from === to) return "";
+        return view.state.doc.sliceString(from, to);
+      },
+      replaceSelection(text: string) {
+        const view = viewRef.current;
+        if (!view) return;
+        const { from, to } = view.state.selection.main;
+        view.dispatch({
+          changes: { from, to, insert: text },
+          selection: { anchor: from + text.length },
+          scrollIntoView: true,
+        });
+        view.focus();
+      },
+      getContent() {
+        return viewRef.current ? viewRef.current.state.doc.toString() : null;
+      },
+      flushContent() {
+        if (pendingContentEmitRef.current !== null) {
+          window.clearTimeout(pendingContentEmitRef.current);
+          pendingContentEmitRef.current = null;
+        }
+        const view = viewRef.current;
+        if (!view) return null;
+        const text = view.state.doc.toString();
+        if (hasUnemittedDocRef.current || text !== lastEmittedContentRef.current) {
+          hasUnemittedDocRef.current = false;
+          lastEmittedContentRef.current = text;
+          onChangeRef.current(text);
+        }
+        return text;
+      },
       foldAll() {
-        if (viewRef.current) foldAllHeadings(viewRef.current);
+        const view = viewRef.current;
+        if (!view) return;
+        restoringFoldsRef.current = true;
+        const allLines = foldAllHeadings(view);
+        restoringFoldsRef.current = false;
+        canonicalFoldedLinesRef.current = allLines;
+        onFoldedLinesChangeRef.current(allLines);
       },
       unfoldAll() {
-        if (viewRef.current) unfoldAllHeadings(viewRef.current);
+        const view = viewRef.current;
+        if (!view) return;
+        restoringFoldsRef.current = true;
+        unfoldAllHeadings(view);
+        restoringFoldsRef.current = false;
+        canonicalFoldedLinesRef.current = [];
+        onFoldedLinesChangeRef.current([]);
       },
       toggleFold() {
         const view = viewRef.current;
@@ -727,7 +866,7 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
         return;
       }
       const startLineNo = view.state.doc.lineAt(sel.from).number;
-      if (findEnclosingCodeBlock(view.state.doc, startLineNo) !== null) {
+      if (isLineInCachedCodeBlock(view.state, startLineNo)) {
         setToolbarFocused(false);
         setToolbar((prev) => (prev.visible ? { ...prev, visible: false } : prev));
         return;
@@ -841,7 +980,8 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
               const mermaidEl = targetEl?.closest?.("[data-mermaid-svg]") as HTMLElement | null;
               if (mermaidEl && onOpenMermaidRef.current) {
                 const svg = mermaidEl.getAttribute("data-mermaid-svg");
-                const title = mermaidEl.getAttribute("data-mermaid-title") || "Diagrama Mermaid";
+                const title =
+                  mermaidEl.getAttribute("data-mermaid-title") || t("editor.mermaidTitle");
                 if (svg) {
                   event.preventDefault();
                   onOpenMermaidRef.current(svg, title);
@@ -876,14 +1016,25 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
                   return true;
                 }
               }
-              const linkEl = targetEl?.closest?.("[data-external-url]") as HTMLElement | null;
-              if (linkEl && (event.metaKey || event.ctrlKey)) {
-                const url = linkEl.getAttribute("data-external-url");
-                if (url) {
+              const externalUrl = extractExternalUrlFromTarget(targetEl);
+              if (externalUrl) {
+                if (event.metaKey || event.ctrlKey) {
+                  pendingExternalLinkRef.current = null;
                   event.preventDefault();
-                  window.open(url, "_blank", "noopener,noreferrer");
+                  void openExternalUrl(externalUrl);
                   return true;
                 }
+                if (event.button === 0 && modeRef.current === "live" && !event.altKey) {
+                  pendingExternalLinkRef.current = {
+                    url: externalUrl,
+                    x: event.clientX,
+                    y: event.clientY,
+                  };
+                } else {
+                  pendingExternalLinkRef.current = null;
+                }
+              } else {
+                pendingExternalLinkRef.current = null;
               }
               if (
                 event.button === 0 &&
@@ -916,8 +1067,27 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
               return false;
             },
             click: (event, view) => {
-              if (!view.state.selection.main.empty) return false;
               const targetEl = event.target as HTMLElement | null;
+              const anchorEl = targetEl?.closest?.("a[href]") as HTMLAnchorElement | null;
+              if (anchorEl) {
+                const href = anchorEl.getAttribute("href") || "";
+                if (/^(https?:\/\/|mailto:)/i.test(href)) {
+                  event.preventDefault();
+                }
+              }
+              const pendingLink = pendingExternalLinkRef.current;
+              pendingExternalLinkRef.current = null;
+              if (
+                pendingLink &&
+                !event.altKey &&
+                view.state.selection.main.empty &&
+                Math.hypot(event.clientX - pendingLink.x, event.clientY - pendingLink.y) < 6
+              ) {
+                event.preventDefault();
+                void openExternalUrl(pendingLink.url);
+                return true;
+              }
+              if (!view.state.selection.main.empty) return false;
               const imgEl = targetEl?.closest?.("[data-lightbox-src]") as HTMLElement | null;
               if (imgEl && onOpenImageRef.current) {
                 const src = imgEl.getAttribute("data-lightbox-src");
@@ -932,16 +1102,6 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
             },
             mouseover: (event) => {
               const targetEl = event.target as HTMLElement | null;
-              const openWikiEl = targetEl?.closest?.("[data-open-wikilink]") as HTMLElement | null;
-              if (openWikiEl) {
-                const targetName = openWikiEl.getAttribute("data-open-wikilink");
-                if (targetName) {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  onFollowLinkRef.current(targetName);
-                  return true;
-                }
-              }
               const wikiEl = targetEl?.closest?.("[data-wikilink]") as HTMLElement | null;
               if (wikiEl && onHoverWikilinkRef.current) {
                 const targetName = wikiEl.getAttribute("data-wikilink");
@@ -957,16 +1117,6 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
             },
             mouseout: (event) => {
               const targetEl = event.target as HTMLElement | null;
-              const openWikiEl = targetEl?.closest?.("[data-open-wikilink]") as HTMLElement | null;
-              if (openWikiEl) {
-                const targetName = openWikiEl.getAttribute("data-open-wikilink");
-                if (targetName) {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  onFollowLinkRef.current(targetName);
-                  return true;
-                }
-              }
               const wikiEl = targetEl?.closest?.("[data-wikilink]") as HTMLElement | null;
               if (wikiEl && onLeaveWikilinkRef.current) {
                 const related = event.relatedTarget as HTMLElement | null;
@@ -1016,8 +1166,11 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
               }
               return false;
             },
-            dragleave: () => {
-              setIsDragOver(false);
+            dragleave: (event) => {
+              const related = event.relatedTarget as Node | null;
+              if (!related || !containerRef.current?.contains(related)) {
+                setIsDragOver(false);
+              }
               return false;
             },
             drop: (event, view) => {
@@ -1053,19 +1206,76 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
             },
           }),
           EditorView.updateListener.of((update) => {
-            if (update.docChanged) {
-              const nextDoc = update.state.doc.toString();
-              lastEmittedContentRef.current = nextDoc;
-              onChangeRef.current(nextDoc);
+            const isExternalSync = update.transactions.every((tr) =>
+              tr.annotation(externalSyncAnnotation)
+            );
+            if (update.docChanged && !isExternalSync) {
+              hasUnemittedDocRef.current = true;
+              if (pendingContentEmitRef.current !== null) {
+                window.clearTimeout(pendingContentEmitRef.current);
+              }
+              pendingContentEmitRef.current = window.setTimeout(() => {
+                pendingContentEmitRef.current = null;
+                const currentView = viewRef.current;
+                if (!currentView || !hasUnemittedDocRef.current) return;
+                hasUnemittedDocRef.current = false;
+                const nextDoc = currentView.state.doc.toString();
+                lastEmittedContentRef.current = nextDoc;
+                onChangeRef.current(nextDoc);
+              }, 90);
+
+              if (canonicalFoldedLinesRef.current.length > 0) {
+                const mapped = mapFoldedLinesAcrossChanges(
+                  canonicalFoldedLinesRef.current,
+                  update.startState.doc,
+                  update.changes,
+                  update.state.doc
+                );
+                if (!arraysEqual(mapped, canonicalFoldedLinesRef.current)) {
+                  canonicalFoldedLinesRef.current = mapped;
+                  onFoldedLinesChangeRef.current(mapped);
+                }
+              }
             }
-            if (
-              !restoringFoldsRef.current &&
-              update.transactions.some((tr) =>
-                tr.effects.some((e) => e.is(foldEffect) || e.is(unfoldEffect))
-              )
-            ) {
-              onFoldedLinesChangeRef.current(getFoldedHeadingLines(update.state));
+
+            if (!restoringFoldsRef.current) {
+              let sawFold = false;
+              let sawUnfold = false;
+              const nextSet = new Set(canonicalFoldedLinesRef.current);
+              for (const tr of update.transactions) {
+                for (const e of tr.effects) {
+                  if (e.is(foldEffect)) {
+                    sawFold = true;
+                    const ln = update.state.doc.lineAt(
+                      Math.min(e.value.from, update.state.doc.length)
+                    ).number;
+                    nextSet.add(ln);
+                  } else if (e.is(unfoldEffect)) {
+                    sawUnfold = true;
+                    const ln = update.state.doc.lineAt(
+                      Math.min(e.value.from, update.state.doc.length)
+                    ).number;
+                    nextSet.delete(ln);
+                  }
+                }
+              }
+              if (sawFold || sawUnfold) {
+                const nextLines = Array.from(nextSet).sort((a, b) => a - b);
+                canonicalFoldedLinesRef.current = nextLines;
+                onFoldedLinesChangeRef.current(nextLines);
+                // If a parent heading was unfolded, re-apply any nested child folds still in canonical state
+                if (sawUnfold && nextLines.length > 0) {
+                  const targetView = update.view;
+                  queueMicrotask(() => {
+                    if (viewRef.current !== targetView) return;
+                    restoringFoldsRef.current = true;
+                    reconcileFoldedLines(targetView, canonicalFoldedLinesRef.current);
+                    restoringFoldsRef.current = false;
+                  });
+                }
+              }
             }
+
             if (update.selectionSet || update.docChanged) {
               scheduleToolbarMeasure(update.view);
             }
@@ -1079,6 +1289,9 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
       });
       viewRef.current = view;
       lastEmittedContentRef.current = content;
+      lastPropContentRef.current = content;
+      hasUnemittedDocRef.current = false;
+      canonicalFoldedLinesRef.current = foldedLinesRef.current;
 
       const finishPointerSelection = () => {
         if (!isPointerSelectingRef.current) return;
@@ -1101,13 +1314,27 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
         }
       };
 
+      const onFocusOut = () => {
+        if (pendingContentEmitRef.current !== null) {
+          window.clearTimeout(pendingContentEmitRef.current);
+          pendingContentEmitRef.current = null;
+        }
+        if (hasUnemittedDocRef.current && viewRef.current === view) {
+          hasUnemittedDocRef.current = false;
+          const nextDoc = view.state.doc.toString();
+          lastEmittedContentRef.current = nextDoc;
+          onChangeRef.current(nextDoc);
+        }
+      };
+
       window.addEventListener("mouseup", finishPointerSelection);
       window.addEventListener("blur", finishPointerSelection);
       view.scrollDOM.addEventListener("scroll", onScroll, { passive: true });
+      view.dom.addEventListener("focusout", onFocusOut);
 
-      if (foldedLinesRef.current.length > 0) {
+      if (canonicalFoldedLinesRef.current.length > 0) {
         restoringFoldsRef.current = true;
-        applyFoldedHeadingLines(view, foldedLinesRef.current);
+        reconcileFoldedLines(view, canonicalFoldedLinesRef.current);
         restoringFoldsRef.current = false;
       }
       if (autoFocus) {
@@ -1115,10 +1342,21 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
       }
 
       return () => {
+        if (pendingContentEmitRef.current !== null) {
+          window.clearTimeout(pendingContentEmitRef.current);
+          pendingContentEmitRef.current = null;
+        }
+        if (hasUnemittedDocRef.current) {
+          hasUnemittedDocRef.current = false;
+          const nextDoc = view.state.doc.toString();
+          lastEmittedContentRef.current = nextDoc;
+          onChangeRef.current(nextDoc);
+        }
         isPointerSelectingRef.current = false;
         window.removeEventListener("mouseup", finishPointerSelection);
         window.removeEventListener("blur", finishPointerSelection);
         view.scrollDOM.removeEventListener("scroll", onScroll);
+        view.dom.removeEventListener("focusout", onFocusOut);
         view.destroy();
         viewRef.current = null;
       };
@@ -1127,25 +1365,50 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
 
     // Sync external content changes (e.g., Split View same-note sync, template insert, reload)
     useEffect(() => {
+      const prevProp = lastPropContentRef.current;
+      lastPropContentRef.current = content;
       if (content === lastEmittedContentRef.current) return;
+      if (hasUnemittedDocRef.current && content === prevProp) return;
       const view = viewRef.current;
       if (!view) return;
       const cur = view.state.doc.toString();
       if (cur !== content) {
+        if (pendingContentEmitRef.current !== null) {
+          window.clearTimeout(pendingContentEmitRef.current);
+          pendingContentEmitRef.current = null;
+        }
+        hasUnemittedDocRef.current = false;
         lastEmittedContentRef.current = content;
         const prevHead = Math.min(view.state.selection.main.head, content.length);
         view.dispatch({
           changes: { from: 0, to: cur.length, insert: content },
           selection: { anchor: prevHead },
+          annotations: [externalSyncAnnotation.of(true), Transaction.addToHistory.of(false)],
         });
+        if (canonicalFoldedLinesRef.current.length > 0) {
+          restoringFoldsRef.current = true;
+          reconcileFoldedLines(view, canonicalFoldedLinesRef.current);
+          restoringFoldsRef.current = false;
+        }
       }
     }, [content]);
+
+    // Sync external fold changes (e.g., state.json hydration, Split View sync, Preview -> Live)
+    useEffect(() => {
+      if (arraysEqual(foldedLines, canonicalFoldedLinesRef.current)) return;
+      canonicalFoldedLinesRef.current = foldedLines;
+      const view = viewRef.current;
+      if (!view) return;
+      restoringFoldsRef.current = true;
+      reconcileFoldedLines(view, foldedLines);
+      restoringFoldsRef.current = false;
+    }, [foldedLines]);
 
     useEffect(() => {
       const view = viewRef.current;
       if (!view) return;
       let active = true;
-      void loadKeymapModeExtension(editorKeymap).then((ext) => {
+      void loadKeymapModeExtension(editorKeymap, onVimModeChange).then((ext) => {
         if (!active || viewRef.current !== view) return;
         view.dispatch({
           effects: keymapModeCompartment.current.reconfigure(ext),
@@ -1154,7 +1417,7 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
       return () => {
         active = false;
       };
-    }, [editorKeymap, notePath]);
+    }, [editorKeymap, notePath, onVimModeChange]);
 
     useEffect(() => {
       const view = viewRef.current;
@@ -1239,6 +1502,7 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
                 key={act.id}
                 className={toolbarFocused && toolbarIdx === idx ? "kb-active" : ""}
                 title={act.title}
+                data-shortcut={formatShortcut(editorShortcuts[act.shortcutId]) || undefined}
                 onMouseEnter={() => {
                   if (toolbarFocused) setToolbarIdx(idx);
                 }}

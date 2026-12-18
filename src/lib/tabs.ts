@@ -189,3 +189,41 @@ export function isPathAffectedByDelete(
 ): boolean {
   return path === deletedPath || (isDir && path.startsWith(`${deletedPath}/`));
 }
+
+/**
+ * Resolves a tab path from a 1-9 digit shortcut (Cmd+1 .. Cmd+9).
+ * Digits 1..8 select tabs 1..8; digit 9 selects the last open tab.
+ */
+export function getTabPathByNumber(openTabs: string[], digit: number): string | null {
+  if (openTabs.length === 0 || digit < 1 || digit > 9) return null;
+  if (digit === 9) {
+    return openTabs[openTabs.length - 1] ?? null;
+  }
+  return openTabs[digit - 1] ?? null;
+}
+
+/**
+ * Resolves the next (+1) or previous (-1) tab path, wrapping around.
+ */
+export function getAdjacentTabPath(
+  openTabs: string[],
+  activePath: string | null,
+  delta: 1 | -1
+): string | null {
+  if (openTabs.length === 0) return null;
+  if (openTabs.length === 1) return openTabs[0];
+  const currentIdx = activePath ? openTabs.indexOf(activePath) : -1;
+  if (currentIdx === -1) return openTabs[0];
+  const nextIdx = (currentIdx + delta + openTabs.length) % openTabs.length;
+  return openTabs[nextIdx] ?? null;
+}
+
+/**
+ * Returns the Cmd+1..9 shortcut badge for a tab at the given index, or "" if none applies.
+ */
+export function getTabNumberShortcut(index: number, totalTabs: number): string {
+  if (index < 0 || index >= totalTabs) return "";
+  if (index < 8) return `⌘${index + 1}`;
+  if (index === totalTabs - 1) return "⌘9";
+  return "";
+}

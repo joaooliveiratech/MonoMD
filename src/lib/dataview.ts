@@ -81,6 +81,13 @@ export function parseQueryBlock(source: string): DataviewQuery {
         query.filters.push({ field: key, op: "lt", values: [val.slice(1).trim()] });
       } else if (val.startsWith(">")) {
         query.filters.push({ field: key, op: "gt", values: [val.slice(1).trim()] });
+      } else if (val.startsWith("~")) {
+        const vals = val
+          .slice(1)
+          .split("|")
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean);
+        query.filters.push({ field: key, op: "contains", values: vals });
       } else if (val.startsWith("!")) {
         const vals = val
           .slice(1)
@@ -111,6 +118,17 @@ export function getNoteFieldValue(note: NoteMeta, field: string): string {
   return vals && vals.length > 0 ? vals.join(", ") : "";
 }
 
+function compareOrderedValues(actual: string, expected: string): number {
+  const numA = Number(actual);
+  const numB = Number(expected);
+  if (actual !== "" && expected !== "" && Number.isFinite(numA) && Number.isFinite(numB)) {
+    return numA - numB;
+  }
+  const lowA = actual.toLowerCase();
+  const lowB = expected.toLowerCase();
+  return lowA < lowB ? -1 : lowA > lowB ? 1 : 0;
+}
+
 function matchesFilter(note: NoteMeta, filter: DataviewFilter): boolean {
   const rawVals = (note.frontmatter?.[filter.field] || []).map((v) => v.trim().toLowerCase());
   const first = rawVals[0] || "";
@@ -118,24 +136,20 @@ function matchesFilter(note: NoteMeta, filter: DataviewFilter): boolean {
   switch (filter.op) {
     case "eq":
       if (rawVals.length === 0) return false;
-      return filter.values.some((target) =>
-        rawVals.some((rv) => rv === target || rv.includes(target))
-      );
+      return filter.values.some((target) => rawVals.some((rv) => rv === target));
     case "neq":
       if (rawVals.length === 0) return true;
-      return !filter.values.some((target) =>
-        rawVals.some((rv) => rv === target || rv.includes(target))
-      );
+      return !filter.values.some((target) => rawVals.some((rv) => rv === target));
     case "contains":
       return filter.values.some((target) => rawVals.some((rv) => rv.includes(target)));
     case "lte":
-      return Boolean(first) && first <= filter.values[0].toLowerCase();
+      return Boolean(first) && compareOrderedValues(first, filter.values[0]) <= 0;
     case "gte":
-      return Boolean(first) && first >= filter.values[0].toLowerCase();
+      return Boolean(first) && compareOrderedValues(first, filter.values[0]) >= 0;
     case "lt":
-      return Boolean(first) && first < filter.values[0].toLowerCase();
+      return Boolean(first) && compareOrderedValues(first, filter.values[0]) < 0;
     case "gt":
-      return Boolean(first) && first > filter.values[0].toLowerCase();
+      return Boolean(first) && compareOrderedValues(first, filter.values[0]) > 0;
     default:
       return true;
   }

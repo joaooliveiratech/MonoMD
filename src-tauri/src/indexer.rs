@@ -9,6 +9,10 @@ use walkdir::WalkDir;
 
 static WIKILINK_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\[\[([^\]\|#\n]+)(?:#([^\]\|\n]+))?(?:\|([^\]\n]+))?\]\]").unwrap());
+static MD_LINK_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\[[^\]\n]+\]\([^\)\n]+\)").unwrap());
+static BARE_URL_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"https?://[^\s<>\[\]()\x22'`]+").unwrap());
 static TAG_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?:^|[\s(])#([A-Za-zÀ-ÿ0-9][A-Za-zÀ-ÿ0-9_\-/]*)").unwrap());
 static HEADING_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(#{1,6})\s+(.+?)\s*$").unwrap());
@@ -16,6 +20,9 @@ static TASK_LINE_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^\s*[-*+]\s+\[([ xX])\]\s+(.+)$").unwrap());
 static DUE_DATE_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?:📅|due:|@due\()\s*(\d{4}-\d{2}-\d{2})").unwrap());
+static ASSET_REF_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"(?i)([^\[\]()\r\n"'<>|]+\.(?:png|jpe?g|gif|webp|svg|avif|bmp|ico))"#).unwrap()
+});
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NoteMeta {
@@ -27,6 +34,8 @@ pub struct NoteMeta {
     pub word_count: usize,
     #[serde(default)]
     pub frontmatter: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub headings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -429,6 +438,7 @@ pub struct CachedNoteEntry {
     pub raw_links: Vec<(String, usize, String)>,
     pub content: String,
     pub content_lower: String,
+    pub referenced_assets: HashSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -437,6 +447,30 @@ pub struct VaultCache {
     pub notes_by_path: HashMap<String, CachedNoteEntry>,
     pub assets: HashMap<String, String>,
     pub index: VaultIndex,
+}
+
+fn extract_referenced_assets(content_lower: &str) -> HashSet<String> {
+    let mut refs = HashSet::new();
+    for caps in ASSET_REF_RE.captures_iter(content_lower) {
+        if let Some(m) = caps.get(1) {
+            let raw = m
+                .as_str()
+                .trim()
+                .trim_start_matches("./")
+                .trim_start_matches('/')
+                .replace('\\', "/");
+            if raw.is_empty() {
+                continue;
+            }
+            let decoded = raw.replace("%20", " ");
+            if let Some(fname) = Path::new(&decoded).file_name().and_then(|s| s.to_str()) {
+                refs.insert(fname.to_string());
+            }
+            refs.insert(decoded);
+            refs.insert(raw);
+        }
+    }
+    refs
 }
 
 fn parse_cached_note_entry(rel_path: &str, content: String) -> CachedNoteEntry {
@@ -459,6 +493,11 @@ fn parse_cached_note_entry(rel_path: &str, content: String) -> CachedNoteEntry {
 
     let word_count = content.split_whitespace().count();
     let content_lower = content.to_lowercase();
+    let referenced_assets = extract_referenced_assets(&content_lower);
+    let headings = parse_headings(&content)
+        .into_iter()
+        .map(|h| h.text)
+        .collect();
 
     CachedNoteEntry {
         meta: NoteMeta {
@@ -469,10 +508,12 @@ fn parse_cached_note_entry(rel_path: &str, content: String) -> CachedNoteEntry {
             tags,
             word_count,
             frontmatter,
+            headings,
         },
         raw_links: links,
         content,
         content_lower,
+        referenced_assets,
     }
 }
 
@@ -505,9 +546,9 @@ fn assemble_vault_index(
         raw_links.push((rel_path.clone(), name.clone(), entry.raw_links.clone()));
     }
 
-    notes.sort_by_key(|a| a.path.to_lowercase());
+    notes.sort_by_cached_key(|a| a.path.to_lowercase());
     for paths in tags_map.values_mut() {
-        paths.sort_by_key(|p| p.to_lowercase());
+        paths.sort_by_cached_key(|p| p.to_lowercase());
     }
 
     let mut backlinks: HashMap<String, Vec<BacklinkItem>> = HashMap::new();
@@ -856,7 +897,8 @@ impl VaultCache {
                     idx += 1;
                     continue;
                 }
-                if let Some(caps) = TASK_LINE_RE.captures(line) {
+                if line.contains('[') {
+                    if let Some(caps) = TASK_LINE_RE.captures(line) {
                     let done = caps.get(1).map(|m| m.as_str() != " ").unwrap_or(false);
                     let raw_text = caps.get(2).map(|m| m.as_str().trim()).unwrap_or("");
                     let mut task_tags: Vec<String> = Vec::new();
@@ -888,6 +930,7 @@ impl VaultCache {
                         tags: task_tags,
                         due_date,
                     });
+                    }
                 }
                 idx += 1;
             }
@@ -1069,7 +1112,347 @@ impl VaultCache {
         })
     }
 
-    /// Lists image/attachment files in the vault not referenced by any Markdown note.
+    /// Renames `#old_tag` (and nested `#old_tag/...` subtags) across both YAML frontmatter
+    /// and Markdown body across the vault, skipping fenced code blocks and inline code spans.
+    pub fn rename_tag_in_vault(
+        &mut self,
+        old_tag: &str,
+        new_tag: &str,
+    ) -> Result<ReplaceResult, String> {
+        let clean_old = old_tag.trim().trim_start_matches('#').trim_matches('/');
+        let clean_new = new_tag.trim().trim_start_matches('#').trim_matches('/');
+        if clean_old.is_empty() || clean_new.is_empty() {
+            return Err("Tag name cannot be empty".to_string());
+        }
+        let valid_tag = |s: &str| {
+            s.chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/'))
+        };
+        if !valid_tag(clean_old) || !valid_tag(clean_new) {
+            return Err("Invalid tag characters".to_string());
+        }
+        if clean_old.eq_ignore_ascii_case(clean_new) && clean_old == clean_new {
+            return Ok(ReplaceResult {
+                files_updated: 0,
+                replacements: 0,
+                updated_paths: Vec::new(),
+            });
+        }
+
+        let old_lower = clean_old.to_lowercase();
+        let old_prefix_lower = format!("{}/", old_lower);
+        let escaped_old = regex::escape(clean_old);
+        // Matches #old_tag or #old_tag/... preceded by start-of-segment, whitespace, or '('
+        let body_re = Regex::new(&format!(
+            r"(?i)(^|[\s(])#({})((?:/[A-Za-zÀ-ÿ0-9_\-/]*)?)(?:$|[^A-Za-zÀ-ÿ0-9_\-/])",
+            escaped_old
+        ))
+        .map_err(|e| e.to_string())?;
+
+        // Simpler, non-consuming boundary replacement on non-code slices
+        let body_tag_re = Regex::new(&format!(
+            r"(?i)(^|[\s(])#({})(/[A-Za-zÀ-ÿ0-9_\-/]*)?",
+            escaped_old
+        ))
+        .map_err(|e| e.to_string())?;
+        let _ = body_re;
+
+        let target_paths: Vec<String> = self
+            .index
+            .notes
+            .iter()
+            .filter(|note| {
+                note.tags
+                    .iter()
+                    .any(|t| t == &old_lower || t.starts_with(&old_prefix_lower))
+            })
+            .map(|n| n.path.clone())
+            .collect();
+
+        let mut files_updated = 0usize;
+        let mut replacements = 0usize;
+        let mut updated_paths = Vec::new();
+        let mut refreshed_entries: Vec<(String, String)> = Vec::new();
+
+        for rel_path in target_paths {
+            let Some(entry) = self.notes_by_path.get(&rel_path) else {
+                continue;
+            };
+            let segments: Vec<&str> = entry.content.split_inclusive('\n').collect();
+            let plain_lines: Vec<&str> = segments
+                .iter()
+                .map(|s| s.trim_end_matches(&['\r', '\n'][..]))
+                .collect();
+            let fm_end = find_frontmatter_end(&plain_lines);
+
+            let mut out = String::with_capacity(entry.content.len());
+            let mut file_hits = 0usize;
+            let mut fence: Option<(char, usize)> = None;
+            let mut in_fm_tags_list = false;
+
+            for (idx, seg) in segments.iter().enumerate() {
+                let (line, ending) = if let Some(s) = seg.strip_suffix("\r\n") {
+                    (s, "\r\n")
+                } else if let Some(s) = seg.strip_suffix('\n') {
+                    (s, "\n")
+                } else {
+                    (*seg, "")
+                };
+
+                // 1. YAML Frontmatter tags
+                if let Some(end) = fm_end {
+                    if idx <= end {
+                        if idx > 0 && idx < end {
+                            let trimmed = line.trim();
+                            let lower_trimmed = trimmed.to_lowercase();
+                            if lower_trimmed.starts_with("tags:") {
+                                let colon = line.find(':').unwrap();
+                                let prefix = &line[..=colon];
+                                let rest = &line[colon + 1..];
+                                if rest.trim().is_empty() {
+                                    in_fm_tags_list = true;
+                                    out.push_str(line);
+                                    out.push_str(ending);
+                                } else {
+                                    in_fm_tags_list = false;
+                                    let is_bracket =
+                                        rest.trim().starts_with('[') && rest.trim().ends_with(']');
+                                    let inner = rest
+                                        .trim()
+                                        .trim_start_matches('[')
+                                        .trim_end_matches(']');
+                                    let parts: Vec<String> = inner
+                                        .split(',')
+                                        .map(|raw| {
+                                            let t = raw.trim();
+                                            let quote = if t.starts_with('"') && t.ends_with('"') {
+                                                "\""
+                                            } else if t.starts_with('\'') && t.ends_with('\'') {
+                                                "'"
+                                            } else {
+                                                ""
+                                            };
+                                            let unquoted = t.trim_matches('"').trim_matches('\'');
+                                            let has_hash = unquoted.starts_with('#');
+                                            let bare = unquoted.trim_start_matches('#');
+                                            let bare_low = bare.to_lowercase();
+                                            if bare_low == old_lower {
+                                                file_hits += 1;
+                                                format!(
+                                                    "{}{}{}{}",
+                                                    quote,
+                                                    if has_hash { "#" } else { "" },
+                                                    clean_new,
+                                                    quote
+                                                )
+                                            } else if bare_low.starts_with(&old_prefix_lower) {
+                                                file_hits += 1;
+                                                let suffix = &bare[old_lower.len()..];
+                                                format!(
+                                                    "{}{}{}{}{}",
+                                                    quote,
+                                                    if has_hash { "#" } else { "" },
+                                                    clean_new,
+                                                    suffix,
+                                                    quote
+                                                )
+                                            } else {
+                                                t.to_string()
+                                            }
+                                        })
+                                        .collect();
+                                    if is_bracket {
+                                        out.push_str(&format!("{} [{}]", prefix, parts.join(", ")));
+                                    } else {
+                                        out.push_str(&format!("{} {}", prefix, parts.join(", ")));
+                                    }
+                                    out.push_str(ending);
+                                }
+                                continue;
+                            } else if in_fm_tags_list {
+                                if let Some(dash_pos) = line.find('-') {
+                                    if line[..dash_pos].trim().is_empty() {
+                                        let before_val = &line[..=dash_pos];
+                                        let raw_val = line[dash_pos + 1..].trim();
+                                        let quote =
+                                            if raw_val.starts_with('"') && raw_val.ends_with('"') {
+                                                "\""
+                                            } else if raw_val.starts_with('\'')
+                                                && raw_val.ends_with('\'')
+                                            {
+                                                "'"
+                                            } else {
+                                                ""
+                                            };
+                                        let unquoted =
+                                            raw_val.trim_matches('"').trim_matches('\'');
+                                        let has_hash = unquoted.starts_with('#');
+                                        let bare = unquoted.trim_start_matches('#');
+                                        let bare_low = bare.to_lowercase();
+                                        if bare_low == old_lower {
+                                            file_hits += 1;
+                                            out.push_str(&format!(
+                                                "{} {}{}{}{}",
+                                                before_val,
+                                                quote,
+                                                if has_hash { "#" } else { "" },
+                                                clean_new,
+                                                quote
+                                            ));
+                                            out.push_str(ending);
+                                            continue;
+                                        } else if bare_low.starts_with(&old_prefix_lower) {
+                                            file_hits += 1;
+                                            let suffix = &bare[old_lower.len()..];
+                                            out.push_str(&format!(
+                                                "{} {}{}{}{}{}",
+                                                before_val,
+                                                quote,
+                                                if has_hash { "#" } else { "" },
+                                                clean_new,
+                                                suffix,
+                                                quote
+                                            ));
+                                            out.push_str(ending);
+                                            continue;
+                                        }
+                                    }
+                                } else if trimmed.contains(':') {
+                                    in_fm_tags_list = false;
+                                }
+                            }
+                        }
+                        out.push_str(line);
+                        out.push_str(ending);
+                        continue;
+                    }
+                }
+
+                // 2. Skip fenced code blocks
+                let trimmed = line.trim_start();
+                if let Some((fc, flen)) = fence {
+                    out.push_str(line);
+                    out.push_str(ending);
+                    if is_fence_close(trimmed, fc, flen) {
+                        fence = None;
+                    }
+                    continue;
+                }
+                if let Some(opened) = detect_fence_open(trimmed) {
+                    fence = Some(opened);
+                    out.push_str(line);
+                    out.push_str(ending);
+                    continue;
+                }
+
+                if !line.contains('#') {
+                    out.push_str(line);
+                    out.push_str(ending);
+                    continue;
+                }
+
+                // 3. Replace inline #tags outside inline code spans
+                let replace_plain = |slice: &str, hits: &mut usize| -> String {
+                    let mut res = String::with_capacity(slice.len());
+                    let mut last = 0usize;
+                    for caps in body_tag_re.captures_iter(slice) {
+                        let m = caps.get(0).unwrap();
+                        let end = m.end();
+                        // Ensure we aren't matching a prefix of a longer tag segment (e.g. #dev vs #devops)
+                        let next_char = slice[end..].chars().next();
+                        let is_boundary = next_char
+                            .map(|c| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '/')))
+                            .unwrap_or(true);
+                        if !is_boundary {
+                            continue;
+                        }
+                        res.push_str(&slice[last..m.start()]);
+                        let pre = caps.get(1).map(|g| g.as_str()).unwrap_or("");
+                        let sub = caps.get(3).map(|g| g.as_str()).unwrap_or("");
+                        res.push_str(pre);
+                        res.push('#');
+                        res.push_str(clean_new);
+                        res.push_str(sub);
+                        *hits += 1;
+                        last = end;
+                    }
+                    res.push_str(&slice[last..]);
+                    res
+                };
+
+                let bytes = line.as_bytes();
+                let mut i = 0usize;
+                let mut text_start = 0usize;
+                while i < bytes.len() {
+                    if bytes[i] == b'`' {
+                        let mut tick_count = 0usize;
+                        while i + tick_count < bytes.len() && bytes[i + tick_count] == b'`' {
+                            tick_count += 1;
+                        }
+                        let mut j = i + tick_count;
+                        let mut found_close = None;
+                        while j < bytes.len() {
+                            if bytes[j] == b'`' {
+                                let mut close_count = 0usize;
+                                while j + close_count < bytes.len()
+                                    && bytes[j + close_count] == b'`'
+                                {
+                                    close_count += 1;
+                                }
+                                if close_count == tick_count {
+                                    found_close = Some(j + close_count);
+                                    break;
+                                }
+                                j += close_count;
+                            } else {
+                                j += 1;
+                            }
+                        }
+                        if let Some(code_end) = found_close {
+                            out.push_str(&replace_plain(&line[text_start..i], &mut file_hits));
+                            out.push_str(&line[i..code_end]);
+                            i = code_end;
+                            text_start = code_end;
+                            continue;
+                        }
+                        i += tick_count;
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push_str(&replace_plain(&line[text_start..], &mut file_hits));
+                out.push_str(ending);
+            }
+
+            if file_hits > 0 && out != entry.content {
+                let full = crate::vault::safe_resolve(&self.vault_root, &rel_path)?;
+                crate::vault::write_atomic(&full, &out)
+                    .map_err(|e| format!("Failed to update {}: {}", rel_path, e))?;
+                files_updated += 1;
+                replacements += file_hits;
+                updated_paths.push(rel_path.clone());
+                refreshed_entries.push((rel_path, out));
+            }
+        }
+
+        if !refreshed_entries.is_empty() {
+            for (rel_path, new_content) in refreshed_entries {
+                self.notes_by_path.insert(
+                    rel_path.clone(),
+                    parse_cached_note_entry(&rel_path, new_content),
+                );
+            }
+            self.index = assemble_vault_index(&self.notes_by_path, &self.assets);
+        }
+
+        Ok(ReplaceResult {
+            files_updated,
+            replacements,
+            updated_paths,
+        })
+    }
+
+    /// Lists image/attachment files in the vault not referenced by any Markdown note in O(Notes + Assets).
     pub fn find_orphan_attachments(&self) -> Vec<OrphanAttachment> {
         // Deduplicate canonical rel_paths from self.assets
         let mut unique_assets: Vec<String> = self
@@ -1079,40 +1462,48 @@ impl VaultCache {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        unique_assets.sort_by_key(|p| p.to_lowercase());
+        if unique_assets.is_empty() {
+            return Vec::new();
+        }
+        unique_assets.sort_by_cached_key(|p| p.to_lowercase());
 
-        let mut orphans = Vec::new();
-        for rel_path in unique_assets {
-            let file_name = Path::new(&rel_path)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&rel_path)
-                .to_string();
-            let rel_lower = rel_path.to_lowercase();
-            let name_lower = file_name.to_lowercase();
-            let encoded_name = name_lower.replace(' ', "%20");
+        let mut all_refs: HashSet<&str> = HashSet::new();
+        for entry in self.notes_by_path.values() {
+            for r in &entry.referenced_assets {
+                all_refs.insert(r.as_str());
+            }
+        }
 
-            let is_referenced = self.notes_by_path.values().any(|entry| {
-                entry.content_lower.contains(&name_lower)
-                    || entry.content_lower.contains(&rel_lower)
-                    || entry.content_lower.contains(&encoded_name)
-            });
-
-            if !is_referenced {
+        unique_assets
+            .into_iter()
+            .filter_map(|rel_path| {
+                let file_name = Path::new(&rel_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&rel_path)
+                    .to_string();
+                let rel_lower = rel_path.to_lowercase();
+                let name_lower = file_name.to_lowercase();
+                let encoded_name = name_lower.replace(' ', "%20");
+                if all_refs.contains(name_lower.as_str())
+                    || all_refs.contains(rel_lower.as_str())
+                    || all_refs.contains(encoded_name.as_str())
+                {
+                    return None;
+                }
                 let size_bytes = self
                     .vault_root
                     .join(&rel_path)
                     .metadata()
                     .map(|m| m.len())
                     .unwrap_or(0);
-                orphans.push(OrphanAttachment {
+                Some(OrphanAttachment {
                     rel_path,
                     file_name,
                     size_bytes,
-                });
-            }
-        }
-        orphans
+                })
+            })
+            .collect()
     }
 }
 
@@ -1132,12 +1523,15 @@ pub fn toggle_task_in_file(
         return Err("Line number out of range".to_string());
     }
     let line = &lines[line_no - 1];
-    let updated_line = if let Some(pos) = line.find("[ ]") {
-        format!("{}[x]{}", &line[..pos], &line[pos + 3..])
-    } else if let Some(pos) = line.find("[x]") {
-        format!("{}[ ]{}", &line[..pos], &line[pos + 3..])
-    } else if let Some(pos) = line.find("[X]") {
-        format!("{}[ ]{}", &line[..pos], &line[pos + 3..])
+    let updated_line = if let Some(caps) = TASK_LINE_RE.captures(line) {
+        let state_match = caps.get(1).unwrap();
+        let replacement = if state_match.as_str() == " " { "x" } else { " " };
+        format!(
+            "{}{}{}",
+            &line[..state_match.start()],
+            replacement,
+            &line[state_match.end()..]
+        )
     } else {
         return Err("No task checkbox found on target line".to_string());
     };
@@ -1175,14 +1569,23 @@ fn masked_unlinked_ranges(line: &str) -> Vec<(usize, usize)> {
             i += 1;
         }
     }
-    // Block existing [[...]] wikilinks and markdown links [..](..)
+    // Block existing [[...]] wikilinks, markdown links [..](..), and bare URLs
     for m in WIKILINK_RE.find_iter(line) {
+        blocked.push((m.start(), m.end()));
+    }
+    for m in MD_LINK_RE.find_iter(line) {
+        blocked.push((m.start(), m.end()));
+    }
+    for m in BARE_URL_RE.find_iter(line) {
         blocked.push((m.start(), m.end()));
     }
     blocked
 }
 
 fn find_first_unlinked_in_line(line: &str, term_re: &Regex) -> Option<String> {
+    if !term_re.is_match(line) {
+        return None;
+    }
     let blocked = masked_unlinked_ranges(line);
     for m in term_re.find_iter(line) {
         let start = m.start();
@@ -1282,25 +1685,144 @@ pub fn build_vault_index(vault_root: &Path) -> VaultIndex {
     VaultCache::build(vault_root).index
 }
 
-/// Updates `[[OldName]]`, `[[OldName#Heading]]`, `[[OldName|Alias]]`, and `[[old/path]]`
-/// references across all `.md` files in the vault after a note is renamed.
+/// Replaces wikilinks outside fenced code blocks and inline code spans while preserving line endings.
+fn replace_wikilinks_outside_code<F>(content: &str, mut replacer: F) -> (String, bool)
+where
+    F: FnMut(&regex::Captures) -> Option<String>,
+{
+    let mut out = String::with_capacity(content.len());
+    let mut changed = false;
+    let mut fence: Option<(char, usize)> = None;
+
+    for segment in content.split_inclusive('\n') {
+        let (line, ending) = if let Some(stripped) = segment.strip_suffix("\r\n") {
+            (stripped, "\r\n")
+        } else if let Some(stripped) = segment.strip_suffix('\n') {
+            (stripped, "\n")
+        } else {
+            (segment, "")
+        };
+        let trimmed = line.trim_start();
+        if let Some((fc, flen)) = fence {
+            out.push_str(line);
+            out.push_str(ending);
+            if is_fence_close(trimmed, fc, flen) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(opened) = detect_fence_open(trimmed) {
+            fence = Some(opened);
+            out.push_str(line);
+            out.push_str(ending);
+            continue;
+        }
+
+        if !line.contains("[[") {
+            out.push_str(line);
+            out.push_str(ending);
+            continue;
+        }
+
+        // Split line into inline-code and non-code chunks
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        let mut text_start = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'`' {
+                let mut tick_count = 0usize;
+                while i + tick_count < bytes.len() && bytes[i + tick_count] == b'`' {
+                    tick_count += 1;
+                }
+                // Find matching closing backtick run of exact length
+                let mut j = i + tick_count;
+                let mut found_close = None;
+                while j < bytes.len() {
+                    if bytes[j] == b'`' {
+                        let mut close_count = 0usize;
+                        while j + close_count < bytes.len() && bytes[j + close_count] == b'`' {
+                            close_count += 1;
+                        }
+                        if close_count == tick_count {
+                            found_close = Some(j + close_count);
+                            break;
+                        }
+                        j += close_count;
+                    } else {
+                        j += 1;
+                    }
+                }
+                if let Some(code_end) = found_close {
+                    // Process non-code slice before this inline code span
+                    let plain = &line[text_start..i];
+                    let replaced = WIKILINK_RE.replace_all(plain, |caps: &regex::Captures| {
+                        if let Some(rep) = replacer(caps) {
+                            changed = true;
+                            rep
+                        } else {
+                            caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+                        }
+                    });
+                    out.push_str(replaced.as_ref());
+                    out.push_str(&line[i..code_end]);
+                    i = code_end;
+                    text_start = code_end;
+                    continue;
+                }
+                i += tick_count;
+            } else {
+                i += 1;
+            }
+        }
+        let tail = &line[text_start..];
+        let replaced = WIKILINK_RE.replace_all(tail, |caps: &regex::Captures| {
+            if let Some(rep) = replacer(caps) {
+                changed = true;
+                rep
+            } else {
+                caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+            }
+        });
+        out.push_str(replaced.as_ref());
+        out.push_str(ending);
+    }
+
+    (out, changed)
+}
+
+/// Updates `[[OldName]]`, `[[OldName#Heading]]`, `[[OldName|Alias]]`, `[[old/path]]`,
+/// and folder-qualified `[[OldFolder/Note]]` references across all `.md` files in the vault
+/// after a note or folder is renamed (skipping fenced code blocks and inline code spans).
 pub fn update_wikilinks_for_rename(
     vault_root: &Path,
     old_rel: &str,
     new_rel: &str,
 ) -> Result<usize, String> {
-    let old_name = note_name_from_rel_path(old_rel);
-    let new_name = note_name_from_rel_path(new_rel);
-    let old_key_name = normalize_note_key(&old_name);
-    let old_key_path = normalize_note_key(old_rel);
-    let new_key_name = normalize_note_key(&new_name);
-    let new_key_path = normalize_note_key(new_rel);
+    let clean_old = crate::vault::normalize_rel_path(old_rel);
+    let clean_new = crate::vault::normalize_rel_path(new_rel);
+    let is_folder_rename = !clean_old.ends_with(".md") && !clean_new.ends_with(".md");
 
-    if old_key_name == new_key_name && old_key_path == new_key_path {
+    let old_name = note_name_from_rel_path(&clean_old);
+    let new_name = note_name_from_rel_path(&clean_new);
+    let old_key_name = normalize_note_key(&old_name);
+    let old_key_path = normalize_note_key(&clean_old);
+    let new_key_name = normalize_note_key(&new_name);
+    let new_key_path = normalize_note_key(&clean_new);
+
+    if is_folder_rename {
+        if clean_old.trim_end_matches('/').to_lowercase()
+            == clean_new.trim_end_matches('/').to_lowercase()
+            && clean_old == clean_new
+        {
+            return Ok(0);
+        }
+    } else if old_key_name == new_key_name && old_key_path == new_key_path {
         return Ok(0);
     }
 
-    let new_path_no_ext = new_rel.trim_end_matches(".md");
+    let old_folder_prefix_lower = format!("{}/", clean_old.trim_end_matches('/').to_lowercase());
+    let new_folder_prefix = format!("{}/", clean_new.trim_end_matches('/'));
+    let new_path_no_ext = clean_new.trim_end_matches(".md");
     let mut updated_files = 0usize;
 
     for entry in WalkDir::new(vault_root)
@@ -1326,20 +1848,28 @@ pub fn update_wikilinks_for_rename(
             continue;
         }
 
-        let mut changed = false;
-        let replaced = WIKILINK_RE.replace_all(&content, |caps: &regex::Captures| {
-            let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+        let (replaced, changed) = replace_wikilinks_outside_code(&content, |caps| {
             let target = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            let target_key = normalize_note_key(target);
-            let replacement_target = if target_key == old_key_path && target.contains('/') {
-                new_path_no_ext
-            } else if target_key == old_key_name || target_key == old_key_path {
-                &new_name
+            let replacement_target: String = if is_folder_rename {
+                let normalized_target = target.trim().replace('\\', "/");
+                let target_lower = normalized_target.to_lowercase();
+                if target_lower.starts_with(&old_folder_prefix_lower) {
+                    let rest = &normalized_target[old_folder_prefix_lower.len()..];
+                    format!("{}{}", new_folder_prefix, rest)
+                } else {
+                    return None;
+                }
             } else {
-                return full.to_string();
+                let target_key = normalize_note_key(target);
+                if target_key == old_key_path && target.contains('/') {
+                    new_path_no_ext.to_string()
+                } else if target_key == old_key_name || target_key == old_key_path {
+                    new_name.clone()
+                } else {
+                    return None;
+                }
             };
 
-            changed = true;
             let heading = caps
                 .get(2)
                 .map(|m| format!("#{}", m.as_str()))
@@ -1348,11 +1878,11 @@ pub fn update_wikilinks_for_rename(
                 .get(3)
                 .map(|m| format!("|{}", m.as_str()))
                 .unwrap_or_default();
-            format!("[[{}{}{}]]", replacement_target, heading, alias)
+            Some(format!("[[{}{}{}]]", replacement_target, heading, alias))
         });
 
         if changed {
-            crate::vault::write_atomic(path, replaced.as_ref())
+            crate::vault::write_atomic(path, &replaced)
                 .map_err(|e| format!("Failed to update links in {}: {}", path.display(), e))?;
             updated_files += 1;
         }
@@ -1729,6 +2259,53 @@ tags:
         let orphans = cache.find_orphan_attachments();
         assert_eq!(orphans.len(), 1);
         assert_eq!(orphans[0].rel_path, "assets/orphan.webp");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_preserves_code_blocks_and_updates_folder_links() {
+        let dir = std::env::temp_dir().join("monomd_test_rename_code_hygiene");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("NewFolder")).unwrap();
+        fs::write(
+            dir.join("Index.md"),
+            "See [[OldNote]] and [[OldFolder/Sub]] and inline `[[OldNote]]`.\n```md\n[[OldNote]]\n[[OldFolder/Sub]]\n```\n",
+        )
+        .unwrap();
+
+        let updated_note = update_wikilinks_for_rename(&dir, "OldNote.md", "RenamedNote.md").unwrap();
+        assert_eq!(updated_note, 1);
+        let updated_folder = update_wikilinks_for_rename(&dir, "OldFolder", "NewFolder").unwrap();
+        assert_eq!(updated_folder, 1);
+
+        let content = fs::read_to_string(dir.join("Index.md")).unwrap();
+        assert!(content.contains("See [[RenamedNote]] and [[NewFolder/Sub]] and inline `[[OldNote]]`."));
+        assert!(content.contains("```md\n[[OldNote]]\n[[OldFolder/Sub]]\n```"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renames_tag_across_frontmatter_and_body_preserving_code() {
+        let dir = std::env::temp_dir().join("monomd_test_rename_tag");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("Note.md"),
+            "---\ntags: [work, work/rust, other]\n---\n\nText #work and #work/rust and #workshop and `#work`.\n```\n#work\n```\n",
+        )
+        .unwrap();
+
+        let mut cache = VaultCache::build(&dir);
+        let res = cache.rename_tag_in_vault("work", "eng").unwrap();
+        assert_eq!(res.files_updated, 1);
+        assert_eq!(res.replacements, 4);
+
+        let updated = fs::read_to_string(dir.join("Note.md")).unwrap();
+        assert!(updated.contains("tags: [eng, eng/rust, other]"));
+        assert!(updated.contains("Text #eng and #eng/rust and #workshop and `#work`."));
+        assert!(updated.contains("```\n#work\n```"));
 
         let _ = fs::remove_dir_all(&dir);
     }

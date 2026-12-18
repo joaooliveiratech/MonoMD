@@ -2,7 +2,10 @@ import { beforeEach, describe, expect, it } from "vitest";
 import {
   applyTemplateVariables,
   buildDailyNotePath,
+  buildMonthlyNotePath,
   buildPastedImageFilename,
+  buildWeeklyNotePath,
+  extractUnfinishedTasks,
   findTemplateNotes,
 } from "./templates";
 import type { NoteMeta } from "../types";
@@ -50,5 +53,33 @@ describe("templates & daily notes", () => {
     expect(buildPastedImageFilename("diagrama.webp", "image/webp", fixedDate)).toBe(
       "diagrama.webp"
     );
+  });
+
+  it("builds weekly and monthly periodic note paths", () => {
+    const fixedDate = new Date(2026, 11, 18, 12, 0, 0); // 2026-12-18 (ISO W51)
+    expect(buildWeeklyNotePath("Daily Notes", fixedDate)).toEqual({
+      relPath: "Daily Notes/2026-W51.md",
+      title: "2026-W51",
+    });
+    expect(buildMonthlyNotePath("Daily Notes", fixedDate)).toEqual({
+      relPath: "Daily Notes/2026-12.md",
+      title: "2026-12",
+    });
+  });
+
+  it("extracts unfinished tasks outside fenced code blocks for rollover", () => {
+    const md = [
+      "# 2026-12-17",
+      "- [x] Done task",
+      "- [ ] Ship v0.5.0",
+      "```md",
+      "- [ ] Ignored inside code block",
+      "```",
+      "  - [ ] Write release notes",
+    ].join("\n");
+    expect(extractUnfinishedTasks(md)).toEqual([
+      "- [ ] Ship v0.5.0",
+      "- [ ] Write release notes",
+    ]);
   });
 });

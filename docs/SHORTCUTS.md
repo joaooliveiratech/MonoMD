@@ -25,12 +25,20 @@ All workspace and editor shortcuts in MonoMD can be customized under **Settings 
 | Toggle Right Dock | `⌘⇧B` |
 | Cycle Focus Zone (Left → Editor → Right) | `⌘\` |
 | New Note | `⌘N` |
+| New Folder | `⌘⇧N` |
 | Rename Current Note (auto-updates wikilinks) | `⌘⇧R` |
+| Bookmark / Unbookmark Current Note | `⌘⇧M` |
+| Jump to Tab 1–8 / Last Tab (9) | `⌘1` – `⌘9` |
+| Next / Previous Tab | `⌘⇧]` / `⌘⇧[` (or `⌃Tab` / `⌃⇧Tab`) |
+| Pin / Unpin Active Tab | `⌘⌥P` |
 | Close Active Tab | `⌘W` |
 | Navigation History Back / Forward | `⌘[` / `⌘]` |
 | Toggle Editor Full Width | `⌘⌥W` |
+| Open Vault Tasks Aggregator | `⌘⇧A` |
+| Open Note Version History (Git) | `⌘⌥G` |
 | Git: Commit & Push | `⌘⇧G` |
 | Open Vault… | `⌘O` |
+| Keyboard Shortcuts Reference | `⌘/` |
 | Settings | `⌘,` |
 
 ### Command Palette Power Actions (`⌘K`)

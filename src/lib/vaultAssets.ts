@@ -28,7 +28,12 @@ export function resolveImageSrc(
   const trimmed = rawTarget.trim();
   if (!trimmed) return null;
 
-  if (/^https?:\/\//i.test(trimmed) || trimmed.startsWith("data:image/")) {
+  if (
+    /^https?:\/\//i.test(trimmed) ||
+    /^data:image\/(png|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon);base64,/i.test(
+      trimmed
+    )
+  ) {
     return trimmed;
   }
 

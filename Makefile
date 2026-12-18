@@ -1,12 +1,12 @@
 APP_NAME := MonoMD
 BUNDLE_ID := com.joaooliveira.monomd
 TAURI_APP := src-tauri/target/release/bundle/macos/$(APP_NAME).app
-CODESIGN_IDENTITY ?= $(shell security find-identity -v -p codesigning 2>/dev/null | grep "Apple Development" | head -n 1 | awk -F'"' '{print $$2}')
+CODESIGN_IDENTITY ?= $(shell security find-identity -v -p codesigning 2>/dev/null | grep -E "Developer ID Application|Apple Development" | head -n 1 | awk -F'"' '{print $$2}')
 ifeq ($(strip $(CODESIGN_IDENTITY)),)
 	CODESIGN_IDENTITY := -
 endif
 
-.PHONY: dev test build install uninstall
+.PHONY: dev test build install install-bundle uninstall
 
 dev:
 	npx tauri dev
@@ -18,7 +18,12 @@ test:
 build:
 	npx tauri build --bundles app
 
-install: build
+install: build install-bundle
+
+install-bundle:
+	@if [ "$(CODESIGN_IDENTITY)" = "-" ]; then \
+		echo "WARNING: No Apple Development / Developer ID signing identity found; falling back to ad-hoc signing (macOS TCC may re-prompt for folder permissions)."; \
+	fi
 	@echo "Installing $(APP_NAME).app cleanly to /Applications..."
 	-pkill -x "$(APP_NAME)" 2>/dev/null || true
 	rm -rf "/Applications/$(APP_NAME).app" "$(HOME)/Applications/$(APP_NAME).app"

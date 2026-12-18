@@ -1,5 +1,5 @@
 import { EditorSelection, type Extension } from "@codemirror/state";
-import { keymap } from "@codemirror/view";
+import { EditorView, keymap } from "@codemirror/view";
 import {
   cursorCharBackward,
   cursorCharForward,
@@ -17,6 +17,7 @@ import {
 } from "@codemirror/commands";
 
 export type EditorKeymapMode = "default" | "vim" | "emacs";
+export type VimModeLabel = "NORMAL" | "INSERT" | "VISUAL" | "V-LINE" | "V-BLOCK" | "REPLACE";
 
 const emacsKeymapExtension: Extension = keymap.of([
   { key: "Ctrl-a", run: cursorLineBoundaryBackward },
@@ -43,14 +44,49 @@ const emacsKeymapExtension: Extension = keymap.of([
 ]);
 
 export async function loadKeymapModeExtension(
-  mode: EditorKeymapMode
+  mode: EditorKeymapMode,
+  onVimModeChange?: (label: VimModeLabel | null) => void
 ): Promise<Extension> {
   if (mode === "emacs") {
+    onVimModeChange?.(null);
     return emacsKeymapExtension;
   }
   if (mode === "vim") {
-    const { vim } = await import("@replit/codemirror-vim");
-    return vim();
+    const { vim, getCM } = await import("@replit/codemirror-vim");
+    let lastLabel: VimModeLabel | null = null;
+    const detectMode = (view: EditorView) => {
+      if (!onVimModeChange) return;
+      const cm = getCM(view);
+      const vimState = cm?.state?.vim as
+        | {
+            insertMode?: boolean;
+            visualMode?: boolean;
+            visualLine?: boolean;
+            visualBlock?: boolean;
+            mode?: string;
+          }
+        | undefined;
+      let next: VimModeLabel = "NORMAL";
+      if (vimState) {
+        if (vimState.mode === "replace") next = "REPLACE";
+        else if (vimState.insertMode) next = "INSERT";
+        else if (vimState.visualBlock) next = "V-BLOCK";
+        else if (vimState.visualLine) next = "V-LINE";
+        else if (vimState.visualMode) next = "VISUAL";
+      }
+      if (next !== lastLabel) {
+        lastLabel = next;
+        onVimModeChange(next);
+      }
+    };
+    onVimModeChange?.("NORMAL");
+    return [
+      vim(),
+      EditorView.updateListener.of((update) => {
+        detectMode(update.view);
+      }),
+    ];
   }
+  onVimModeChange?.(null);
   return [];
 }

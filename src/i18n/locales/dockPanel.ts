@@ -29,7 +29,7 @@ export const en: Record<string, string> = {
   "dock.allActive": "All panels are active",
   "dock.emptyBefore": "Empty panel. Drag a module here or click ",
   "dock.emptyAfter": " above.",
-  "dock.tabTitle": "{label} — drag to reorder or move sides",
+  "dock.tabTitle": "{label}",
   "dock.moveOtherSide": "Move to the other side",
   "dock.closePanel": "Close panel",
   "dock.dragReorder": "Drag to reorder or move sides",
@@ -39,6 +39,7 @@ export const en: Record<string, string> = {
   "dock.moveLeft": "Move to Left",
   "dock.dragHeight": "Drag to adjust panel height",
   "dock.dragResize": "Drag to resize",
+  "dock.renameTag": "Rename tag across Vault",
 };
 export const pt: Record<string, string> = {
   "dock.vaultTitle": "Vault: {path}",
@@ -71,7 +72,7 @@ export const pt: Record<string, string> = {
   "dock.allActive": "Todos os painéis estão ativos",
   "dock.emptyBefore": "Painel vazio. Arraste um módulo para cá ou clique em ",
   "dock.emptyAfter": " acima.",
-  "dock.tabTitle": "{label} — arraste para reordenar ou mover de lado",
+  "dock.tabTitle": "{label}",
   "dock.moveOtherSide": "Mover para o outro lado",
   "dock.closePanel": "Fechar painel",
   "dock.dragReorder": "Arraste para reordenar ou mover de lado",
@@ -81,4 +82,5 @@ export const pt: Record<string, string> = {
   "dock.moveLeft": "Mover para Esquerda",
   "dock.dragHeight": "Arraste para ajustar altura dos painéis",
   "dock.dragResize": "Arraste para redimensionar",
+  "dock.renameTag": "Renomear tag em todo o Vault",
 };

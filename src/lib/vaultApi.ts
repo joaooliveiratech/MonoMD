@@ -192,6 +192,19 @@ export async function gitNoteContentAt(
   });
 }
 
+export async function renameTagInVault(
+  vaultPath: string,
+  oldTag: string,
+  newTag: string
+): Promise<ReplaceResult> {
+  if (!isTauri()) return { files_updated: 0, replacements: 0, updated_paths: [] };
+  return invoke<ReplaceResult>("rename_tag_in_vault_cmd", {
+    vaultPath,
+    oldTag,
+    newTag,
+  });
+}
+
 export interface SavedAttachment {
   rel_path: string;
   file_name: string;
@@ -328,6 +341,21 @@ export async function deleteVaultFolder(vaultPath: string): Promise<void> {
 export async function revealInFileManager(path: string): Promise<void> {
   if (!isTauri()) return;
   return invoke<void>("reveal_in_file_manager_cmd", { path });
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  const trimmed = url.trim();
+  if (!trimmed) return;
+  if (!/^(https?:\/\/|mailto:)/i.test(trimmed)) return;
+  if (isTauri()) {
+    try {
+      await invoke<void>("open_external_url_cmd", { url: trimmed });
+      return;
+    } catch {
+      // Fallback below if IPC fails
+    }
+  }
+  window.open(trimmed, "_blank", "noopener,noreferrer");
 }
 
 export async function detectGitAuth(): Promise<GitProviderAuth[]> {

@@ -51,4 +51,13 @@ describe("vaultAssets", () => {
     );
     expect(resolveImageSrc("missing.png", assets)).toBeNull();
   });
+
+  it("blocks SVG data URIs while allowing safe raster base64 data URIs", () => {
+    expect(
+      resolveImageSrc("data:image/svg+xml,<svg onload=alert(1)></svg>", {})
+    ).toBeNull();
+    expect(resolveImageSrc("data:image/png;base64,iVBORw0KGgo=", {})).toBe(
+      "data:image/png;base64,iVBORw0KGgo="
+    );
+  });
 });

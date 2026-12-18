@@ -8,6 +8,12 @@ export const en: Record<string, string> = {
   "graph.zoomOut": "Zoom out",
   "graph.center": "Center constellation",
   "graph.fullscreen": "Open graph fullscreen",
+  "graph.local": "Local",
+  "graph.global": "Global",
+  "graph.localTitle": "Show only notes connected to the active note",
+  "graph.depth": "{n}-hop",
+  "graph.hideOrphans": "Hide orphans",
+  "graph.allFolders": "All folders",
 };
 export const pt: Record<string, string> = {
   "graph.filterPlaceholder": "Filtrar nós ou #tags… (Enter abre o primeiro)",
@@ -19,4 +25,10 @@ export const pt: Record<string, string> = {
   "graph.zoomOut": "Afastar",
   "graph.center": "Centralizar constelação",
   "graph.fullscreen": "Abrir grafo em tela cheia",
+  "graph.local": "Local",
+  "graph.global": "Global",
+  "graph.localTitle": "Mostrar apenas notas conectadas à nota ativa",
+  "graph.depth": "{n} salto(s)",
+  "graph.hideOrphans": "Ocultar órfãs",
+  "graph.allFolders": "Todas as pastas",
 };

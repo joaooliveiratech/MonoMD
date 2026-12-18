@@ -410,8 +410,11 @@ pub fn get_git_status(vault_root: &Path) -> GitStatus {
         };
     }
 
-    let status_raw = run_git(vault_root, &["status", "--porcelain=v2", "--branch"])
-        .unwrap_or_default();
+    let status_raw = run_git(
+        vault_root,
+        &["-c", "core.quotepath=false", "status", "--porcelain=v2", "--branch"],
+    )
+    .unwrap_or_default();
     let parsed_status = parse_porcelain_v2_status(&status_raw);
     let branch = parsed_status.branch;
     let changed_files = parsed_status.changed_files;
@@ -477,11 +480,43 @@ fn ensure_gitignore(vault_root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_branch_name(branch: &str) -> Result<&str, String> {
+    let b = branch.trim();
+    if b.is_empty()
+        || b.starts_with('-')
+        || b.contains("..")
+        || b.contains('\0')
+        || b.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("Invalid Git branch name".to_string());
+    }
+    Ok(b)
+}
+
+fn percent_encode_query(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 pub fn git_init_repo(vault_root: &Path, branch: Option<&str>) -> Result<GitStatus, String> {
-    let branch_name = branch
+    let raw_branch = branch
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("main");
+    let branch_name = validate_branch_name(raw_branch)?;
 
     if run_git(vault_root, &["init", "-b", branch_name]).is_err() {
         // Fallback for older git versions without -b
@@ -501,9 +536,17 @@ pub fn git_configure_remote(
     if url.is_empty() {
         return Err("Remote URL cannot be empty".to_string());
     }
-    // Reject flag injection
-    if url.starts_with('-') {
+    // Reject flag injection and restrict remote URL schemes
+    if url.starts_with('-') || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("Invalid remote URL".to_string());
+    }
+    let lower_url = url.to_ascii_lowercase();
+    let allowed_scheme = lower_url.starts_with("https://")
+        || lower_url.starts_with("http://")
+        || lower_url.starts_with("ssh://")
+        || lower_url.starts_with("git@");
+    if !allowed_scheme {
+        return Err("Remote URL must use https://, ssh://, or git@".to_string());
     }
 
     if !vault_root.join(".git").exists() {
@@ -520,11 +563,10 @@ pub fn git_configure_remote(
     }
 
     if let Some(b) = branch.map(str::trim).filter(|s| !s.is_empty()) {
-        if !b.starts_with('-') {
-            let cur = run_git(vault_root, &["symbolic-ref", "--short", "HEAD"]).unwrap_or_default();
-            if cur != b {
-                let _ = run_git(vault_root, &["branch", "-M", b]);
-            }
+        let valid_branch = validate_branch_name(b)?;
+        let cur = run_git(vault_root, &["symbolic-ref", "--short", "HEAD"]).unwrap_or_default();
+        if cur != valid_branch {
+            let _ = run_git(vault_root, &["branch", "-M", valid_branch]);
         }
     }
 
@@ -587,10 +629,11 @@ pub fn git_pull(vault_root: &Path, branch: Option<&str>) -> Result<GitSyncResult
     if !status.has_remote {
         return Err("No Git remote configured".to_string());
     }
-    let target_branch = branch
+    let raw_branch = branch
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(&status.branch);
+    let target_branch = validate_branch_name(raw_branch)?;
 
     let out = run_git(
         vault_root,
@@ -641,10 +684,11 @@ pub fn git_commit_and_push(
     }
     apply_local_signing_key(vault_root, signing_key);
 
-    let target_branch = branch_override
+    let raw_branch = branch_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(&status.branch);
+    let target_branch = validate_branch_name(raw_branch)?;
 
     let mut committed = false;
     let mut commit_hash: Option<String> = None;
@@ -682,6 +726,9 @@ pub fn git_commit_and_push(
                     &["pull", "--rebase", "--autostash", "origin", target_branch],
                 )?;
                 pulled = true;
+                if committed {
+                    commit_hash = run_git(vault_root, &["rev-parse", "--short", "HEAD"]).ok();
+                }
             }
         }
 
@@ -1234,14 +1281,25 @@ pub fn git_start_browser_auth(provider: &str, suggested_repo_name: Option<&str>)
             if has_gh {
                 let cmd = format!(
                     "{} auth login --web --git-protocol https",
-                    gh_bin.to_string_lossy()
-                );
-                let script = format!(
-                    "tell application \"Terminal\"\nactivate\ndo script \"{}\"\nend tell",
-                    cmd.replace('\\', "\\\\").replace('"', "\\\"")
+                    shell_single_quote(&gh_bin.to_string_lossy())
                 );
                 Command::new("osascript")
-                    .args(["-e", &script])
+                    .args([
+                        "-e",
+                        "on run argv",
+                        "-e",
+                        "tell application \"Terminal\"",
+                        "-e",
+                        "activate",
+                        "-e",
+                        "do script (item 1 of argv)",
+                        "-e",
+                        "end tell",
+                        "-e",
+                        "end run",
+                        "--",
+                        &cmd,
+                    ])
                     .spawn()
                     .map_err(|e| format!("Failed to start GitHub browser auth: {}", e))?;
                 return Ok("Opened GitHub browser sign-in flow".to_string());
@@ -1249,7 +1307,7 @@ pub fn git_start_browser_auth(provider: &str, suggested_repo_name: Option<&str>)
 
             let url = format!(
                 "https://github.com/new?name={}&visibility=private",
-                repo_name
+                percent_encode_query(repo_name)
             );
             crate::cloud::open_external_url(&url)?;
             Ok("Opened GitHub in your browser".to_string())
@@ -1265,13 +1323,24 @@ pub fn git_start_browser_auth(provider: &str, suggested_repo_name: Option<&str>)
 
             #[cfg(target_os = "macos")]
             if has_glab {
-                let cmd = format!("{} auth login", glab_bin.to_string_lossy());
-                let script = format!(
-                    "tell application \"Terminal\"\nactivate\ndo script \"{}\"\nend tell",
-                    cmd.replace('\\', "\\\\").replace('"', "\\\"")
-                );
+                let cmd = format!("{} auth login", shell_single_quote(&glab_bin.to_string_lossy()));
                 Command::new("osascript")
-                    .args(["-e", &script])
+                    .args([
+                        "-e",
+                        "on run argv",
+                        "-e",
+                        "tell application \"Terminal\"",
+                        "-e",
+                        "activate",
+                        "-e",
+                        "do script (item 1 of argv)",
+                        "-e",
+                        "end tell",
+                        "-e",
+                        "end run",
+                        "--",
+                        &cmd,
+                    ])
                     .spawn()
                     .map_err(|e| format!("Failed to start GitLab browser auth: {}", e))?;
                 return Ok("Opened GitLab browser sign-in flow".to_string());
@@ -1315,10 +1384,11 @@ pub fn git_create_and_connect_repo(
         return Err("Repository name cannot be empty".to_string());
     }
 
-    let branch_name = branch
+    let raw_branch = branch
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("main");
+    let branch_name = validate_branch_name(raw_branch)?;
 
     // 1. Ensure Git repo + .gitignore + at least one commit
     if !vault_root.join(".git").exists() {
@@ -1386,7 +1456,9 @@ pub fn git_create_and_connect_repo(
                 let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 return Err(if !stderr.is_empty() { stderr } else { stdout });
             }
-            let _ = run_git(vault_root, &["push", "-u", "origin", branch_name]);
+            if run_git(vault_root, &["remote", "get-url", "origin"]).is_ok() {
+                run_git(vault_root, &["push", "-u", "origin", branch_name])?;
+            }
             Ok(get_git_status(vault_root))
         }
         _ => Err("Automatic repository creation requires GitHub (gh) or GitLab (glab) CLI".to_string()),
@@ -1413,6 +1485,7 @@ pub fn git_note_history(
     limit: usize,
 ) -> Result<Vec<NoteVersionEntry>, String> {
     let _ = crate::vault::safe_resolve(vault_root, rel_path)?;
+    let clean_rel = rel_path.trim().trim_start_matches('/');
     let lim = limit.clamp(1, 100).to_string();
     let out = run_git(
         vault_root,
@@ -1423,7 +1496,7 @@ pub fn git_note_history(
             "--follow",
             "--pretty=format:%H\t%h\t%s\t%cr\t%an",
             "--",
-            rel_path,
+            clean_rel,
         ],
     )?;
     let entries = out
@@ -1457,13 +1530,14 @@ pub fn git_note_diff(
     commit_hash: &str,
 ) -> Result<String, String> {
     let _ = crate::vault::safe_resolve(vault_root, rel_path)?;
+    let clean_rel = rel_path.trim().trim_start_matches('/');
     let clean_hash = commit_hash.trim();
     if !is_valid_commit_hash(clean_hash) {
         return Err("Invalid commit hash".to_string());
     }
     run_git(
         vault_root,
-        &["show", "--no-color", "--format=", clean_hash, "--", rel_path],
+        &["show", "--no-color", "--format=", clean_hash, "--", clean_rel],
     )
 }
 
@@ -1477,7 +1551,7 @@ pub fn git_note_content_at(
     if !is_valid_commit_hash(clean_hash) {
         return Err("Invalid commit hash".to_string());
     }
-    let normalized = rel_path.replace('\\', "/");
+    let normalized = rel_path.trim().trim_start_matches('/').replace('\\', "/");
     let spec = format!("{}:{}", clean_hash, normalized);
     let mut cmd = Command::new(find_cli_binary("git"));
     cmd.current_dir(vault_root)
@@ -1605,5 +1679,15 @@ github.com
             match_signing_key_for_user(&keys, Some("JoaoIdez")).as_deref(),
             Some("/Users/test/.ssh/id_ed25519_idez_signing.pub")
         );
+    }
+
+    #[test]
+    fn validates_branch_names_and_encodes_query() {
+        assert_eq!(validate_branch_name("main").unwrap(), "main");
+        assert_eq!(validate_branch_name("feature/notes-sync").unwrap(), "feature/notes-sync");
+        assert!(validate_branch_name("--upload-pack=evil").is_err());
+        assert!(validate_branch_name("bad..branch").is_err());
+        assert!(validate_branch_name("with space").is_err());
+        assert_eq!(percent_encode_query("My Vault & Notes"), "My%20Vault%20%26%20Notes");
     }
 }

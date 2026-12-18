@@ -32,6 +32,8 @@
   --text-muted: #808a9d;
   --accent: #7aa2f7;
   --accent-soft: rgba(122, 162, 247, 0.14);
+  --on-accent: #0e1116;
+  --on-danger: #0e1116;
   --tag-bg: rgba(125, 207, 255, 0.11);
   --tag-fg: #7dcfff;
   --code-bg: #141822;
@@ -235,6 +237,8 @@
   --text-muted: #656d7b;
   --accent: #2b66d8;
   --accent-soft: rgba(47, 111, 235, 0.11);
+  --on-accent: #ffffff;
+  --on-danger: #ffffff;
   --tag-bg: rgba(15, 118, 110, 0.1);
   --tag-fg: #0f766e;
   --code-bg: #f6f8fa;
@@ -268,6 +272,8 @@
   --text-muted: #6e6151;
   --accent: #945524;
   --accent-soft: rgba(161, 92, 39, 0.13);
+  --on-accent: #ffffff;
+  --on-danger: #ffffff;
   --tag-bg: rgba(74, 112, 67, 0.12);
   --tag-fg: #3f6b38;
   --code-bg: #f1eadb;
@@ -336,6 +342,7 @@ button {
 }
 
 .truncate {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

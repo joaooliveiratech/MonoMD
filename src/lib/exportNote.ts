@@ -32,8 +32,22 @@ function unescapeHtml(text: string): string {
 function splitTableRow(line: string): string[] {
   let trimmed = line.trim();
   if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
-  if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
-  return trimmed.split("|").map((c) => c.trim());
+  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) trimmed = trimmed.slice(0, -1);
+  const cells: string[] = [];
+  let cur = "";
+  for (let i = 0; i < trimmed.length; i++) {
+    if (trimmed[i] === "\\" && trimmed[i + 1] === "|") {
+      cur += "|";
+      i++;
+    } else if (trimmed[i] === "|") {
+      cells.push(cur.trim());
+      cur = "";
+    } else {
+      cur += trimmed[i];
+    }
+  }
+  cells.push(cur.trim());
+  return cells;
 }
 
 function isTableSep(line: string): boolean {
@@ -91,13 +105,18 @@ export async function buildCleanMarkdown(
     }
 
     // Convert wikilinks outside inline code to clean text
-    const converted = line.replace(
-      /(?<!\!)\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]/g,
-      (_m, target, alias) => {
+    const codeStash: string[] = [];
+    const maskedLine = line.replace(/`[^`\n]+`/g, (m) => {
+      const idx = codeStash.length;
+      codeStash.push(m);
+      return `\u0000IC${idx}\u0000`;
+    });
+    const converted = maskedLine
+      .replace(/(?<!\!)\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]/g, (_m, target, alias) => {
         const label = (alias || target).trim();
         return label.includes("#") ? label.split("#")[0].trim() : label;
-      }
-    );
+      })
+      .replace(/\u0000IC(\d+)\u0000/g, (_m, idx) => codeStash[Number(idx)] || "");
     out.push(converted);
   }
 
@@ -253,6 +272,12 @@ export async function buildStandaloneHtml(opts: ExportHtmlOptions): Promise<stri
 
     text = escapeHtml(text);
 
+    const stashHtml = (html: string): string => {
+      const idx = codeTokens.length;
+      codeTokens.push(html);
+      return `\u0000CODE${idx}\u0000`;
+    };
+
     text = text.replace(
       /!\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]/g,
       (full, target, pipe) => {
@@ -260,26 +285,29 @@ export async function buildStandaloneHtml(opts: ExportHtmlOptions): Promise<stri
         if (!isImageTarget(rawTarget)) return full;
         const meta = parseImageEmbedMeta(rawTarget, pipe ? unescapeHtml(pipe) : undefined);
         const src = resolvedImageMap.get(meta.target) || resolveImageSrc(meta.target, assets, notePath);
-        if (!src) return `<span class="missing">[${escapeHtml(rawTarget)}]</span>`;
+        if (!src) return stashHtml(`<span class="missing">[${escapeHtml(rawTarget)}]</span>`);
         const w = meta.width ? ` style="width:${meta.width}px"` : "";
-        return `<img class="md-img" src="${escapeHtml(src)}" alt="${escapeHtml(meta.alt)}"${w} />`;
+        return stashHtml(`<img class="md-img" src="${escapeHtml(src)}" alt="${escapeHtml(meta.alt)}"${w} />`);
       }
     );
 
     text = text.replace(/!\[([^\]]*)\]\(([^)\n]+)\)/g, (_m, alt, src) => {
       const rawSrc = unescapeHtml(src).trim();
-      const resolved = resolvedImageMap.get(rawSrc) || resolveImageSrc(rawSrc, assets, notePath) || rawSrc;
-      return `<img class="md-img" src="${escapeHtml(resolved)}" alt="${escapeHtml(unescapeHtml(alt))}" />`;
+      const resolved = resolvedImageMap.get(rawSrc) || resolveImageSrc(rawSrc, assets, notePath);
+      if (!resolved) {
+        return stashHtml(`<span class="missing">[${escapeHtml(unescapeHtml(alt) || rawSrc)}]</span>`);
+      }
+      return stashHtml(`<img class="md-img" src="${escapeHtml(resolved)}" alt="${escapeHtml(unescapeHtml(alt))}" />`);
     });
 
     text = text.replace(/\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]/g, (_m, target, alias) => {
       const label = (alias ? unescapeHtml(alias) : unescapeHtml(target)).trim();
-      return `<span class="wikilink">${escapeHtml(label)}</span>`;
+      return stashHtml(`<span class="wikilink">${escapeHtml(label)}</span>`);
     });
 
     text = text.replace(
-      /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g,
-      (_m, label, url) => `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`
+      /\[([^\]\n]+)\]\(((?:https?:\/\/|mailto:)[^\s)]+)\)/g,
+      (_m, label, url) => stashHtml(`<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`)
     );
 
     text = text.replace(/\*\*\*([^*\n]+)\*\*\*/g, `<strong><em>$1</em></strong>`);
@@ -469,16 +497,18 @@ export async function buildStandaloneHtml(opts: ExportHtmlOptions): Promise<stri
       const qLines: string[] = [];
       if (calloutMatch) {
         const kind = calloutMatch[1].toLowerCase();
-        if (calloutMatch[2]) qLines.push(calloutMatch[2]);
+        const customTitle = calloutMatch[2]?.trim();
+        const titleText = customTitle
+          ? renderInline(customTitle)
+          : calloutMatch[1].toUpperCase();
         i++;
         while (i < lines.length && lines[i].trim().startsWith(">")) {
           qLines.push(lines[i].trim().replace(/^>\s?/, ""));
           i++;
         }
+        const bodyHtml = qLines.length > 0 ? `<p>${qLines.map(renderInline).join("<br/>")}</p>` : "";
         htmlBlocks.push(
-          `<div class="callout callout-${kind}"><div class="callout-title">${calloutMatch[1].toUpperCase()}</div><p>${qLines
-            .map(renderInline)
-            .join("<br/>")}</p></div>`
+          `<div class="callout callout-${kind}"><div class="callout-title">${titleText}</div>${bodyHtml}</div>`
         );
       } else {
         while (i < lines.length && lines[i].trim().startsWith(">")) {
@@ -589,10 +619,12 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 2em 0; }
 .tok-number { color: var(--syn-number); }
 .tok-comment { color: var(--syn-comment); font-style: italic; }
 .tok-function { color: var(--syn-func); }
-.tok-typeName { color: var(--syn-type); }
-.tok-propertyName { color: var(--syn-prop); }
+.tok-type, .tok-typeName { color: var(--syn-type); }
+.tok-prop, .tok-propertyName { color: var(--syn-prop); }
 .tok-operator { color: var(--syn-operator); }
 .tok-variableName { color: var(--syn-var); }
+.tok-diff-add { color: #22c55e; }
+.tok-diff-del { color: #ef4444; }
 .wikilink { color: var(--accent); font-weight: 500; }
 .tag {
   display: inline-block;
@@ -697,6 +729,8 @@ ${htmlBlocks.join("\n")}
  */
 export async function printStandaloneHtmlToPdf(html: string): Promise<void> {
   const iframe = document.createElement("iframe");
+  // Disallow script execution inside the print iframe while allowing parent print()
+  iframe.setAttribute("sandbox", "allow-same-origin allow-modals");
   iframe.style.position = "fixed";
   iframe.style.right = "0";
   iframe.style.bottom = "0";
@@ -712,12 +746,14 @@ export async function printStandaloneHtmlToPdf(html: string): Promise<void> {
   });
 
   await new Promise((r) => setTimeout(r, 80));
+  const cleanup = () => {
+    if (iframe.isConnected) iframe.remove();
+  };
+  iframe.contentWindow?.addEventListener("afterprint", cleanup, { once: true });
   try {
     iframe.contentWindow?.focus();
     iframe.contentWindow?.print();
   } finally {
-    setTimeout(() => {
-      iframe.remove();
-    }, 1500);
+    setTimeout(cleanup, 15000);
   }
 }

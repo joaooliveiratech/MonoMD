@@ -89,6 +89,105 @@ function readPalette(): CachedPalette {
   };
 }
 
+export interface GraphFilterOptions {
+  query: string;
+  localOnly: boolean;
+  localDepth: 1 | 2 | 3;
+  activeNoteId: string | null;
+  hideOrphans: boolean;
+  folder: string;
+}
+
+export function filterGraphData(
+  nodes: GraphNode[],
+  edges: GraphEdge[],
+  opts: GraphFilterOptions
+): { filteredNodes: GraphNode[]; filteredEdges: GraphEdge[] } {
+  let subNodes = nodes;
+  let subEdges = edges;
+
+  // 1. Local Ego-Network (1-3 hops BFS around activeNoteId)
+  if (opts.localOnly && opts.activeNoteId && nodes.some((n) => n.id === opts.activeNoteId)) {
+    const adj = new Map<string, string[]>();
+    for (const e of subEdges) {
+      let a = adj.get(e.source);
+      if (!a) {
+        a = [];
+        adj.set(e.source, a);
+      }
+      a.push(e.target);
+      let b = adj.get(e.target);
+      if (!b) {
+        b = [];
+        adj.set(e.target, b);
+      }
+      b.push(e.source);
+    }
+    const visited = new Set<string>([opts.activeNoteId]);
+    let frontier: string[] = [opts.activeNoteId];
+    for (let step = 0; step < opts.localDepth && frontier.length > 0; step++) {
+      const nextFrontier: string[] = [];
+      for (const id of frontier) {
+        const neighbors = adj.get(id);
+        if (!neighbors) continue;
+        for (const nb of neighbors) {
+          if (!visited.has(nb)) {
+            visited.add(nb);
+            nextFrontier.push(nb);
+          }
+        }
+      }
+      frontier = nextFrontier;
+    }
+    subNodes = subNodes.filter((n) => visited.has(n.id));
+    subEdges = subEdges.filter((e) => visited.has(e.source) && visited.has(e.target));
+  }
+
+  // 2. Folder filter
+  if (opts.folder) {
+    const prefix = `${opts.folder.toLowerCase()}/`;
+    const inFolder = new Set(
+      subNodes
+        .filter((n) => n.id.toLowerCase().startsWith(prefix))
+        .map((n) => n.id)
+    );
+    subNodes = subNodes.filter((n) => inFolder.has(n.id));
+    subEdges = subEdges.filter((e) => inFolder.has(e.source) && inFolder.has(e.target));
+  }
+
+  // 3. Text / Tag query filter
+  const q = opts.query.trim().toLowerCase();
+  if (q) {
+    const cleanTag = q.startsWith("#") ? q.slice(1) : q;
+    const matched = new Set(
+      subNodes
+        .filter(
+          (n) =>
+            n.label.toLowerCase().includes(q) ||
+            n.tags.some((t) => t.toLowerCase().includes(cleanTag))
+        )
+        .map((n) => n.id)
+    );
+    subNodes = subNodes.filter((n) => matched.has(n.id));
+    subEdges = subEdges.filter((e) => matched.has(e.source) && matched.has(e.target));
+  }
+
+  // 4. Hide orphans (nodes with 0 incident edges in the current filtered graph)
+  if (opts.hideOrphans) {
+    const connected = new Set<string>();
+    for (const e of subEdges) {
+      connected.add(e.source);
+      connected.add(e.target);
+    }
+    if (opts.localOnly && opts.activeNoteId) {
+      connected.add(opts.activeNoteId);
+    }
+    subNodes = subNodes.filter((n) => connected.has(n.id));
+  }
+
+  return { filteredNodes: subNodes, filteredEdges: subEdges };
+}
+
 export const GraphView = memo(function GraphView({
   nodes,
   edges,
@@ -101,6 +200,10 @@ export const GraphView = memo(function GraphView({
   useLanguage();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [filter, setFilter] = useState("");
+  const [localOnly, setLocalOnly] = useState(false);
+  const [localDepth, setLocalDepth] = useState<1 | 2 | 3>(1);
+  const [hideOrphans, setHideOrphans] = useState(false);
+  const [folderFilter, setFolderFilter] = useState("");
   const [cursorStyle, setCursorStyle] = useState<"grab" | "pointer" | "grabbing">("grab");
 
   const hoveredIdRef = useRef<string | null>(null);
@@ -135,27 +238,28 @@ export const GraphView = memo(function GraphView({
     scheduleRenderRef.current();
   }, [activeNoteId]);
 
-  const { filteredNodes, filteredEdges } = useMemo(() => {
-    let subNodes = nodes;
-    let subEdges = edges;
-
-    const q = filter.trim().toLowerCase();
-    if (q) {
-      const matched = new Set(
-        subNodes
-          .filter(
-            (n) =>
-              n.label.toLowerCase().includes(q) ||
-              n.tags.some((t) => t.toLowerCase().includes(q))
-          )
-          .map((n) => n.id)
-      );
-      subNodes = subNodes.filter((n) => matched.has(n.id));
-      subEdges = subEdges.filter((e) => matched.has(e.source) && matched.has(e.target));
+  const folders = useMemo(() => {
+    const set = new Set<string>();
+    for (const n of nodes) {
+      if (!n.exists) continue;
+      const slash = n.id.lastIndexOf("/");
+      if (slash > 0) set.add(n.id.slice(0, slash));
     }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [nodes]);
 
-    return { filteredNodes: subNodes, filteredEdges: subEdges };
-  }, [nodes, edges, filter]);
+  const { filteredNodes, filteredEdges } = useMemo(
+    () =>
+      filterGraphData(nodes, edges, {
+        query: filter,
+        localOnly,
+        localDepth,
+        activeNoteId,
+        hideOrphans,
+        folder: folderFilter,
+      }),
+    [nodes, edges, filter, localOnly, localDepth, activeNoteId, hideOrphans, folderFilter]
+  );
 
   const computeFitTransform = useCallback(
     (simNodes: SimNode[], width: number, height: number) => {
@@ -440,17 +544,30 @@ export const GraphView = memo(function GraphView({
 
     simNodesRef.current = simNodes;
 
-    const initialFit = computeFitTransform(simNodes, initW, initH);
-    panRef.current.x = initialFit.x;
-    panRef.current.y = initialFit.y;
-    panRef.current.zoom = initialFit.zoom;
-    panRef.current.animatingCamera = false;
+    if (isFreshLayout) {
+      const initialFit = computeFitTransform(simNodes, initW, initH);
+      panRef.current.x = initialFit.x;
+      panRef.current.y = initialFit.y;
+      panRef.current.zoom = initialFit.zoom;
+      panRef.current.animatingCamera = false;
+    }
 
     const mountTime = performance.now();
     const revealDuration = isFreshLayout ? 560 : 0;
     let focusBlend = 0;
     let lastFrameTime = mountTime;
     let cachedBgGrad: { w: number; h: number; grad: CanvasGradient } | null = null;
+
+    const reducedMotionQuery =
+      typeof window !== "undefined"
+        ? window.matchMedia?.("(prefers-reduced-motion: reduce)")
+        : undefined;
+    let prefersReducedMotion = reducedMotionQuery?.matches ?? false;
+    const onReducedMotionChange = (e: MediaQueryListEvent) => {
+      prefersReducedMotion = e.matches;
+      scheduleRender();
+    };
+    reducedMotionQuery?.addEventListener?.("change", onReducedMotionChange);
 
     const renderFrame = (now: number) => {
       animId = 0;
@@ -463,14 +580,13 @@ export const GraphView = memo(function GraphView({
       lastFrameTime = now;
       const smoothFactor = 1 - Math.exp(-14 * dt);
 
-      // Keep alive for subtle organic breathing & interactive cursor magnetism unless reduced motion is requested
-      const prefersReducedMotion =
-        typeof window !== "undefined" &&
-        window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+      // Keep ambient breathing alive only while pointer interacts with the canvas;
+      // pause to 0% CPU when settled and idle (both in dock and in full modal).
       const isSettling = asyncSettleIdx < totalSettleSteps;
       const isRevealing = revealDuration > 0 && now - mountTime < revealDuration + 320;
+      const isAmbientActive = !prefersReducedMotion && mouseWorldRef.current !== null;
       let needsAnotherFrame = Boolean(
-        !prefersReducedMotion ||
+        isAmbientActive ||
           isSettling ||
           dragNodeRef.current ||
           panRef.current.animatingCamera ||
@@ -548,12 +664,14 @@ export const GraphView = memo(function GraphView({
       const invSqrtZoom = 1 / Math.sqrt(zoom);
       const bloomScale = 0.88 + 0.12 * globalReveal;
       const timeSec = now * 0.001;
-      const ambientScale = prefersReducedMotion ? 0 : 1;
+      const ambientScale = isAmbientActive ? 1 : 0;
       const mouseW = mouseWorldRef.current;
       const magnetRadius = 110 / zoom;
       const magnetRadiusSq = magnetRadius * magnetRadius;
 
-      const worldPos = (n: SimNode): [number, number] => {
+      // Precompute rendered node positions once per frame (O(V) instead of O(2E + V))
+      const renderedPos = new Map<string, [number, number]>();
+      for (const n of simNodes) {
         let x = avgX + (n.x - avgX) * bloomScale;
         let y = avgY + (n.y - avgY) * bloomScale;
         if (ambientScale > 0 && dragNodeRef.current !== n) {
@@ -571,8 +689,8 @@ export const GraphView = memo(function GraphView({
             y += (dy / d) * pull;
           }
         }
-        return [x, y];
-      };
+        renderedPos.set(n.id, [x, y]);
+      }
 
       // World-space viewport bounds for culling off-screen edges & nodes
       const cullPad = 48 / zoom;
@@ -592,11 +710,11 @@ export const GraphView = memo(function GraphView({
         const focusCoords: number[] = [];
 
         for (const edge of filteredEdges) {
-          const s = byId.get(edge.source);
-          const t = byId.get(edge.target);
-          if (!s || !t) continue;
-          const [sx, sy] = worldPos(s);
-          const [tx, ty] = worldPos(t);
+          const sp = renderedPos.get(edge.source);
+          const tp = renderedPos.get(edge.target);
+          if (!sp || !tp) continue;
+          const [sx, sy] = sp;
+          const [tx, ty] = tp;
 
           // Viewport culling: skip edges whose bounding box doesn't intersect viewport
           if (
@@ -693,7 +811,9 @@ export const GraphView = memo(function GraphView({
           revealDuration > 0 ? easeOutCubic((elapsed - n.distNorm * 180) / 380) : 1;
         if (nodeReveal <= 0.01) continue;
 
-        const [nx, ny] = worldPos(n);
+        const pos = renderedPos.get(n.id);
+        if (!pos) continue;
+        const [nx, ny] = pos;
         if (nx < viewMinX || nx > viewMaxX || ny < viewMinY || ny > viewMaxY) {
           continue;
         }
@@ -827,6 +947,7 @@ export const GraphView = memo(function GraphView({
       if (animId) cancelAnimationFrame(animId);
       ro.disconnect();
       mo.disconnect();
+      reducedMotionQuery?.removeEventListener?.("change", onReducedMotionChange);
       document.removeEventListener("visibilitychange", onVisChange);
     };
   }, [filteredNodes, filteredEdges, isModal, computeFitTransform]);
@@ -934,8 +1055,32 @@ export const GraphView = memo(function GraphView({
     scheduleRenderRef.current();
   };
 
+  const handleGraphKeyDown = (e: React.KeyboardEvent) => {
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    if (e.key === "Escape" && isModal) {
+      e.preventDefault();
+      onClose?.();
+      return;
+    }
+    if (tag === "INPUT" || tag === "TEXTAREA") return;
+    if (e.key === "+" || e.key === "=") {
+      e.preventDefault();
+      zoomBy(1.22);
+    } else if (e.key === "-") {
+      e.preventDefault();
+      zoomBy(0.82);
+    } else if (e.key === "0") {
+      e.preventDefault();
+      fitView(false);
+    }
+  };
+
   const content = (
-    <div className={`graph-container ${isModal ? "graph-modal-box" : "graph-embedded"}`}>
+    <div
+      className={`graph-container ${isModal ? "graph-modal-box" : "graph-embedded"}`}
+      tabIndex={isModal ? -1 : undefined}
+      onKeyDown={handleGraphKeyDown}
+    >
       {isModal && (
         <div className="graph-toolbar">
           <div className="graph-search">
@@ -953,13 +1098,64 @@ export const GraphView = memo(function GraphView({
               placeholder={t("graph.filterPlaceholder")}
             />
           </div>
+          <div className="graph-filter-group">
+            {activeNoteId && (
+              <>
+                <button
+                  type="button"
+                  className={`graph-pill-btn ${localOnly ? "active" : ""}`}
+                  onClick={() => setLocalOnly((v) => !v)}
+                  title={t("graph.localTitle")}
+                >
+                  {localOnly ? t("graph.local") : t("graph.global")}
+                </button>
+                {localOnly && (
+                  <div className="graph-depth-pills">
+                    {([1, 2, 3] as const).map((d) => (
+                      <button
+                        key={d}
+                        type="button"
+                        className={`graph-pill-btn ${localDepth === d ? "active" : ""}`}
+                        onClick={() => setLocalDepth(d)}
+                        title={t("graph.depth", { n: d })}
+                      >
+                        {d}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+            <button
+              type="button"
+              className={`graph-pill-btn ${hideOrphans ? "active" : ""}`}
+              onClick={() => setHideOrphans((v) => !v)}
+            >
+              {t("graph.hideOrphans")}
+            </button>
+            {folders.length > 0 && (
+              <select
+                className="graph-folder-select"
+                value={folderFilter}
+                onChange={(e) => setFolderFilter(e.target.value)}
+                aria-label={t("graph.allFolders")}
+              >
+                <option value="">{t("graph.allFolders")}</option>
+                {folders.map((f) => (
+                  <option key={f} value={f}>
+                    {f}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
           <span className="graph-stats">
             {t("graph.statsConnections", { nodes: filteredNodes.length, edges: filteredEdges.length })}
           </span>
-          <button className="icon-btn" onClick={() => fitView(false)} title={t("graph.fit")}>
+          <button className="icon-btn" onClick={() => fitView(false)} title={t("graph.fit")} data-shortcut="0">
             <LocateFixed size={14} />
           </button>
-          <button className="icon-btn" onClick={onClose} title={t("graph.close")}>
+          <button className="icon-btn" onClick={onClose} title={t("graph.close")} data-shortcut="Esc">
             <X size={15} />
           </button>
         </div>
@@ -990,6 +1186,7 @@ export const GraphView = memo(function GraphView({
             className="graph-ctrl-btn"
             onClick={() => zoomBy(1.22)}
             title={t("graph.zoomIn")}
+            data-shortcut="+"
           >
             <Plus size={12} />
           </button>
@@ -998,6 +1195,7 @@ export const GraphView = memo(function GraphView({
             className="graph-ctrl-btn"
             onClick={() => zoomBy(0.82)}
             title={t("graph.zoomOut")}
+            data-shortcut="-"
           >
             <Minus size={12} />
           </button>
@@ -1006,6 +1204,7 @@ export const GraphView = memo(function GraphView({
             className="graph-ctrl-btn"
             onClick={() => fitView(false)}
             title={t("graph.center")}
+            data-shortcut="0"
           >
             <LocateFixed size={12} />
           </button>
@@ -1022,7 +1221,29 @@ export const GraphView = memo(function GraphView({
         </div>
         {!isModal && (
           <div className="graph-mini-badge">
-            {t("graph.statsLinks", { nodes: filteredNodes.length, edges: filteredEdges.length })}
+            {activeNoteId && (
+              <button
+                type="button"
+                className={`graph-mini-local-btn ${localOnly ? "active" : ""}`}
+                onClick={() => setLocalOnly((v) => !v)}
+                title={t("graph.localTitle")}
+              >
+                {localOnly ? `${t("graph.local")} ${localDepth}` : t("graph.global")}
+              </button>
+            )}
+            {activeNoteId && localOnly && (
+              <button
+                type="button"
+                className="graph-mini-local-btn"
+                onClick={() => setLocalDepth((d) => (d === 3 ? 1 : ((d + 1) as 1 | 2 | 3)))}
+                title={t("graph.depth", { n: localDepth })}
+              >
+                +1
+              </button>
+            )}
+            <span>
+              {t("graph.statsLinks", { nodes: filteredNodes.length, edges: filteredEdges.length })}
+            </span>
           </div>
         )}
       </div>

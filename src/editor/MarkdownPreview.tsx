@@ -16,6 +16,7 @@ import {
   getNoteFieldValue,
   parseQueryBlock,
 } from "../lib/dataview";
+import { openExternalUrl } from "../lib/vaultApi";
 import type { NoteMeta } from "../types";
 import { t, useLanguage } from "../i18n";
 
@@ -363,20 +364,51 @@ function renderImageHtml(
   return `<span class="cm-md-image-wrap"><img class="cm-md-image" loading="lazy" decoding="async" src="${escapeHtml(resolved)}" alt="${escapeHtml(alt)}" data-lightbox-src="${escapeHtml(resolved)}" data-lightbox-alt="${escapeHtml(alt)}"${widthStyle} /></span>`;
 }
 
+function trimBareUrl(raw: string): string {
+  let url = raw;
+  while (url.length > 0) {
+    const last = url[url.length - 1];
+    if (/[.,;:!?'"`]/.test(last)) {
+      url = url.slice(0, -1);
+      continue;
+    }
+    if (last === ")") {
+      const opens = (url.match(/\(/g) || []).length;
+      const closes = (url.match(/\)/g) || []).length;
+      if (closes > opens) {
+        url = url.slice(0, -1);
+        continue;
+      }
+    }
+    if (last === "]") {
+      const opens = (url.match(/\[/g) || []).length;
+      const closes = (url.match(/\]/g) || []).length;
+      if (closes > opens) {
+        url = url.slice(0, -1);
+        continue;
+      }
+    }
+    break;
+  }
+  return url;
+}
+
 function renderInline(raw: string, ctx: InlineRenderContext): string {
   const codeTokens: string[] = [];
-  let text = raw.replace(/`([^`\n]+)`/g, (_m, code) => {
+  const stash = (html: string): string => {
     const idx = codeTokens.length;
-    codeTokens.push(`<code class="cm-md-inline-code">${escapeHtml(code)}</code>`);
+    codeTokens.push(html);
     return `\u0000CODE${idx}\u0000`;
-  });
+  };
+
+  let text = raw.replace(/`([^`\n]+)`/g, (_m, code) =>
+    stash(`<code class="cm-md-inline-code">${escapeHtml(code)}</code>`)
+  );
 
   if (text.includes("$")) {
-    text = text.replace(new RegExp(INLINE_MATH_RE.source, "g"), (_m, tex) => {
-      const idx = codeTokens.length;
-      codeTokens.push(`<span class="cm-md-math-inline">${renderMathInline(tex)}</span>`);
-      return `\u0000CODE${idx}\u0000`;
-    });
+    text = text.replace(new RegExp(INLINE_MATH_RE.source, "g"), (_m, tex) =>
+      stash(`<span class="cm-md-math-inline">${renderMathInline(tex)}</span>`)
+    );
   }
 
   text = escapeHtml(text);
@@ -388,7 +420,7 @@ function renderInline(raw: string, ctx: InlineRenderContext): string {
       const rawTarget = unescapeHtml(target).trim();
       if (!isImageTarget(rawTarget)) return full;
       const meta = parseImageEmbedMeta(rawTarget, pipe ? unescapeHtml(pipe) : undefined);
-      return renderImageHtml(meta.target, meta.alt, ctx, meta.width);
+      return stash(renderImageHtml(meta.target, meta.alt, ctx, meta.width));
     }
   );
 
@@ -398,7 +430,7 @@ function renderInline(raw: string, ctx: InlineRenderContext): string {
     (_m, alt, src) => {
       const rawSrc = unescapeHtml(src).trim();
       const altText = unescapeHtml(alt) || rawSrc;
-      return renderImageHtml(rawSrc, altText, ctx);
+      return stash(renderImageHtml(rawSrc, altText, ctx));
     }
   );
 
@@ -409,25 +441,59 @@ function renderInline(raw: string, ctx: InlineRenderContext): string {
     const label = (alias || target).trim();
     const exists = ctx.existingKeys.has(normalizeKey(noteTarget));
     const cls = exists ? "cm-md-wikilink" : "cm-md-wikilink cm-md-wikilink-ghost";
-    return `<span class="${cls}" data-wikilink="${escapeHtml(rawTarget)}">${label}</span>`;
+    return stash(`<span class="${cls}" data-wikilink="${escapeHtml(rawTarget)}">${label}</span>`);
   });
 
+  // Standard Markdown links: [label](https://... | http://... | mailto:...)
   text = text.replace(
-    /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g,
+    /\[([^\]\n]+)\]\(((?:https?:\/\/|mailto:)[^\s)]+)\)/gi,
     (_m, label, url) =>
-      `<a class="cm-md-link" href="${url}" data-external-url="${url}">${label}</a>`
+      stash(
+        `<a class="cm-md-link" href="${url}" data-external-url="${url}" title="${url}">${label}</a>`
+      )
   );
+
+  // Autolinks: <https://...> or <mailto:...>
+  if (text.includes("&lt;")) {
+    text = text.replace(
+      /&lt;((?:https?:\/\/|mailto:)(?:(?!&(?:lt|gt|quot);)[^\s<>"'`])+)&gt;/gi,
+      (_m, url) =>
+        stash(
+          `<a class="cm-md-link" href="${url}" data-external-url="${url}" title="${url}">${url}</a>`
+        )
+    );
+  }
+
+  // Bare URLs: https://... or http://...
+  if (text.includes("http://") || text.includes("https://")) {
+    text = text.replace(
+      /https?:\/\/(?:(?!&(?:lt|gt|quot);)[^\s<>"'`])+/gi,
+      (match) => {
+        const decoded = unescapeHtml(match);
+        const trimmed = trimBareUrl(decoded);
+        if (!trimmed || trimmed === "http://" || trimmed === "https://") return match;
+        const suffix = decoded.slice(trimmed.length);
+        const escapedUrl = escapeHtml(trimmed);
+        return `${stash(
+          `<a class="cm-md-link" href="${escapedUrl}" data-external-url="${escapedUrl}" title="${escapedUrl}">${escapedUrl}</a>`
+        )}${escapeHtml(suffix)}`;
+      }
+    );
+  }
 
   // Footnote references: [^id]
   text = text.replace(
     /\[\^([A-Za-z0-9_-]+)\]/g,
     (_m, id) =>
-      `<sup class="cm-md-footnote-ref" id="fnref-${id}"><a href="#fn-${id}">[${id}]</a></sup>`
+      stash(`<sup class="cm-md-footnote-ref" id="fnref-${id}"><a href="#fn-${id}">[${id}]</a></sup>`)
   );
 
   text = text.replace(/\*\*\*([^*\n]+)\*\*\*/g, `<strong class="cm-md-bold"><em class="cm-md-italic">$1</em></strong>`);
+  text = text.replace(/(?<!\w)___([^_\n]+)___(?!\w)/g, `<strong class="cm-md-bold"><em class="cm-md-italic">$1</em></strong>`);
   text = text.replace(/\*\*([^*\n]+)\*\*/g, `<strong class="cm-md-bold">$1</strong>`);
+  text = text.replace(/(?<!\w)__([^_\n]+)__(?!\w)/g, `<strong class="cm-md-bold">$1</strong>`);
   text = text.replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, `<em class="cm-md-italic">$1</em>`);
+  text = text.replace(/(?<!\w)_([^_\n]+)_(?!\w)/g, `<em class="cm-md-italic">$1</em>`);
   text = text.replace(/~~([^~\n]+)~~/g, `<del class="cm-md-strike">$1</del>`);
   text = text.replace(/==([^=\n]+)==/g, `<mark class="cm-md-highlight">$1</mark>`);
 
@@ -469,6 +535,14 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
   const lines = md.split(/\r?\n/);
   const blocks: PreviewBlock[] = [];
   const footnotes: { id: string; text: string; line: number }[] = [];
+  const simpleHash = (str: string): string => {
+    let h = 2166136261;
+    for (let k = 0; k < str.length; k++) {
+      h ^= str.charCodeAt(k);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(36);
+  };
   const keyCounts = new Map<string, number>();
   const nextId = (prefix: string): string => {
     const n = keyCounts.get(prefix) || 0;
@@ -549,7 +623,7 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
       const currentLang = (fenceOpen.lang || "text").toLowerCase();
       if (currentLang === "mermaid") {
         blocks.push({
-          id: nextId("mermaid"),
+          id: nextId(`mermaid-${simpleHash(rawCode)}`),
           line: startLineNo,
           mermaidCode: rawCode,
           html: "",
@@ -723,19 +797,35 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
       const qLines: string[] = [];
       if (calloutMatch) {
         const kind = calloutMatch[1].toLowerCase();
-        if (calloutMatch[2]) qLines.push(calloutMatch[2]);
+        const customTitle = calloutMatch[2]?.trim() || "";
+        const calloutIcons: Record<string, string> = {
+          note: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>`,
+          tip: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/></svg>`,
+          warning: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>`,
+          important: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>`,
+          info: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>`,
+          caution: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"/></svg>`,
+        };
+        const iconSvg = calloutIcons[kind] || calloutIcons.note;
         i++;
         while (i < lines.length && lines[i].trim().startsWith(">")) {
           qLines.push(lines[i].trim().replace(/^>\s?/, ""));
           i++;
         }
+        const titleHtml = customTitle
+          ? `<span class="cm-md-callout-badge has-title">${iconSvg}<span>${calloutMatch[1].toUpperCase()}</span></span><span>${renderInline(customTitle, ctx)}</span>`
+          : `<span class="cm-md-callout-badge">${iconSvg}<span>${calloutMatch[1].toUpperCase()}</span></span>`;
+        const bodyHtml =
+          qLines.length > 0
+            ? `<p>${qLines.map((l) => renderInline(l, ctx)).join("<br/>")}</p>`
+            : "";
         blocks.push({
           id: nextId("callout"),
           line: lineNo,
           html:
             `<div class="preview-callout cm-md-callout-${kind}" data-line="${lineNo}">` +
-            `<div class="preview-callout-title">${calloutMatch[1].toUpperCase()}</div>` +
-            `<p>${qLines.map((l) => renderInline(l, ctx)).join("<br/>")}</p></div>`,
+            `<div class="preview-callout-title">${titleHtml}</div>` +
+            `${bodyHtml}</div>`,
         });
       } else {
         while (i < lines.length && lines[i].trim().startsWith(">")) {
@@ -760,9 +850,10 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
         const taskM = /^\s*[-*+]\s+\[([ xX])\]\s*(.*)$/.exec(lines[i]);
         if (taskM) {
           const checked = taskM[1].toLowerCase() === "x";
+          const taskLineNo = i + 1;
           items.push(
             `<li class="preview-task-item ${checked ? "done" : ""}">` +
-              `<input type="checkbox" disabled ${checked ? "checked" : ""} class="cm-md-checkbox" />` +
+              `<input type="checkbox" data-task-line="${taskLineNo}" ${checked ? "checked" : ""} class="cm-md-checkbox" />` +
               `<span>${renderInline(taskM[2], ctx)}</span></li>`
           );
         } else {
@@ -884,8 +975,24 @@ export const MarkdownPreview = memo(forwardRef<MarkdownPreviewHandle, MarkdownPr
 
     useImperativeHandle(ref, () => ({
       scrollToLine(line: number) {
-        if (foldedLines.some((hLine) => hLine < line)) {
-          onFoldedLinesChange(foldedLines.filter((hLine) => hLine >= line));
+        // Compute only the ancestor headings that actually enclose `line`
+        const enclosing = new Set<number>();
+        const stack: { line: number; level: number }[] = [];
+        for (let i = 0; i < blocks.length; i++) {
+          const b = blocks[i];
+          if (b.line > line) break;
+          if (b.headingLevel !== undefined) {
+            while (stack.length > 0 && stack[stack.length - 1].level >= b.headingLevel) {
+              stack.pop();
+            }
+            if (b.line < line) {
+              stack.push({ line: b.line, level: b.headingLevel });
+            }
+          }
+        }
+        for (const h of stack) enclosing.add(h.line);
+        if (enclosing.size > 0 && foldedLines.some((hLine) => enclosing.has(hLine))) {
+          onFoldedLinesChange(foldedLines.filter((hLine) => !enclosing.has(hLine)));
         }
         setTimeout(() => {
           const container = containerRef.current;
@@ -915,9 +1022,16 @@ export const MarkdownPreview = memo(forwardRef<MarkdownPreviewHandle, MarkdownPr
         el.scrollTop = Math.max(0, Math.min(1, ratio)) * maxScroll;
       },
       foldAll() {
-        const all = blocks
-          .filter((b) => b.headingLevel !== undefined)
-          .map((b) => b.line);
+        const all: number[] = [];
+        for (let idx = 0; idx < blocks.length; idx++) {
+          const b = blocks[idx];
+          if (b.headingLevel === undefined) continue;
+          const hasChildren =
+            idx + 1 < blocks.length &&
+            (blocks[idx + 1].headingLevel === undefined ||
+              blocks[idx + 1].headingLevel! > b.headingLevel);
+          if (hasChildren) all.push(b.line);
+        }
         onFoldedLinesChange(all);
       },
       unfoldAll() {
@@ -967,9 +1081,28 @@ export const MarkdownPreview = memo(forwardRef<MarkdownPreviewHandle, MarkdownPr
       onUpdateContent(lines.join("\n"));
     };
 
+    const toggleTaskLine = (lineNo: number) => {
+      if (!onUpdateContent) return;
+      const eol = content.includes("\r\n") ? "\r\n" : "\n";
+      const lines = content.split(/\r?\n/);
+      const idx = lineNo - 1;
+      if (idx < 0 || idx >= lines.length) return;
+      const line = lines[idx];
+      const match = /^(\s*[-*+]\s+\[)([ xX])(\])/.exec(line);
+      if (!match) return;
+      const nextState = match[2] === " " ? "x" : " ";
+      lines[idx] = `${match[1]}${nextState}${match[3]}${line.slice(match[0].length)}`;
+      onUpdateContent(lines.join(eol));
+    };
+
     const handleChange = (e: React.ChangeEvent<HTMLDivElement>) => {
       const target = e.target as HTMLElement | null;
       if (!target) return;
+      const taskLineAttr = target.getAttribute("data-task-line");
+      if (taskLineAttr && target instanceof HTMLInputElement) {
+        toggleTaskLine(Number(taskLineAttr));
+        return;
+      }
       const lineAttr = target.getAttribute("data-code-lang-select");
       if (lineAttr && target instanceof HTMLSelectElement) {
         updateFenceBlock(Number(lineAttr), { newLang: target.value });
@@ -1045,7 +1178,7 @@ export const MarkdownPreview = memo(forwardRef<MarkdownPreviewHandle, MarkdownPr
         const url = linkEl.getAttribute("data-external-url");
         if (url) {
           e.preventDefault();
-          window.open(url, "_blank", "noopener,noreferrer");
+          void openExternalUrl(url);
         }
       }
     };

@@ -65,6 +65,7 @@ export function QuickModal({
   const [showReplace, setShowReplace] = useState(false);
   const [replaceText, setReplaceText] = useState("");
   const [confirmReplace, setConfirmReplace] = useState(false);
+  const [isReplacing, setIsReplacing] = useState(false);
   const [replaceStatus, setReplaceStatus] = useState<string | null>(null);
   const resultsRef = useRef<HTMLDivElement | null>(null);
 
@@ -83,6 +84,7 @@ export function QuickModal({
     setSearchError(null);
     setIsSearching(false);
     setConfirmReplace(false);
+    setIsReplacing(false);
     setReplaceStatus(null);
   }, [kind]);
 
@@ -98,6 +100,7 @@ export function QuickModal({
     if (kind !== "search") return;
     const trimmed = query.trim();
     setConfirmReplace(false);
+    setIsReplacing(false);
     setReplaceStatus(null);
     if (!trimmed) {
       setSearchResults([]);
@@ -167,9 +170,15 @@ export function QuickModal({
       }
       return ordered;
     }
-    return fuzzyFilter(notes, query, (n) => `${n.name} ${n.folder}`).map(
-      (r) => r.item
-    );
+    return fuzzyFilter(notes, query, (n) => {
+      const aliases = [
+        ...(n.frontmatter?.aliases || []),
+        ...(n.frontmatter?.alias || []),
+      ];
+      return aliases.length > 0
+        ? `${n.name} ${aliases.join(" ")} ${n.folder}`
+        : `${n.name} ${n.folder}`;
+    }).map((r) => r.item);
   }, [kind, notes, query, bookmarks, recentNotes]);
 
   const commandItems = useMemo(() => {
@@ -375,7 +384,10 @@ export function QuickModal({
                 <button
                   type="button"
                   className="btn-danger history-confirm-btn"
+                  disabled={isReplacing}
                   onClick={async () => {
+                    if (isReplacing) return;
+                    setIsReplacing(true);
                     try {
                       const res = await onReplaceInVault(
                         {
@@ -404,6 +416,8 @@ export function QuickModal({
                       setSearchResults(refreshed);
                     } catch (err) {
                       setSearchError(String(err));
+                    } finally {
+                      setIsReplacing(false);
                     }
                   }}
                 >
