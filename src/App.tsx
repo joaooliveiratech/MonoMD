@@ -6,6 +6,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { setLanguage, t, useLanguage } from "./i18n";
 import {
   ArrowLeftRight,
+  BarChart3,
   BookOpen,
   CalendarDays,
   CheckSquare,
@@ -25,6 +26,7 @@ import {
   HardDrive,
   History,
   ImageOff,
+  Layers,
   Link2,
   Maximize2,
   Minimize2,
@@ -45,8 +47,10 @@ import {
   Star,
   Sun,
   Table2,
+  Target,
   X,
   XCircle,
+  Zap,
 } from "lucide-react";
 import { DockPanel } from "./components/DockPanel";
 import { ModalKind, PaletteCommand, QuickModal } from "./components/QuickModal";
@@ -72,6 +76,15 @@ const OrphanAttachmentsModal = lazy(() =>
 );
 const SettingsModal = lazy(() =>
   import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal }))
+);
+const CanvasView = lazy(() =>
+  import("./components/CanvasView").then((m) => ({ default: m.CanvasView }))
+);
+const FlashcardsModal = lazy(() =>
+  import("./components/FlashcardsModal").then((m) => ({ default: m.FlashcardsModal }))
+);
+const WritingStatsModal = lazy(() =>
+  import("./components/WritingStatsModal").then((m) => ({ default: m.WritingStatsModal }))
 );
 import { DailyCalendarPopover } from "./components/DailyCalendarPopover";
 import {
@@ -106,6 +119,25 @@ import {
 } from "./lib/templates";
 import { expandCommitMessage, isGitAutoSyncDue } from "./lib/gitSchedule";
 import { isImageTarget } from "./lib/vaultAssets";
+import { isCanvasPath } from "./lib/canvas";
+import {
+  addHeadingBookmarkItem,
+  addSearchBookmarkItem,
+  addSnippetBookmarkItem,
+  createBookmarkId,
+  createDefaultBookmarkGroups,
+  hydrateBookmarksFromLegacy,
+  remapBookmarksAfterRename,
+  toggleNoteBookmarkItem,
+} from "./lib/bookmarks";
+import {
+  buildExtractedNoteContent,
+  buildExtractedNotePath,
+  buildReplacementLink,
+  ensureBlockIdOnLine,
+  suggestExtractedNoteTitle,
+} from "./lib/extractNote";
+import { computeGoalProgress } from "./lib/writingStats";
 import {
   ACCENT_PRESETS,
   AppSettings,
@@ -151,6 +183,7 @@ import {
   getNoteHeadings,
   getNoteMtime,
   getVaultIndex,
+  getWritingActivity,
   gitCommitAndPush,
   gitPull,
   isTauri,
@@ -168,10 +201,14 @@ import {
   saveExportFile,
   saveNoteFile,
   searchVaultAdvanced,
+  setQuickCaptureHotkey,
+  toggleQuickCaptureWindow,
   writePersistedState,
 } from "./lib/vaultApi";
 import type {
   ActiveCloudStatus,
+  BookmarkGroup,
+  BookmarkItem,
   EditorMode,
   FileNode,
   FocusZone,
@@ -257,6 +294,11 @@ export function App() {
   const [openTabs, setOpenTabs] = useState<string[]>([]);
   const [pinnedTabs, setPinnedTabs] = useState<string[]>([]);
   const [bookmarks, setBookmarks] = useState<string[]>([]);
+  const [bookmarkGroups, setBookmarkGroups] = useState<BookmarkGroup[]>(() =>
+    createDefaultBookmarkGroups()
+  );
+  const [bookmarkItems, setBookmarkItems] = useState<BookmarkItem[]>([]);
+  const [todayWordsBase, setTodayWordsBase] = useState<number>(0);
   const [recentNotes, setRecentNotes] = useState<string[]>([]);
   const [unlinkedMentions, setUnlinkedMentions] = useState<UnlinkedMention[]>([]);
   const [activePath, setActivePath] = useState<string | null>(null);
@@ -303,6 +345,8 @@ export function App() {
   const [showPropertiesTable, setShowPropertiesTable] = useState(false);
   const [showTasksModal, setShowTasksModal] = useState(false);
   const [showNoteHistory, setShowNoteHistory] = useState(false);
+  const [showFlashcards, setShowFlashcards] = useState(false);
+  const [showWritingStats, setShowWritingStats] = useState(false);
   const [showOrphanAttachments, setShowOrphanAttachments] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("appearance");
@@ -341,7 +385,6 @@ export function App() {
   const [promptDialog, setPromptDialog] = useState<PromptDialogState | null>(null);
   const [promptInput, setPromptInput] = useState("");
 
-  // Split View state
   const [splitOpen, setSplitOpen] = useState(false);
   const [splitPath, setSplitPath] = useState<string | null>(null);
   const [splitContent, setSplitContent] = useState<string>("");
@@ -400,6 +443,8 @@ export function App() {
   const activeNoteMtimeRef = useRef<number>(0);
   const toastTimerRef = useRef<number | null>(null);
   const gitAutoSyncRunningRef = useRef(false);
+  const gitAutoRetryAfterRef = useRef(0);
+  const gitAutoErrorStreakRef = useRef(0);
   const gitStatusTimerRef = useRef<number | null>(null);
   const noteContentRef = useRef<string>(noteContent);
   const splitContentRef = useRef<string>(splitContent);
@@ -510,13 +555,14 @@ export function App() {
     [splitPath, updateFoldedHeadingsForPath]
   );
 
-  // Persist workspace & settings durably to Application Support/state.json + localStorage (debounced to avoid I/O storms during drag/resize)
   useEffect(() => {
     if (!vaultPath || !workspaceReadyRef.current) return;
     const wsState: VaultWorkspaceState = {
       openTabs,
       pinnedTabs,
       bookmarks,
+      bookmarkGroups,
+      bookmarkItems,
       recentNotes,
       activePath,
       expandedDirs: Array.from(expandedDirs),
@@ -541,8 +587,6 @@ export function App() {
       workspaces: persistedWorkspacesRef.current,
     };
     latestWorkspacePersistRef.current = { vaultPath, wsState, bundle };
-    // Debounce both localStorage and disk persistence to avoid sync JSON I/O on every drag/resize frame
-    // (abrupt quits flush immediately via latestWorkspacePersistRef in onCloseRequested / beforeunload)
     if (diskSaveTimerRef.current) window.clearTimeout(diskSaveTimerRef.current);
     diskSaveTimerRef.current = window.setTimeout(() => {
       diskSaveTimerRef.current = null;
@@ -560,6 +604,8 @@ export function App() {
     openTabs,
     pinnedTabs,
     bookmarks,
+    bookmarkGroups,
+    bookmarkItems,
     recentNotes,
     activePath,
     expandedDirs,
@@ -574,7 +620,6 @@ export function App() {
     settings,
   ]);
 
-  // Sync native macOS menu language ONLY when language actually changes
   useEffect(() => {
     setLanguage(settings.language);
     if (isTauri()) {
@@ -582,7 +627,26 @@ export function App() {
     }
   }, [settings.language]);
 
-  // Apply live CSS tokens ONLY when appearance/typography settings change (avoids triggering MutationObserver on dock/layout changes)
+  useEffect(() => {
+    if (!isTauri()) return;
+    setQuickCaptureHotkey(
+      settings.quickCaptureEnabled,
+      settings.quickCaptureShortcut
+    ).catch(() => {});
+  }, [settings.quickCaptureEnabled, settings.quickCaptureShortcut]);
+
+  useEffect(() => {
+    if (!vaultPath) return;
+    getWritingActivity(vaultPath, 2)
+      .then((rows) => {
+        const now = new Date();
+        const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+        const hit = rows.find((r) => r.date === todayStr);
+        setTodayWordsBase(hit?.words ?? 0);
+      })
+      .catch(() => {});
+  }, [vaultPath, saveState]);
+
   useEffect(() => {
     const root = document.documentElement;
     root.setAttribute("data-theme", settings.theme);
@@ -625,7 +689,6 @@ export function App() {
     settings.fontFamily,
   ]);
 
-  // Only invalidate Mermaid SVG cache when theme or accent colors actually change
   useEffect(() => {
     clearMermaidCache();
   }, [settings.theme, settings.accent]);
@@ -653,7 +716,6 @@ export function App() {
         const srcKey = fromSide === "left" ? "leftDock" : "rightDock";
         const dstKey = toSide === "left" ? "leftDock" : "rightDock";
 
-        // Same-side reorder
         if (fromSide === toSide) {
           const dock = prev[srcKey];
           const origIdx = dock.modules.indexOf(mod);
@@ -679,7 +741,6 @@ export function App() {
           };
         }
 
-        // Cross-side move
         const srcDock = prev[srcKey];
         const dstDock = prev[dstKey];
 
@@ -768,32 +829,42 @@ export function App() {
   );
 
   const selectMode = useCallback((next: EditorMode) => {
+    const cur = editorModeRef.current;
+    if (cur === next) return;
+    const prevScrollRatio =
+      cur === "preview"
+        ? (previewRef.current?.getScrollRatio() ?? 0)
+        : (editorRef.current?.getScrollRatio() ?? 0);
+    if (cur !== "preview" && next === "preview") {
+      editorRef.current?.flushContent();
+    }
     setEditorMode(next);
     if (next === "live" || next === "raw") {
       setLastEditMode(next);
-      setTimeout(() => editorRef.current?.focus(), 20);
+      if (cur === "preview") {
+        requestAnimationFrame(() => {
+          editorRef.current?.setScrollRatio(prevScrollRatio);
+          editorRef.current?.focus();
+        });
+      } else {
+        setTimeout(() => editorRef.current?.focus(), 20);
+      }
+    } else if (next === "preview") {
+      requestAnimationFrame(() => {
+        previewRef.current?.setScrollRatio(prevScrollRatio);
+      });
     }
   }, []);
 
   const togglePreviewMode = useCallback(() => {
-    setEditorMode((cur) => {
-      if (cur === "preview") {
-        setTimeout(() => editorRef.current?.focus(), 20);
-        return lastEditMode;
-      }
-      setLastEditMode(cur);
-      return "preview";
-    });
-  }, [lastEditMode]);
+    const cur = editorModeRef.current;
+    selectMode(cur === "preview" ? lastEditMode : "preview");
+  }, [lastEditMode, selectMode]);
 
   const toggleLiveRawMode = useCallback(() => {
-    setEditorMode((cur) => {
-      const next: "live" | "raw" = cur === "raw" ? "live" : "raw";
-      setLastEditMode(next);
-      setTimeout(() => editorRef.current?.focus(), 20);
-      return next;
-    });
-  }, []);
+    const cur = editorModeRef.current;
+    selectMode(cur === "raw" ? "live" : "raw");
+  }, [selectMode]);
 
   const refreshSyncStatuses = useCallback(async (vPath: string) => {
     if (!vPath) return;
@@ -805,7 +876,6 @@ export function App() {
       setCloudStatus(cloud);
       setGitStatus(git);
     } catch {
-      // ignore outside Tauri
     }
   }, []);
 
@@ -901,6 +971,7 @@ export function App() {
     };
     window.addEventListener("beforeunload", onBeforeUnload);
 
+    let disposed = false;
     let unlistenClose: (() => void) | null = null;
     let isClosing = false;
     if (isTauri()) {
@@ -917,12 +988,17 @@ export function App() {
           }
         })
         .then((fn) => {
-          unlistenClose = fn;
+          if (disposed) {
+            fn();
+          } else {
+            unlistenClose = fn;
+          }
         })
         .catch(() => {});
     }
 
     return () => {
+      disposed = true;
       window.removeEventListener("beforeunload", onBeforeUnload);
       unlistenClose?.();
     };
@@ -1050,6 +1126,13 @@ export function App() {
           const validBookmarks = (savedWs.bookmarks || []).filter((p) => validPaths.has(p));
           const validRecent = (savedWs.recentNotes || []).filter((p) => validPaths.has(p));
           setBookmarks(validBookmarks);
+          const hydratedBm = hydrateBookmarksFromLegacy(
+            validBookmarks,
+            savedWs.bookmarkGroups,
+            savedWs.bookmarkItems
+          );
+          setBookmarkGroups(hydratedBm.groups);
+          setBookmarkItems(hydratedBm.items);
           setRecentNotes(validRecent);
           const normalized = normalizeTabsWithPinned(validOpen, validPinned);
           if (normalized.openTabs.length > 0) setOpenTabs(normalized.openTabs);
@@ -1084,15 +1167,18 @@ export function App() {
       }
     };
     init();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleContentChange = useCallback(
     (next: string) => {
       setNoteContent(next);
       if (splitOpenRef.current && splitPathRef.current === activePath) {
+        syncingScrollRef.current = "primary";
+        if (syncScrollUnlockTimerRef.current) window.clearTimeout(syncScrollUnlockTimerRef.current);
+        syncScrollUnlockTimerRef.current = window.setTimeout(() => {
+          syncingScrollRef.current = null;
+        }, 220);
         setSplitContent(next);
-        // Cancel competing split autosave timer for the same file
         if (splitSaveTimerRef.current) {
           window.clearTimeout(splitSaveTimerRef.current);
           splitSaveTimerRef.current = null;
@@ -1156,7 +1242,6 @@ export function App() {
     [vaultPath, activePath, scheduleIndexRefresh, effectiveAutoSaveMs, gitStatus?.is_repo, showToast]
   );
 
-  // Split View secondary pane handlers
   const flushSplitPendingSave = useCallback(async () => {
     splitEditorRef.current?.flushContent();
     if (splitSaveTimerRef.current) {
@@ -1228,7 +1313,6 @@ export function App() {
       if (!vaultPath || !targetPath) return;
       if (activePathRef.current === targetPath) {
         setNoteContent(next);
-        // Cancel competing primary autosave timer for the same file
         if (saveTimerRef.current) {
           window.clearTimeout(saveTimerRef.current);
           saveTimerRef.current = null;
@@ -1351,7 +1435,6 @@ export function App() {
     window.addEventListener("blur", onUp);
   }, []);
 
-  // Paste & Drop Images to Vault
   const handlePasteImageFile = useCallback(
     async (file: File): Promise<string | null> => {
       if (!vaultPath) return null;
@@ -1376,9 +1459,9 @@ export function App() {
     [vaultPath, settings.attachmentsFolder]
   );
 
-  // Tauri native drag-and-drop from Finder for images
   useEffect(() => {
     if (!isTauri() || !vaultPath) return;
+    let disposed = false;
     let unlisten: (() => void) | null = null;
     getCurrentWebview()
       .onDragDropEvent((event) => {
@@ -1411,17 +1494,19 @@ export function App() {
         })();
       })
       .then((fn) => {
-        unlisten = fn;
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
       })
-      .catch(() => {
-        // ignore outside Tauri
-      });
+      .catch(() => {});
     return () => {
+      disposed = true;
       if (unlisten) unlisten();
     };
   }, [vaultPath, settings.attachmentsFolder]);
 
-  // Templates & Daily Notes
   const templateNotes = useMemo(
     () => findTemplateNotes(vaultIndex.notes, settings.templatesFolder),
     [vaultIndex.notes, settings.templatesFolder]
@@ -1444,10 +1529,8 @@ export function App() {
         const rawTpl = await readNoteFile(vaultPath, settings.dailyNoteTemplate);
         initialContent = applyTemplateVariables(rawTpl, { title, date: now });
       } catch {
-        // fallback to default daily template
       }
     }
-    // Automatic Task Rollover: carry over unfinished `- [ ]` tasks from the most recent previous Daily Note
     try {
       const cleanDailyFolder = settings.dailyNotesFolder.trim().replace(/^\/+|\/+$/g, "").toLowerCase();
       const prevDailyNotes = vaultIndex.notes
@@ -1467,7 +1550,6 @@ export function App() {
         }
       }
     } catch {
-      // ignore rollover read errors
     }
     try {
       const created = await createNoteFile(vaultPath, relPath, initialContent);
@@ -1630,7 +1712,6 @@ export function App() {
     [vaultPath, splitMode, selectMode, lastEditMode, refreshVault, openNote]
   );
 
-  // Wikilink Hover Preview handlers
   const handleHoverWikilink = useCallback(
     (target: string, rect: DOMRect, metaKey: boolean) => {
       if (hoverCloseTimerRef.current) {
@@ -1703,7 +1784,6 @@ export function App() {
       const noteTarget = (hashIdx === -1 ? rawTarget : rawTarget.slice(0, hashIdx)).trim();
       const headingTarget = hashIdx === -1 ? "" : rawTarget.slice(hashIdx + 1).trim();
 
-      // Same-note heading or block link: [[#Heading]] / [[#^block-id]]
       if (!noteTarget && headingTarget && activePathRef.current) {
         if (headingTarget.startsWith("^")) {
           const line = findBlockIdLine(noteContentRef.current, headingTarget);
@@ -1760,7 +1840,6 @@ export function App() {
               if (match) targetLine = match.line;
             }
           } catch {
-            // fallback to opening note at top
           }
         }
         await openNote(existing.path, { line: targetLine });
@@ -1876,6 +1955,7 @@ export function App() {
             setOpenTabs((prev) => prev.map(remap));
             setPinnedTabs((prev) => prev.map(remap));
             setBookmarks((prev) => prev.map(remap));
+            setBookmarkItems((prev) => remapBookmarksAfterRename(prev, node.path, updated));
             setRecentNotes((prev) => prev.map(remap));
             setHistory((prev) => ({
               ...prev,
@@ -1900,12 +1980,10 @@ export function App() {
               if (remappedActive !== activePathRef.current) {
                 setActivePath(remappedActive);
               } else {
-                // Reload active note in case its wikilinks were updated by the rename
                 try {
                   const reloaded = await readNoteFile(vaultPath, activePathRef.current);
                   setNoteContent(reloaded);
                 } catch {
-                  // ignore
                 }
               }
             }
@@ -2128,14 +2206,12 @@ export function App() {
         const ms = await getNoteMtime(vaultPath, activePathRef.current);
         activeNoteMtimeRef.current = ms;
       } catch {
-        // note may have been removed in pull
       }
     }
   }, [vaultPath, refreshVault]);
 
-  // External file change watcher (for iCloud Drive / Google Drive / OneDrive / Git sync)
   useEffect(() => {
-    if (!vaultPath || !activePath || !settings.cloudSync.watchExternalChanges || !isTauri()) {
+    if (!vaultPath || !settings.cloudSync.watchExternalChanges || !isTauri()) {
       return;
     }
     const checkExternal = async () => {
@@ -2148,11 +2224,10 @@ export function App() {
           const fresh = await readNoteFile(vaultPath, targetPath);
           if (activePathRef.current !== targetPath || pendingSaveRef.current) return;
           activeNoteMtimeRef.current = diskMtime;
-          setNoteContent((cur) => {
-            if (cur === fresh) return cur;
+          if (noteContentRef.current !== fresh) {
+            setNoteContent(fresh);
             showToast(t("app.externalReload"));
-            return fresh;
-          });
+          }
           if (splitOpenRef.current && splitPathRef.current === targetPath) {
             setSplitContent(fresh);
           }
@@ -2163,14 +2238,13 @@ export function App() {
           scheduleIndexRefresh(vaultPath);
         }
       } catch {
-        // ignore transient cloud lock errors
       }
     };
 
     const onFocus = () => void checkExternal();
     window.addEventListener("focus", onFocus);
 
-    // Native Rust `notify` filesystem watcher delivers real-time external change events
+    let disposed = false;
     let unlistenFs: (() => void) | null = null;
     void listen<string[]>("vault:external-change", (event) => {
       const changed = event.payload || [];
@@ -2184,11 +2258,14 @@ export function App() {
       }
     })
       .then((fn) => {
-        unlistenFs = fn;
+        if (disposed) {
+          fn();
+        } else {
+          unlistenFs = fn;
+        }
       })
       .catch(() => {});
 
-    // Low-frequency fallback poll for cloud/network mounts where OS FS events can lag
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible" && document.hasFocus()) {
         void checkExternal();
@@ -2196,18 +2273,19 @@ export function App() {
     }, 60_000);
 
     return () => {
+      disposed = true;
       window.removeEventListener("focus", onFocus);
       unlistenFs?.();
       window.clearInterval(timer);
     };
-  }, [vaultPath, activePath, settings.cloudSync.watchExternalChanges, scheduleIndexRefresh, showToast]);
+  }, [vaultPath, settings.cloudSync.watchExternalChanges, scheduleIndexRefresh, showToast]);
 
-  // Automatic Git Sync scheduler (interval, daily, weekly)
   useEffect(() => {
     if (!vaultPath || !isTauri() || settings.gitSync.schedule === "off") return;
 
     const tick = async () => {
       if (gitAutoSyncRunningRef.current) return;
+      if (Date.now() < gitAutoRetryAfterRef.current) return;
       if (!isGitAutoSyncDue(settings.gitSync, lastGitSyncAtRef.current)) return;
       gitAutoSyncRunningRef.current = true;
       try {
@@ -2215,6 +2293,8 @@ export function App() {
         setGitStatus(st);
         if (!st.is_repo || !st.has_remote) return;
         if (st.changed_files.length === 0 && st.ahead === 0) {
+          gitAutoErrorStreakRef.current = 0;
+          gitAutoRetryAfterRef.current = 0;
           setLastGitSyncAt(new Date().toISOString());
           return;
         }
@@ -2235,6 +2315,8 @@ export function App() {
         );
         const after = await getGitStatus(vaultPath);
         setGitStatus(after);
+        gitAutoErrorStreakRef.current = 0;
+        gitAutoRetryAfterRef.current = 0;
         recordGitSyncLog({
           action: "auto",
           status: "ok",
@@ -2246,6 +2328,9 @@ export function App() {
         showToast(t("git.msg.synced", { summary: res.summary }));
       } catch (err) {
         console.error("Git auto-sync failed:", err);
+        gitAutoErrorStreakRef.current = Math.min(gitAutoErrorStreakRef.current + 1, 5);
+        const backoffMs = Math.min(30 * 60_000, 2 * 60_000 * 2 ** (gitAutoErrorStreakRef.current - 1));
+        gitAutoRetryAfterRef.current = Date.now() + backoffMs;
         recordGitSyncLog({
           action: "auto",
           status: "error",
@@ -2639,6 +2724,51 @@ export function App() {
         },
       },
       {
+        id: "quick-capture",
+        label: t("quickCapture.cmdOpen"),
+        shortcut: formatShortcut(settings.shortcuts.quickCapture),
+        action: () => void toggleQuickCaptureWindow(),
+      },
+      {
+        id: "new-canvas",
+        label: t("canvas.newCanvas"),
+        shortcut: formatShortcut(settings.shortcuts.newCanvas),
+        action: () => openNewCanvasPrompt(),
+      },
+      {
+        id: "open-flashcards",
+        label: t("flashcards.cmdOpen"),
+        shortcut: formatShortcut(settings.shortcuts.openFlashcards),
+        action: () => setShowFlashcards(true),
+      },
+      {
+        id: "open-writing-stats",
+        label: t("stats.cmdOpen"),
+        shortcut: formatShortcut(settings.shortcuts.openWritingStats),
+        action: () => setShowWritingStats(true),
+      },
+      {
+        id: "extract-selection-link",
+        label: t("extract.cmdLink"),
+        shortcut: formatShortcut(settings.shortcuts.extractSelection),
+        action: () => handleExtractSelection(undefined, false),
+      },
+      {
+        id: "extract-selection-embed",
+        label: t("extract.cmdEmbed"),
+        action: () => handleExtractSelection(undefined, true),
+      },
+      {
+        id: "copy-block-link",
+        label: t("extract.cmdBlockLink"),
+        action: () => handleCopyBlockLink(),
+      },
+      {
+        id: "bookmark-current-heading",
+        label: t("bookmarks.cmdAddHeading"),
+        action: () => handleBookmarkActiveHeading(),
+      },
+      {
         id: "open-orphan-attachments",
         label: t("orphans.cmdOpen"),
         action: () => setShowOrphanAttachments(true),
@@ -2886,10 +3016,9 @@ export function App() {
     };
   }, [tabContextMenu]);
 
-  // Dynamic global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (showSettings) return; // SettingsModal handles its own keys / shortcut recording
+      if (showSettings) return;
 
       if (e.key === "Escape") {
         if (lightbox) setLightbox(null);
@@ -2910,7 +3039,6 @@ export function App() {
         return;
       }
 
-      // Built-in Cmd+1..9 direct tab navigation (1..8 = tab index, 9 = last tab)
       if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && !promptDialog && !lightbox) {
         let digit = 0;
         if (e.code && e.code.startsWith("Digit") && e.code.length === 6) {
@@ -2932,7 +3060,6 @@ export function App() {
         }
       }
 
-      // Built-in Ctrl+Tab / Ctrl+Shift+Tab tab cycling
       if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === "Tab" && !promptDialog && !lightbox) {
         const targetTab = getAdjacentTabPath(openTabs, activePath, e.shiftKey ? -1 : 1);
         if (targetTab) {
@@ -3068,6 +3195,21 @@ export function App() {
       } else if (matchesShortcut(e, sc.openNoteHistory)) {
         e.preventDefault();
         if (activePath) setShowNoteHistory((v) => !v);
+      } else if (matchesShortcut(e, sc.quickCapture)) {
+        e.preventDefault();
+        void toggleQuickCaptureWindow();
+      } else if (matchesShortcut(e, sc.newCanvas)) {
+        e.preventDefault();
+        openNewCanvasPrompt();
+      } else if (matchesShortcut(e, sc.openFlashcards)) {
+        e.preventDefault();
+        setShowFlashcards((v) => !v);
+      } else if (matchesShortcut(e, sc.openWritingStats)) {
+        e.preventDefault();
+        setShowWritingStats((v) => !v);
+      } else if (matchesShortcut(e, sc.extractSelection)) {
+        e.preventDefault();
+        handleExtractSelection(undefined, false);
       }
     };
 
@@ -3109,7 +3251,6 @@ export function App() {
     openSettingsAt,
   ]);
 
-  // Native macOS Menu Bar actions
   const menuHandlerRef = useRef<(actionId: string) => void>(() => {});
   menuHandlerRef.current = (actionId: string) => {
     switch (actionId) {
@@ -3142,6 +3283,15 @@ export function App() {
         break;
       case "new-folder":
         openNewFolderPrompt();
+        break;
+      case "new-canvas":
+        openNewCanvasPrompt();
+        break;
+      case "open-flashcards":
+        setShowFlashcards(true);
+        break;
+      case "open-writing-stats":
+        setShowWritingStats(true);
         break;
       case "rename-note":
         if (activePath) openRenamePath(activePath);
@@ -3224,17 +3374,21 @@ export function App() {
   };
 
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | null = null;
     listen<string>("menu-action", (event) => {
       menuHandlerRef.current(event.payload);
     })
       .then((fn) => {
-        unlisten = fn;
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
       })
-      .catch(() => {
-        // Running outside Tauri (e.g. plain Vite browser preview)
-      });
+      .catch(() => {});
     return () => {
+      disposed = true;
       if (unlisten) unlisten();
     };
   }, []);
@@ -3411,7 +3565,7 @@ export function App() {
     if (syncScrollUnlockTimerRef.current) window.clearTimeout(syncScrollUnlockTimerRef.current);
     syncScrollUnlockTimerRef.current = window.setTimeout(() => {
       syncingScrollRef.current = null;
-    }, 45);
+    }, 120);
   }, []);
 
   const handleSecondaryScrollRatio = useCallback((ratio: number) => {
@@ -3429,7 +3583,7 @@ export function App() {
     if (syncScrollUnlockTimerRef.current) window.clearTimeout(syncScrollUnlockTimerRef.current);
     syncScrollUnlockTimerRef.current = window.setTimeout(() => {
       syncingScrollRef.current = null;
-    }, 45);
+    }, 120);
   }, []);
 
   const handleSplitFollowLink = useCallback(
@@ -3566,6 +3720,180 @@ export function App() {
     setBookmarks((prev) =>
       prev.includes(relPath) ? prev.filter((p) => p !== relPath) : [relPath, ...prev]
     );
+    setBookmarkItems((prev) => toggleNoteBookmarkItem(prev, relPath));
+  }, []);
+
+  const openNewCanvasPrompt = useCallback(
+    (folder?: string) => {
+      if (!vaultPath) return;
+      const prefix = folder ? `${folder}/` : "";
+      setPromptInput(prefix ? `${prefix}` : "");
+      setPromptDialog({
+        title: t("canvas.newCanvas"),
+        placeholder: t("canvas.newCanvasPlaceholder"),
+        initialValue: prefix,
+        confirmLabel: t("app.dialog.create"),
+        onConfirm: async (val) => {
+          const clean = val.trim().replace(/\.canvas$/i, "");
+          if (!clean) return;
+          try {
+            const rel = await createNoteFile(vaultPath, `${clean}.canvas`);
+            await refreshVault(vaultPath);
+            await openNote(rel);
+          } catch (err) {
+            showToast(String(err));
+          }
+        },
+      });
+    },
+    [vaultPath, refreshVault, openNote, showToast]
+  );
+
+  const handleExtractSelection = useCallback(
+    (explicitText?: string, embed = false) => {
+      const curPath = activePathRef.current;
+      if (!vaultPath || !curPath || isCanvasPath(curPath)) return;
+      const selected = (explicitText ?? editorRef.current?.getSelectedText() ?? "").trim();
+      if (!selected) {
+        showToast(t("extract.noSelection"));
+        return;
+      }
+      const suggested = suggestExtractedNoteTitle(selected, t("extract.defaultTitle"));
+      setPromptInput(suggested);
+      setPromptDialog({
+        title: embed ? t("extract.modalTitleEmbed") : t("extract.modalTitleLink"),
+        placeholder: t("extract.titlePlaceholder"),
+        initialValue: suggested,
+        confirmLabel: t("extract.confirmBtn"),
+        onConfirm: async (val) => {
+          const title = val.trim();
+          if (!title) return;
+          try {
+            const targetRel = buildExtractedNotePath(curPath, title);
+            const content = buildExtractedNoteContent(title, selected);
+            const createdRel = await createNoteFile(vaultPath, targetRel, content);
+            const createdName =
+              createdRel.split("/").pop()?.replace(/\.md$/i, "") || title;
+            const replacement = buildReplacementLink(createdName, embed);
+            editorRef.current?.replaceSelection(replacement);
+            await refreshVault(vaultPath);
+            showToast(t("extract.successToast", { name: createdName }));
+          } catch (err) {
+            showToast(String(err));
+          }
+        },
+      });
+    },
+    [vaultPath, refreshVault, showToast]
+  );
+
+  const handleCopyBlockLink = useCallback(() => {
+    const curPath = activePathRef.current;
+    if (!curPath || isCanvasPath(curPath)) return;
+    const cursorInfo = editorRef.current?.getCursorLine();
+    if (!cursorInfo) return;
+    const { nextLine, blockId, added } = ensureBlockIdOnLine(cursorInfo.text);
+    if (added) {
+      const lines = noteContentRef.current.split(/\r?\n/);
+      if (cursorInfo.line >= 1 && cursorInfo.line <= lines.length) {
+        lines[cursorInfo.line - 1] = nextLine;
+        handleContentChange(lines.join("\n"));
+      }
+    }
+    const noteName = curPath.split("/").pop()?.replace(/\.md$/i, "") || curPath;
+    const wikilink = `[[${noteName}#^${blockId}]]`;
+    if (navigator.clipboard) {
+      void navigator.clipboard.writeText(wikilink);
+    }
+    showToast(t("extract.blockLinkCopied", { link: wikilink }));
+  }, [handleContentChange, showToast]);
+
+  const handleToggleBookmarkGroup = useCallback((groupId: string) => {
+    setBookmarkGroups((prev) =>
+      prev.map((g) => (g.id === groupId ? { ...g, collapsed: !g.collapsed } : g))
+    );
+  }, []);
+
+  const handleAddBookmarkGroup = useCallback((name: string) => {
+    setBookmarkGroups((prev) => [
+      ...prev,
+      { id: createBookmarkId(), name, collapsed: false },
+    ]);
+  }, []);
+
+  const handleDeleteBookmarkGroup = useCallback((groupId: string) => {
+    setBookmarkGroups((prev) => {
+      if (prev.length <= 1) return prev;
+      const next = prev.filter((g) => g.id !== groupId);
+      const fallbackId = next[0].id;
+      setBookmarkItems((items) =>
+        items.map((i) => (i.groupId === groupId ? { ...i, groupId: fallbackId } : i))
+      );
+      return next;
+    });
+  }, []);
+
+  const handleRemoveBookmarkItem = useCallback((id: string) => {
+    setBookmarkItems((prev) => {
+      const target = prev.find((i) => i.id === id);
+      if (target?.kind === "note" && target.path) {
+        setBookmarks((b) => b.filter((p) => p !== target.path));
+      }
+      return prev.filter((i) => i.id !== id);
+    });
+  }, []);
+
+  const handleBookmarkActiveHeading = useCallback(() => {
+    const curPath = activePathRef.current;
+    if (!curPath || isCanvasPath(curPath)) return;
+    const cursorLine = editorRef.current?.getCursorLine()?.line ?? 1;
+    let nearest = headings[0] || null;
+    for (const h of headings) {
+      if (h.line <= cursorLine) nearest = h;
+      else break;
+    }
+    if (!nearest) {
+      showToast(t("bookmarks.noHeadingFound"));
+      return;
+    }
+    setBookmarkItems((prev) =>
+      addHeadingBookmarkItem(prev, curPath, nearest.text, nearest.line, bookmarkGroups[0]?.id)
+    );
+    showToast(t("bookmarks.headingAdded", { heading: nearest.text }));
+  }, [headings, bookmarkGroups, showToast]);
+
+  const handleBookmarkSearch = useCallback(
+    (query: string) => {
+      setBookmarkItems((prev) =>
+        addSearchBookmarkItem(prev, query, bookmarkGroups[0]?.id)
+      );
+      showToast(t("bookmarks.searchSaved"));
+    },
+    [bookmarkGroups, showToast]
+  );
+
+  const handleSaveSnippet = useCallback(
+    (snippetText: string) => {
+      const targetGroup =
+        bookmarkGroups.find((g) => g.id === "snippets")?.id || bookmarkGroups[0]?.id;
+      setBookmarkItems((prev) =>
+        addSnippetBookmarkItem(prev, snippetText, activePathRef.current || undefined, targetGroup)
+      );
+      showToast(t("bookmarks.snippetSaved"));
+    },
+    [bookmarkGroups, showToast]
+  );
+
+  const handleInsertSnippet = useCallback((snippetText: string) => {
+    if (editorRef.current) {
+      editorRef.current.insertText(snippetText);
+    } else if (navigator.clipboard) {
+      void navigator.clipboard.writeText(snippetText);
+    }
+  }, []);
+
+  const handleRunSavedSearch = useCallback((_query: string) => {
+    setModalKind("search");
   }, []);
 
   const isBacklinksVisible =
@@ -3679,7 +4007,6 @@ export function App() {
               const reloaded = await readNoteFile(vaultPath, activePathRef.current);
               setNoteContent(reloaded);
             } catch {
-              // ignore
             }
           }
         }
@@ -3692,7 +4019,6 @@ export function App() {
     [vaultPath, tree, flushPendingSave, flushSplitPendingSave, refreshVault, showToast]
   );
 
-  // Discover known vaults from persisted workspaces + detected cloud vaults for 1-click switching
   useEffect(() => {
     if (!vaultPath) return;
     let active = true;
@@ -3776,6 +4102,8 @@ export function App() {
       outgoingLinks: activeNoteMeta?.outgoing_links || [],
       existingNoteKeys,
       bookmarks,
+      bookmarkGroups,
+      bookmarkItems,
       headings,
       graphNodes: vaultIndex.graph_nodes,
       graphEdges: vaultIndex.graph_edges,
@@ -3791,6 +4119,15 @@ export function App() {
       onMoveEntry: handleMoveEntry,
       onDeleteEntry: openDeleteConfirm,
       onToggleBookmark: handleToggleBookmark,
+      onToggleBookmarkGroup: handleToggleBookmarkGroup,
+      onAddBookmarkGroup: handleAddBookmarkGroup,
+      onDeleteBookmarkGroup: handleDeleteBookmarkGroup,
+      onRemoveBookmarkItem: handleRemoveBookmarkItem,
+      onBookmarkActiveHeading: handleBookmarkActiveHeading,
+      onBookmarkSearch: handleBookmarkSearch,
+      onRunSavedSearch: handleRunSavedSearch,
+      onInsertSnippet: handleInsertSnippet,
+      onCreateCanvas: openNewCanvasPrompt,
       onOpenInSplit: (p: string) => void openInSplitPane(p),
       onDuplicateNote: (p: string) => void handleDuplicateNote(p),
       onRevealEntry: handleRevealEntry,
@@ -3822,6 +4159,8 @@ export function App() {
       activeNoteMeta?.outgoing_links,
       existingNoteKeys,
       bookmarks,
+      bookmarkGroups,
+      bookmarkItems,
       headings,
       toggleDir,
       moveModuleToSide,
@@ -4430,7 +4769,19 @@ export function App() {
                     </span>
                   </div>
                 </div>
-                {editorMode === "preview" ? (
+                {isCanvasPath(activePath) ? (
+                  <Suspense fallback={<div className="dataview-empty">{t("wikilink.loading")}</div>}>
+                    <CanvasView
+                      vaultPath={vaultPath}
+                      canvasPath={activePath}
+                      content={noteContent}
+                      notes={vaultIndex.notes}
+                      assets={vaultIndex.assets}
+                      onChange={handleContentChange}
+                      onOpenNote={(rel) => void openNote(rel)}
+                    />
+                  </Suspense>
+                ) : editorMode === "preview" ? (
                   <MarkdownPreview
                     ref={previewRef}
                     notePath={activePath}
@@ -4475,6 +4826,8 @@ export function App() {
                     onPasteImageFile={handlePasteImageFile}
                     onLoadTransclusion={handleLoadTransclusion}
                     onScrollRatioChange={handlePrimaryScrollRatio}
+                    onExtractSelection={(txt) => handleExtractSelection(txt, false)}
+                    onSaveSnippet={handleSaveSnippet}
                   />
                 )}
               </div>
@@ -4781,6 +5134,64 @@ export function App() {
                 </span>
               </>
             )}
+            {settings.showWordGoalInStatusBar &&
+              (settings.noteWordGoal > 0 || settings.dailyWordGoal > 0) && (() => {
+                const useNoteGoal = settings.noteWordGoal > 0;
+                const curWords = useNoteGoal ? wordCount : Math.max(todayWordsBase, wordCount);
+                const targetGoal = useNoteGoal ? settings.noteWordGoal : settings.dailyWordGoal;
+                const prog = computeGoalProgress(curWords, targetGoal);
+                return (
+                  <>
+                    <span>·</span>
+                    <button
+                      type="button"
+                      className={`status-pill-btn status-goal-btn ${prog.reached ? "reached" : ""}`}
+                      onClick={() => setShowWritingStats(true)}
+                      title={t("stats.statusTooltip")}
+                    >
+                      <Target size={11} />
+                      <span>
+                        {curWords.toLocaleString()} / {targetGoal.toLocaleString()}{" "}
+                        {t("stats.wordsShort")}
+                      </span>
+                      <span className="status-goal-mini-bar">
+                        <span style={{ width: `${prog.percent}%` }} />
+                      </span>
+                    </button>
+                  </>
+                );
+              })()}
+            <span>·</span>
+            <button
+              type="button"
+              className="status-pill-btn"
+              onClick={() => setShowFlashcards(true)}
+              title={t("flashcards.cmdOpen")}
+              data-shortcut={formatShortcut(settings.shortcuts.openFlashcards) || undefined}
+            >
+              <Layers size={11} />
+              <span>{t("flashcards.statusLabel")}</span>
+            </button>
+            <button
+              type="button"
+              className="status-pill-btn"
+              onClick={() => setShowWritingStats(true)}
+              title={t("stats.cmdOpen")}
+              data-shortcut={formatShortcut(settings.shortcuts.openWritingStats) || undefined}
+            >
+              <BarChart3 size={11} />
+            </button>
+            {isTauri() && (
+              <button
+                type="button"
+                className="status-pill-btn"
+                onClick={() => void toggleQuickCaptureWindow()}
+                title={t("quickCapture.cmdOpen")}
+                data-shortcut={settings.quickCaptureShortcut}
+              >
+                <Zap size={11} />
+              </button>
+            )}
             {settings.editorKeymap === "vim" && vimMode && (
               <>
                 <span>·</span>
@@ -5052,11 +5463,40 @@ export function App() {
             open={showNoteHistory}
             vaultPath={vaultPath}
             notePath={activePath}
+            currentContent={noteContent}
+            onCopySnippet={handleCopyText}
             onRestoreContent={(restored, shortHash) => {
               handleContentChange(restored);
               showToast(t("history.restoredToast", { hash: shortHash }));
             }}
             onClose={() => setShowNoteHistory(false)}
+          />
+        </Suspense>
+      )}
+
+      {showFlashcards && vaultPath && (
+        <Suspense fallback={null}>
+          <FlashcardsModal
+            open={showFlashcards}
+            vaultPath={vaultPath}
+            activeNotePath={activePath}
+            onOpenNote={(rel, line) => void openNote(rel, { line })}
+            onClose={() => setShowFlashcards(false)}
+          />
+        </Suspense>
+      )}
+
+      {showWritingStats && vaultPath && (
+        <Suspense fallback={null}>
+          <WritingStatsModal
+            open={showWritingStats}
+            vaultPath={vaultPath}
+            activeNoteWords={wordCount}
+            dailyWordGoal={settings.dailyWordGoal}
+            noteWordGoal={settings.noteWordGoal}
+            showWordGoalInStatusBar={settings.showWordGoalInStatusBar}
+            onUpdateGoals={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
+            onClose={() => setShowWritingStats(false)}
           />
         </Suspense>
       )}

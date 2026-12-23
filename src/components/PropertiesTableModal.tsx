@@ -73,7 +73,6 @@ export function PropertiesTableModal({
     }
   }, [open]);
 
-  // Keep filter keys valid if vault changes and propertyKeys update
   useEffect(() => {
     if (propertyKeys.length === 0) {
       setPropFilters([]);
@@ -202,6 +201,15 @@ export function PropertiesTableModal({
     ]);
   };
 
+  const copyQueryTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (copyQueryTimerRef.current !== null) {
+        window.clearTimeout(copyQueryTimerRef.current);
+      }
+    };
+  }, []);
+
   const handleCopyQueryBlock = () => {
     const lines: string[] = ["```query"];
     if (folder) lines.push(`folder: ${folder}`);
@@ -215,7 +223,13 @@ export function PropertiesTableModal({
     lines.push("```");
     navigator.clipboard?.writeText(lines.join("\n"));
     setCopiedQuery(true);
-    setTimeout(() => setCopiedQuery(false), 1400);
+    if (copyQueryTimerRef.current !== null) {
+      window.clearTimeout(copyQueryTimerRef.current);
+    }
+    copyQueryTimerRef.current = window.setTimeout(() => {
+      copyQueryTimerRef.current = null;
+      setCopiedQuery(false);
+    }, 1400);
   };
 
   return (

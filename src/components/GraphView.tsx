@@ -106,7 +106,6 @@ export function filterGraphData(
   let subNodes = nodes;
   let subEdges = edges;
 
-  // 1. Local Ego-Network (1-3 hops BFS around activeNoteId)
   if (opts.localOnly && opts.activeNoteId && nodes.some((n) => n.id === opts.activeNoteId)) {
     const adj = new Map<string, string[]>();
     for (const e of subEdges) {
@@ -143,7 +142,6 @@ export function filterGraphData(
     subEdges = subEdges.filter((e) => visited.has(e.source) && visited.has(e.target));
   }
 
-  // 2. Folder filter
   if (opts.folder) {
     const prefix = `${opts.folder.toLowerCase()}/`;
     const inFolder = new Set(
@@ -155,7 +153,6 @@ export function filterGraphData(
     subEdges = subEdges.filter((e) => inFolder.has(e.source) && inFolder.has(e.target));
   }
 
-  // 3. Text / Tag query filter
   const q = opts.query.trim().toLowerCase();
   if (q) {
     const cleanTag = q.startsWith("#") ? q.slice(1) : q;
@@ -172,7 +169,6 @@ export function filterGraphData(
     subEdges = subEdges.filter((e) => matched.has(e.source) && matched.has(e.target));
   }
 
-  // 4. Hide orphans (nodes with 0 incident edges in the current filtered graph)
   if (opts.hideOrphans) {
     const connected = new Set<string>();
     for (const e of subEdges) {
@@ -430,7 +426,6 @@ export const GraphView = memo(function GraphView({
           }
         }
       } else {
-        // Spatial hash grid for O(N) approximate repulsion on large vaults
         const cellSize = 180;
         const maxDistSq = cellSize * cellSize * 2.25;
         const grid = new Map<number, number[]>();
@@ -580,8 +575,6 @@ export const GraphView = memo(function GraphView({
       lastFrameTime = now;
       const smoothFactor = 1 - Math.exp(-14 * dt);
 
-      // Keep ambient breathing alive only while pointer interacts with the canvas;
-      // pause to 0% CPU when settled and idle (both in dock and in full modal).
       const isSettling = asyncSettleIdx < totalSettleSteps;
       const isRevealing = revealDuration > 0 && now - mountTime < revealDuration + 320;
       const isAmbientActive = !prefersReducedMotion && mouseWorldRef.current !== null;
@@ -626,7 +619,6 @@ export const GraphView = memo(function GraphView({
       const focusId = hoveredId || null;
       const focusNeighbors = focusId ? adjacency.get(focusId) : null;
 
-      // Smoothly interpolate hover focus dimming (frame-rate independent)
       const targetBlend = focusId ? 1 : 0;
       focusBlend += (targetBlend - focusBlend) * smoothFactor;
       if (Math.abs(targetBlend - focusBlend) < 0.005) {
@@ -669,7 +661,6 @@ export const GraphView = memo(function GraphView({
       const magnetRadius = 110 / zoom;
       const magnetRadiusSq = magnetRadius * magnetRadius;
 
-      // Precompute rendered node positions once per frame (O(V) instead of O(2E + V))
       const renderedPos = new Map<string, [number, number]>();
       for (const n of simNodes) {
         let x = avgX + (n.x - avgX) * bloomScale;
@@ -692,7 +683,6 @@ export const GraphView = memo(function GraphView({
         renderedPos.set(n.id, [x, y]);
       }
 
-      // World-space viewport bounds for culling off-screen edges & nodes
       const cullPad = 48 / zoom;
       const viewMinX = -panRef.current.x / zoom - cullPad;
       const viewMaxX = (width - panRef.current.x) / zoom + cullPad;
@@ -716,7 +706,6 @@ export const GraphView = memo(function GraphView({
           const [sx, sy] = sp;
           const [tx, ty] = tp;
 
-          // Viewport culling: skip edges whose bounding box doesn't intersect viewport
           if (
             (sx < viewMinX && tx < viewMinX) ||
             (sx > viewMaxX && tx > viewMaxX) ||
@@ -779,7 +768,6 @@ export const GraphView = memo(function GraphView({
           (0.65 + (0.88 - 0.65) * focusBlend) * edgeReveal
         );
 
-        // Animated light pulses traveling along highlighted edges
         if (!prefersReducedMotion && pulseEdges.length > 0) {
           ctx.fillStyle = accent;
           ctx.globalAlpha = 0.85 * edgeReveal;
@@ -942,15 +930,33 @@ export const GraphView = memo(function GraphView({
 
     scheduleRender();
 
+    const onWindowBlur = () => {
+      if (mouseWorldRef.current !== null || hoveredIdRef.current !== null) {
+        mouseWorldRef.current = null;
+        hoveredIdRef.current = null;
+        dragNodeRef.current = null;
+        panRef.current.dragging = false;
+        scheduleRender();
+      }
+    };
+    window.addEventListener("blur", onWindowBlur);
+
     return () => {
       isDisposed = true;
       if (animId) cancelAnimationFrame(animId);
+      if (mouseIdleTimerRef.current !== null) {
+        window.clearTimeout(mouseIdleTimerRef.current);
+        mouseIdleTimerRef.current = null;
+      }
       ro.disconnect();
       mo.disconnect();
       reducedMotionQuery?.removeEventListener?.("change", onReducedMotionChange);
       document.removeEventListener("visibilitychange", onVisChange);
+      window.removeEventListener("blur", onWindowBlur);
     };
   }, [filteredNodes, filteredEdges, isModal, computeFitTransform]);
+
+  const mouseIdleTimerRef = useRef<number | null>(null);
 
   const screenToWorld = (clientX: number, clientY: number) => {
     const rect = canvasRectRef.current;
@@ -975,6 +981,16 @@ export const GraphView = memo(function GraphView({
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const { x, y } = screenToWorld(e.clientX, e.clientY);
     mouseWorldRef.current = { x, y };
+    if (mouseIdleTimerRef.current !== null) {
+      window.clearTimeout(mouseIdleTimerRef.current);
+    }
+    mouseIdleTimerRef.current = window.setTimeout(() => {
+      mouseIdleTimerRef.current = null;
+      if (!dragNodeRef.current && !panRef.current.dragging && mouseWorldRef.current !== null) {
+        mouseWorldRef.current = null;
+        scheduleRenderRef.current();
+      }
+    }, 1200);
     if (dragNodeRef.current) {
       const distMoved = Math.hypot(
         e.clientX - pointerDownRef.current.x,
@@ -1165,15 +1181,31 @@ export const GraphView = memo(function GraphView({
           ref={canvasRef}
           className="graph-canvas"
           style={{ cursor: cursorStyle }}
+          onMouseEnter={() => {
+            const canvas = canvasRef.current;
+            if (canvas) {
+              const r = canvas.getBoundingClientRect();
+              canvasRectRef.current = { left: r.left, top: r.top };
+            }
+          }}
           onMouseMove={handleMouseMove}
           onMouseDown={handleMouseDown}
           onMouseUp={handleMouseUp}
           onMouseLeave={() => {
+            if (mouseIdleTimerRef.current !== null) {
+              window.clearTimeout(mouseIdleTimerRef.current);
+              mouseIdleTimerRef.current = null;
+            }
+            const hadState =
+              mouseWorldRef.current !== null ||
+              hoveredIdRef.current !== null ||
+              dragNodeRef.current !== null ||
+              panRef.current.dragging;
             mouseWorldRef.current = null;
             dragNodeRef.current = null;
             panRef.current.dragging = false;
-            if (hoveredIdRef.current !== null) {
-              hoveredIdRef.current = null;
+            hoveredIdRef.current = null;
+            if (hadState) {
               scheduleRenderRef.current();
             }
             setCursorStyle("grab");

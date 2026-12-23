@@ -51,7 +51,14 @@ export type SettingsTab =
   | "editorShortcuts"
   | "layout";
 
-const ALL_MODULES: PanelModuleId[] = ["files", "tags", "backlinks", "outline", "graph"];
+const ALL_MODULES: PanelModuleId[] = [
+  "files",
+  "tags",
+  "bookmarks",
+  "backlinks",
+  "outline",
+  "graph",
+];
 const SHORTCUT_IDS = Object.keys(SHORTCUT_LABELS) as ShortcutActionId[];
 const ALL_EDITOR_SHORTCUT_IDS = Object.keys(EDITOR_SHORTCUT_LABELS) as EditorShortcutId[];
 
@@ -138,7 +145,6 @@ export function SettingsModal({
   const [recordingDraft, setRecordingDraft] = useState(false);
   const [conflictMsg, setConflictMsg] = useState<string | null>(null);
 
-  // Custom shortcut editor form state
   const [showCustomForm, setShowCustomForm] = useState(false);
   const [editingCustomId, setEditingCustomId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
@@ -187,7 +193,6 @@ export function SettingsModal({
           setConflictMsg(null);
           return;
         }
-        // Pressing Backspace/Delete without modifiers clears the shortcut
         if (
           (e.key === "Backspace" || e.key === "Delete") &&
           !e.metaKey &&

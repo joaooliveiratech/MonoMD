@@ -67,11 +67,6 @@ function parseAligns(line: string): string[] {
   });
 }
 
-/**
- * Produces clean, standard, portable Markdown from a vault note:
- * strips YAML frontmatter, converts `[[Target|Alias]]` / `[[Target]]` to plain text,
- * and optionally expands note transclusions inline.
- */
 export async function buildCleanMarkdown(
   markdown: string,
   loadTransclusion?: TransclusionLoader
@@ -104,7 +99,6 @@ export async function buildCleanMarkdown(
       }
     }
 
-    // Convert wikilinks outside inline code to clean text
     const codeStash: string[] = [];
     const maskedLine = line.replace(/`[^`\n]+`/g, (m) => {
       const idx = codeStash.length;
@@ -202,14 +196,6 @@ export interface ExportHtmlOptions {
   renderMermaid?: (code: string) => Promise<{ svg: string } | { error: string }>;
 }
 
-/**
- * Renders the note into a 100% offline, self-contained HTML document with:
- * - Active theme CSS tokens & print-ready pagination
- * - Syntax-highlighted code blocks
- * - Inline rendered Mermaid SVGs
- * - Expanded note/section transclusions
- * - Rendered Dataview query tables
- */
 export async function buildStandaloneHtml(opts: ExportHtmlOptions): Promise<string> {
   const {
     title,
@@ -240,7 +226,6 @@ export async function buildStandaloneHtml(opts: ExportHtmlOptions): Promise<stri
     return inlined;
   };
 
-  // Pre-collect image references so inline rendering can stay synchronous
   const imageTargets = new Set<string>();
   for (const m of markdown.matchAll(/!\[\[([^\]|\n]+)(?:\|[^\]\n]+)?\]\]/g)) {
     if (isImageTarget(m[1])) imageTargets.add(m[1].trim());
@@ -327,7 +312,6 @@ export async function buildStandaloneHtml(opts: ExportHtmlOptions): Promise<stri
   const htmlBlocks: string[] = [];
   let i = 0;
 
-  // Frontmatter
   if (lines.length >= 3 && lines[0].trim() === "---") {
     let closeIdx = -1;
     for (let k = 1; k < Math.min(lines.length, 120); k++) {
@@ -401,7 +385,6 @@ export async function buildStandaloneHtml(opts: ExportHtmlOptions): Promise<stri
       continue;
     }
 
-    // Standalone transclusion
     const transMatch = /^!\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]$/.exec(trimmed);
     if (transMatch && !isImageTarget(transMatch[1])) {
       const parsed = parseTransclusionTarget(transMatch[1], transMatch[2]);
@@ -425,7 +408,6 @@ export async function buildStandaloneHtml(opts: ExportHtmlOptions): Promise<stri
       }
     }
 
-    // Block Math $$...$$
     if (trimmed.startsWith("$$")) {
       const singleMath = /^\$\$(.+?)\$\$$/.exec(trimmed);
       if (singleMath && singleMath[1].trim()) {
@@ -724,12 +706,8 @@ ${htmlBlocks.join("\n")}
 </html>`;
 }
 
-/**
- * Opens the native macOS Print / Save as PDF dialog for a rendered standalone HTML document.
- */
 export async function printStandaloneHtmlToPdf(html: string): Promise<void> {
   const iframe = document.createElement("iframe");
-  // Disallow script execution inside the print iframe while allowing parent print()
   iframe.setAttribute("sandbox", "allow-same-origin allow-modals");
   iframe.style.position = "fixed";
   iframe.style.right = "0";

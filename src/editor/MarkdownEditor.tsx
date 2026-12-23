@@ -16,7 +16,36 @@ import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { languages } from "@codemirror/language-data";
 import { autocompletion } from "@codemirror/autocomplete";
 import { searchKeymap, selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
-import { Bold, Italic, Code, Link2, Strikethrough, Highlighter } from "lucide-react";
+import {
+  AlignCenter,
+  AlignLeft,
+  AlignRight,
+  ArrowDownAZ,
+  ArrowUpZA,
+  Bold,
+  BookmarkPlus,
+  Code,
+  Columns2,
+  FileOutput,
+  Highlighter,
+  Italic,
+  Link2,
+  Rows2,
+  Strikethrough,
+  Table2,
+  Trash2,
+} from "lucide-react";
+import {
+  deleteTableColumn,
+  deleteTableRow,
+  formatTableAtCursor,
+  insertTableColumn,
+  insertTableRow,
+  navigateTableCell,
+  parseMarkdownTableAtPos,
+  setTableColumnAlignment,
+  sortTableByColumn,
+} from "./tableEditor";
 import {
   computeAllHeadingFoldRanges,
   createLivePreviewExtensions,
@@ -75,10 +104,12 @@ function extractExternalUrlFromTarget(targetEl: HTMLElement | null): string | nu
 export interface MarkdownEditorHandle {
   focus: () => void;
   goToLine: (line: number) => void;
+  getScrollRatio: () => number;
   setScrollRatio: (ratio: number) => void;
   insertText: (text: string) => void;
   getSelectedText: () => string;
   replaceSelection: (text: string) => void;
+  getCursorLine: () => { line: number; text: string } | null;
   getContent: () => string | null;
   flushContent: () => string | null;
   foldAll: () => void;
@@ -113,6 +144,8 @@ interface MarkdownEditorProps {
   onPasteImageFile?: (file: File) => Promise<string | null>;
   onLoadTransclusion?: TransclusionLoader;
   onScrollRatioChange?: (ratio: number) => void;
+  onExtractSelection?: (selectedText: string) => void;
+  onSaveSnippet?: (selectedText: string) => void;
 }
 
 interface SelectionToolbarState {
@@ -164,6 +197,29 @@ function buildNoteKeySet(notes: NoteMeta[]): Set<string> {
     set.add(n.path.replace(/\.md$/i, "").toLowerCase());
   }
   return set;
+}
+
+function setsEqual(a: Set<string>, b: Set<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const v of a) {
+    if (!b.has(v)) return false;
+  }
+  return true;
+}
+
+function recordsShallowEqual(
+  a: Record<string, string>,
+  b: Record<string, string>
+): boolean {
+  if (a === b) return true;
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  if (aKeys.length !== bKeys.length) return false;
+  for (let i = 0; i < aKeys.length; i++) {
+    const k = aKeys[i];
+    if (a[k] !== b[k]) return false;
+  }
+  return true;
 }
 
 function toggleWrapInView(view: EditorView, before: string, after: string): boolean {
@@ -356,7 +412,6 @@ function continueMarkdownListOnEnter(view: EditorView): boolean {
   const line = view.state.doc.lineAt(sel.head);
   if (isLineInCachedCodeBlock(view.state, line.number)) return false;
 
-  // Blockquote / callout continuation: "> text" -> "\n> ", empty "> " -> clear line
   const quoteMatch = /^(\s*>\s?)(.*)$/.exec(line.text);
   if (quoteMatch && sel.head >= line.from + quoteMatch[1].length) {
     if (quoteMatch[2].trim() === "") {
@@ -376,11 +431,9 @@ function continueMarkdownListOnEnter(view: EditorView): boolean {
     return true;
   }
 
-  // Task list: - [ ] item or - [x] item
   const taskMatch = /^(\s*)([-*+])\s+\[[ xX]\]\s+(.*)$/.exec(line.text);
   if (taskMatch && sel.head >= line.from + taskMatch[1].length + 6) {
     if (taskMatch[3].trim() === "") {
-      // Clear empty task item
       view.dispatch({
         changes: { from: line.from, to: line.to, insert: "" },
         selection: { anchor: line.from },
@@ -396,7 +449,6 @@ function continueMarkdownListOnEnter(view: EditorView): boolean {
     return true;
   }
 
-  // Unordered list: - item
   const ulMatch = /^(\s*)([-*+])\s+(.*)$/.exec(line.text);
   if (ulMatch && sel.head >= line.from + ulMatch[1].length + 2) {
     if (ulMatch[3].trim() === "") {
@@ -415,7 +467,6 @@ function continueMarkdownListOnEnter(view: EditorView): boolean {
     return true;
   }
 
-  // Ordered list: 1. item
   const olMatch = /^(\s*)(\d+)\.\s+(.*)$/.exec(line.text);
   if (olMatch && sel.head >= line.from + olMatch[1].length + olMatch[2].length + 2) {
     if (olMatch[3].trim() === "") {
@@ -465,6 +516,8 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
       onPasteImageFile,
       onLoadTransclusion,
       onScrollRatioChange,
+      onExtractSelection,
+      onSaveSnippet,
     },
     ref
   ) {
@@ -484,9 +537,26 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
     const restoringFoldsRef = useRef(false);
     const isPointerSelectingRef = useRef(false);
     const lastEmittedContentRef = useRef<string | null>(null);
+    const recentEmittedContentsRef = useRef<string[]>([]);
     const lastPropContentRef = useRef<string>(content);
     const pendingContentEmitRef = useRef<number | null>(null);
     const hasUnemittedDocRef = useRef(false);
+    const lastDispatchedNoteKeysRef = useRef<Set<string> | null>(null);
+    const lastDispatchedAssetsRef = useRef<{
+      assets: Record<string, string>;
+      notePath: string;
+    } | null>(null);
+    const programmaticScrollRef = useRef(false);
+    const programmaticScrollTimerRef = useRef<number | null>(null);
+
+    const recordEmittedContent = (text: string) => {
+      lastEmittedContentRef.current = text;
+      const list = recentEmittedContentsRef.current;
+      if (list[list.length - 1] !== text) {
+        list.push(text);
+        if (list.length > 8) list.shift();
+      }
+    };
     const shortcutsRef = useRef(editorShortcuts);
     const customShortcutsRef = useRef(customShortcuts);
     const onChangeRef = useRef(onChange);
@@ -508,6 +578,14 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
       x: 0,
       y: 0,
     });
+    const [tableBar, setTableBar] = useState<{
+      visible: boolean;
+      x: number;
+      y: number;
+      col: number;
+      colCount: number;
+      align: "left" | "center" | "right";
+    }>({ visible: false, x: 0, y: 0, col: 0, colCount: 0, align: "left" });
     const [toolbarFocused, setToolbarFocused] = useState(false);
     const [toolbarIdx, setToolbarIdx] = useState(0);
     const toolbarVisibleRef = useRef(false);
@@ -714,6 +792,34 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
             return false;
           },
         },
+        {
+          key: "Tab",
+          run: (view) => navigateTableCell(view, 1),
+        },
+        {
+          key: "Shift-Tab",
+          run: (view) => navigateTableCell(view, -1),
+        },
+        {
+          key: "Alt-Shift-ArrowDown",
+          run: (view) => insertTableRow(view, "below"),
+        },
+        {
+          key: "Alt-Shift-ArrowUp",
+          run: (view) => insertTableRow(view, "above"),
+        },
+        {
+          key: "Alt-Shift-ArrowRight",
+          run: (view) => insertTableColumn(view, "right"),
+        },
+        {
+          key: "Alt-Shift-ArrowLeft",
+          run: (view) => insertTableColumn(view, "left"),
+        },
+        {
+          key: "Alt-Shift-Backspace",
+          run: (view) => deleteTableRow(view),
+        },
         indentWithTab,
         ...defaultKeymap,
         ...historyKeymap,
@@ -730,7 +836,6 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
         if (!view) return;
         const clamped = Math.max(1, Math.min(lineNumber, view.state.doc.lines));
         const line = view.state.doc.line(clamped);
-        // Only unfold headings whose range actually encloses target line
         const allRanges = computeAllHeadingFoldRanges(view.state.doc);
         const enclosingLines = new Set<number>();
         for (const hLine of canonicalFoldedLinesRef.current) {
@@ -757,12 +862,27 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
         });
         view.focus();
       },
+      getScrollRatio() {
+        const view = viewRef.current;
+        if (!view) return 0;
+        const el = view.scrollDOM;
+        const maxScroll = el.scrollHeight - el.clientHeight;
+        return maxScroll > 0 ? Math.max(0, Math.min(1, el.scrollTop / maxScroll)) : 0;
+      },
       setScrollRatio(ratio: number) {
         const view = viewRef.current;
         if (!view) return;
         const el = view.scrollDOM;
         const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+        programmaticScrollRef.current = true;
         el.scrollTop = Math.max(0, Math.min(1, ratio)) * maxScroll;
+        if (programmaticScrollTimerRef.current !== null) {
+          window.clearTimeout(programmaticScrollTimerRef.current);
+        }
+        programmaticScrollTimerRef.current = window.setTimeout(() => {
+          programmaticScrollRef.current = false;
+          programmaticScrollTimerRef.current = null;
+        }, 80);
       },
       insertText(text: string) {
         const view = viewRef.current;
@@ -780,6 +900,12 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
         const { from, to } = view.state.selection.main;
         if (from === to) return "";
         return view.state.doc.sliceString(from, to);
+      },
+      getCursorLine() {
+        const view = viewRef.current;
+        if (!view) return null;
+        const line = view.state.doc.lineAt(view.state.selection.main.head);
+        return { line: line.number, text: line.text };
       },
       replaceSelection(text: string) {
         const view = viewRef.current;
@@ -805,7 +931,7 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
         const text = view.state.doc.toString();
         if (hasUnemittedDocRef.current || text !== lastEmittedContentRef.current) {
           hasUnemittedDocRef.current = false;
-          lastEmittedContentRef.current = text;
+          recordEmittedContent(text);
           onChangeRef.current(text);
         }
         return text;
@@ -857,6 +983,46 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
       setToolbar((t) => ({ ...t, visible: false }));
     };
 
+    const scheduleTableBarMeasure = (view: EditorView) => {
+      if (modeRef.current === "live") {
+        setTableBar((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+        return;
+      }
+      const sel = view.state.selection.main;
+      const parsed = parseMarkdownTableAtPos(view.state, sel.head);
+      if (!parsed) {
+        setTableBar((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+        return;
+      }
+      view.requestMeasure({
+        read(v) {
+          const curParsed = parseMarkdownTableAtPos(v.state, v.state.selection.main.head);
+          if (!curParsed) return null;
+          const coords = v.coordsAtPos(curParsed.from);
+          const containerRect = containerRef.current?.getBoundingClientRect();
+          if (!coords || !containerRect) return null;
+          return { coords, containerRect, parsed: curParsed };
+        },
+        write(measured) {
+          if (!measured) {
+            setTableBar((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+            return;
+          }
+          const { coords, containerRect, parsed: p } = measured;
+          const topSpace = coords.top - containerRect.top;
+          const y = topSpace < 44 ? Math.max(8, coords.bottom - containerRect.top + 8) : topSpace - 38;
+          setTableBar({
+            visible: true,
+            x: Math.max(16, Math.min(coords.left - containerRect.left, containerRect.width - 340)),
+            y: Math.max(8, y),
+            col: p.cursorCol,
+            colCount: p.headers.length,
+            align: p.alignments[p.cursorCol] || "left",
+          });
+        },
+      });
+    };
+
     const scheduleToolbarMeasure = (view: EditorView) => {
       if (isPointerSelectingRef.current) return;
       const sel = view.state.selection.main;
@@ -905,7 +1071,6 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
       });
     };
 
-    // Quick-key handling while selection toolbar is keyboard-focused
     useEffect(() => {
       if (!toolbarFocused) return;
       const onKey = (e: KeyboardEvent) => {
@@ -1220,7 +1385,7 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
                 if (!currentView || !hasUnemittedDocRef.current) return;
                 hasUnemittedDocRef.current = false;
                 const nextDoc = currentView.state.doc.toString();
-                lastEmittedContentRef.current = nextDoc;
+                recordEmittedContent(nextDoc);
                 onChangeRef.current(nextDoc);
               }, 90);
 
@@ -1263,7 +1428,6 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
                 const nextLines = Array.from(nextSet).sort((a, b) => a - b);
                 canonicalFoldedLinesRef.current = nextLines;
                 onFoldedLinesChangeRef.current(nextLines);
-                // If a parent heading was unfolded, re-apply any nested child folds still in canonical state
                 if (sawUnfold && nextLines.length > 0) {
                   const targetView = update.view;
                   queueMicrotask(() => {
@@ -1278,6 +1442,7 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
 
             if (update.selectionSet || update.docChanged) {
               scheduleToolbarMeasure(update.view);
+              scheduleTableBarMeasure(update.view);
             }
           }),
         ],
@@ -1289,8 +1454,11 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
       });
       viewRef.current = view;
       lastEmittedContentRef.current = content;
+      recentEmittedContentsRef.current = [content];
       lastPropContentRef.current = content;
       hasUnemittedDocRef.current = false;
+      lastDispatchedNoteKeysRef.current = buildNoteKeySet(notesRef.current);
+      lastDispatchedAssetsRef.current = { assets: assetsRef.current, notePath };
       canonicalFoldedLinesRef.current = foldedLinesRef.current;
 
       const finishPointerSelection = () => {
@@ -1307,6 +1475,7 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
           setToolbarFocused(false);
           setToolbar((prev) => (prev.visible ? { ...prev, visible: false } : prev));
         }
+        if (programmaticScrollRef.current) return;
         if (onScrollRatioChangeRef.current) {
           const el = view.scrollDOM;
           const maxScroll = el.scrollHeight - el.clientHeight;
@@ -1322,7 +1491,7 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
         if (hasUnemittedDocRef.current && viewRef.current === view) {
           hasUnemittedDocRef.current = false;
           const nextDoc = view.state.doc.toString();
-          lastEmittedContentRef.current = nextDoc;
+          recordEmittedContent(nextDoc);
           onChangeRef.current(nextDoc);
         }
       };
@@ -1342,6 +1511,11 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
       }
 
       return () => {
+        if (programmaticScrollTimerRef.current !== null) {
+          window.clearTimeout(programmaticScrollTimerRef.current);
+          programmaticScrollTimerRef.current = null;
+        }
+        programmaticScrollRef.current = false;
         if (pendingContentEmitRef.current !== null) {
           window.clearTimeout(pendingContentEmitRef.current);
           pendingContentEmitRef.current = null;
@@ -1349,7 +1523,7 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
         if (hasUnemittedDocRef.current) {
           hasUnemittedDocRef.current = false;
           const nextDoc = view.state.doc.toString();
-          lastEmittedContentRef.current = nextDoc;
+          recordEmittedContent(nextDoc);
           onChangeRef.current(nextDoc);
         }
         isPointerSelectingRef.current = false;
@@ -1360,14 +1534,17 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
         view.destroy();
         viewRef.current = null;
       };
-      // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [notePath]);
 
-    // Sync external content changes (e.g., Split View same-note sync, template insert, reload)
     useEffect(() => {
       const prevProp = lastPropContentRef.current;
       lastPropContentRef.current = content;
       if (content === lastEmittedContentRef.current) return;
+      const recentIdx = recentEmittedContentsRef.current.indexOf(content);
+      if (recentIdx !== -1) {
+        recentEmittedContentsRef.current.splice(0, recentIdx + 1);
+        return;
+      }
       if (hasUnemittedDocRef.current && content === prevProp) return;
       const view = viewRef.current;
       if (!view) return;
@@ -1379,6 +1556,7 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
         }
         hasUnemittedDocRef.current = false;
         lastEmittedContentRef.current = content;
+        recentEmittedContentsRef.current = [content];
         const prevHead = Math.min(view.state.selection.main.head, content.length);
         view.dispatch({
           changes: { from: 0, to: cur.length, insert: content },
@@ -1393,7 +1571,6 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
       }
     }, [content]);
 
-    // Sync external fold changes (e.g., state.json hydration, Split View sync, Preview -> Live)
     useEffect(() => {
       if (arraysEqual(foldedLines, canonicalFoldedLinesRef.current)) return;
       canonicalFoldedLinesRef.current = foldedLines;
@@ -1419,10 +1596,24 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
       };
     }, [editorKeymap, notePath, onVimModeChange]);
 
+    const prevModeForEffectRef = useRef<EditorMode>(mode);
     useEffect(() => {
+      if (prevModeForEffectRef.current === mode) return;
+      prevModeForEffectRef.current = mode;
       const view = viewRef.current;
       if (!view) return;
+      const head = view.state.selection.main.head;
       view.dispatch({ effects: setEditorModeEffect.of(mode) });
+      view.requestMeasure();
+      requestAnimationFrame(() => {
+        if (viewRef.current !== view) return;
+        view.dispatch({
+          effects: EditorView.scrollIntoView(
+            Math.min(head, view.state.doc.length),
+            { y: "nearest" }
+          ),
+        });
+      });
     }, [mode]);
 
     useEffect(() => {
@@ -1434,17 +1625,29 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
     useEffect(() => {
       const view = viewRef.current;
       if (!view) return;
-      view.dispatch({
-        effects: [
-          setExistingNotesEffect.of(buildNoteKeySet(notes)),
-          setVaultNotesEffect.of(notes),
-        ],
-      });
+      const nextKeys = buildNoteKeySet(notes);
+      const prevKeys = lastDispatchedNoteKeysRef.current;
+      const keysChanged = !prevKeys || !setsEqual(prevKeys, nextKeys);
+      lastDispatchedNoteKeysRef.current = nextKeys;
+      const doc = view.state.doc;
+      const hasFrontmatter = doc.lines > 0 && doc.line(1).text.trim() === "---";
+      const needsVaultNotes =
+        keysChanged || hasFrontmatter || doc.toString().includes("```query");
+      if (!keysChanged && !needsVaultNotes) return;
+      const effects = keysChanged
+        ? [setExistingNotesEffect.of(nextKeys), setVaultNotesEffect.of(notes)]
+        : [setVaultNotesEffect.of(notes)];
+      view.dispatch({ effects });
     }, [notes]);
 
     useEffect(() => {
       const view = viewRef.current;
       if (!view) return;
+      const prev = lastDispatchedAssetsRef.current;
+      if (prev && prev.notePath === notePath && recordsShallowEqual(prev.assets, assets)) {
+        return;
+      }
+      lastDispatchedAssetsRef.current = { assets, notePath };
       view.dispatch({ effects: setVaultAssetsEffect.of({ assets, notePath }) });
     }, [assets, notePath]);
 
@@ -1464,7 +1667,6 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
           buildCustomKeymap(editorShortcuts, customShortcuts)
         ),
       });
-      // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [editorShortcuts, customShortcuts]);
 
     const renderToolbarIcon = (id: (typeof TOOLBAR_ACTIONS)[number]["id"]) => {
@@ -1511,12 +1713,191 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
                 {renderToolbarIcon(act.id)}
               </button>
             ))}
+            {onExtractSelection && (
+              <button
+                type="button"
+                title={t("extract.toolbarTitle")}
+                onClick={() => {
+                  const view = viewRef.current;
+                  if (!view) return;
+                  const { from, to } = view.state.selection.main;
+                  const txt = view.state.doc.sliceString(from, to);
+                  if (txt.trim()) onExtractSelection(txt);
+                }}
+              >
+                <FileOutput size={13} />
+              </button>
+            )}
+            {onSaveSnippet && (
+              <button
+                type="button"
+                title={t("bookmarks.saveSnippetTitle")}
+                onClick={() => {
+                  const view = viewRef.current;
+                  if (!view) return;
+                  const { from, to } = view.state.selection.main;
+                  const txt = view.state.doc.sliceString(from, to);
+                  if (txt.trim()) onSaveSnippet(txt);
+                }}
+              >
+                <BookmarkPlus size={13} />
+              </button>
+            )}
             <span
               className="selection-toolbar-hint"
               title={t("editor.toolbarHint")}
             >
               {toolbarFocused ? "←→ ↵" : "⌘."}
             </span>
+          </div>
+        )}
+        {tableBar.visible && !toolbar.visible && (
+          <div
+            className="table-floating-toolbar"
+            style={{ left: tableBar.x, top: tableBar.y }}
+            onMouseDown={(e) => e.preventDefault()}
+          >
+            <button
+              type="button"
+              title={t("table.addRowBelow")}
+              onClick={() => {
+                const v = viewRef.current;
+                if (v) {
+                  insertTableRow(v, "below");
+                  v.focus();
+                }
+              }}
+            >
+              <Rows2 size={13} />
+              <span>+R</span>
+            </button>
+            <button
+              type="button"
+              title={t("table.deleteRow")}
+              onClick={() => {
+                const v = viewRef.current;
+                if (v) {
+                  deleteTableRow(v);
+                  v.focus();
+                }
+              }}
+            >
+              <Trash2 size={12} />
+              <span>R</span>
+            </button>
+            <button
+              type="button"
+              title={t("table.addColRight")}
+              onClick={() => {
+                const v = viewRef.current;
+                if (v) {
+                  insertTableColumn(v, "right");
+                  v.focus();
+                }
+              }}
+            >
+              <Columns2 size={13} />
+              <span>+C</span>
+            </button>
+            {tableBar.colCount > 1 && (
+              <button
+                type="button"
+                title={t("table.deleteCol")}
+                onClick={() => {
+                  const v = viewRef.current;
+                  if (v) {
+                    deleteTableColumn(v);
+                    v.focus();
+                  }
+                }}
+              >
+                <Trash2 size={12} />
+                <span>C</span>
+              </button>
+            )}
+            <span className="table-toolbar-sep" />
+            <button
+              type="button"
+              className={tableBar.align === "left" ? "active" : ""}
+              title={t("table.alignLeft")}
+              onClick={() => {
+                const v = viewRef.current;
+                if (v) {
+                  setTableColumnAlignment(v, "left");
+                  v.focus();
+                }
+              }}
+            >
+              <AlignLeft size={13} />
+            </button>
+            <button
+              type="button"
+              className={tableBar.align === "center" ? "active" : ""}
+              title={t("table.alignCenter")}
+              onClick={() => {
+                const v = viewRef.current;
+                if (v) {
+                  setTableColumnAlignment(v, "center");
+                  v.focus();
+                }
+              }}
+            >
+              <AlignCenter size={13} />
+            </button>
+            <button
+              type="button"
+              className={tableBar.align === "right" ? "active" : ""}
+              title={t("table.alignRight")}
+              onClick={() => {
+                const v = viewRef.current;
+                if (v) {
+                  setTableColumnAlignment(v, "right");
+                  v.focus();
+                }
+              }}
+            >
+              <AlignRight size={13} />
+            </button>
+            <span className="table-toolbar-sep" />
+            <button
+              type="button"
+              title={t("table.sortAsc")}
+              onClick={() => {
+                const v = viewRef.current;
+                if (v) {
+                  sortTableByColumn(v, "asc");
+                  v.focus();
+                }
+              }}
+            >
+              <ArrowDownAZ size={13} />
+            </button>
+            <button
+              type="button"
+              title={t("table.sortDesc")}
+              onClick={() => {
+                const v = viewRef.current;
+                if (v) {
+                  sortTableByColumn(v, "desc");
+                  v.focus();
+                }
+              }}
+            >
+              <ArrowUpZA size={13} />
+            </button>
+            <button
+              type="button"
+              title={t("table.format")}
+              onClick={() => {
+                const v = viewRef.current;
+                if (v) {
+                  formatTableAtCursor(v);
+                  v.focus();
+                }
+              }}
+            >
+              <Table2 size={13} />
+            </button>
           </div>
         )}
       </div>

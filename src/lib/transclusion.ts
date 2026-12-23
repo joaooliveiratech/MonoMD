@@ -20,10 +20,6 @@ export interface TransclusionLoadResult {
 
 export type TransclusionLoader = (rawTarget: string) => Promise<TransclusionLoadResult>;
 
-/**
- * Parses `![[Other Note]]`, `![[Other Note#Section]]`, or `![[Other Note#Section|Label]]`
- * from the inner target and optional pipe alias.
- */
 export function parseTransclusionTarget(
   rawTarget: string,
   pipeAlias?: string
@@ -66,9 +62,6 @@ function isCloseFence(line: string, char: string, minLen: number): boolean {
   return true;
 }
 
-/**
- * Strips leading YAML frontmatter (`--- ... ---`) from a Markdown note.
- */
 export function stripFrontmatter(markdown: string): string {
   const lines = markdown.split(/\r?\n/);
   if (lines.length < 3 || lines[0].trim() !== "---") return markdown;
@@ -90,10 +83,6 @@ function normalizeHeading(text: string): string {
     .toLowerCase();
 }
 
-/**
- * Finds the 1-based line number of a block reference anchor (`^block-id`) in a Markdown note,
- * ignoring YAML frontmatter and fenced code blocks.
- */
 export function findBlockIdLine(markdown: string, rawBlockId: string): number | null {
   const cleanId = rawBlockId.trim().replace(/^\^/, "").toLowerCase();
   if (!cleanId) return null;
@@ -129,11 +118,6 @@ export function findBlockIdLine(markdown: string, rawBlockId: string): number | 
   return null;
 }
 
-/**
- * Extracts either a block reference (`^block-id`) or a heading section (`# Heading`
- * through the line before the next heading of equal or higher level), ignoring YAML
- * frontmatter and fenced code blocks.
- */
 export function extractMarkdownSection(
   markdown: string,
   sectionHeading: string
@@ -144,7 +128,6 @@ export function extractMarkdownSection(
   const body = stripFrontmatter(markdown);
   const lines = body.split(/\r?\n/);
 
-  // Block reference: ^block-id
   if (trimmedRef.startsWith("^")) {
     const targetId = trimmedRef.slice(1).trim().toLowerCase();
     if (!targetId) return null;
@@ -164,7 +147,6 @@ export function extractMarkdownSection(
       const m = idRe.exec(line);
       if (m && m[1].toLowerCase() === targetId) {
         const cleanedLine = line.replace(/\s*\^[A-Za-z0-9_-]+\s*$/, "").trimEnd();
-        // If standalone `^id` on its own line, grab the preceding contiguous block
         if (!cleanedLine.trim()) {
           let end = i - 1;
           while (end >= 0 && lines[end].trim() === "") end--;
@@ -173,7 +155,6 @@ export function extractMarkdownSection(
           while (start > 0 && lines[start - 1].trim() !== "") start--;
           return lines.slice(start, end + 1).join("\n").trim();
         }
-        // If list item or heading, return just that line; otherwise expand contiguous paragraph
         if (/^\s*([-*+]|\d+\.|#{1,6})\s+/.test(cleanedLine)) {
           return cleanedLine.trim();
         }
@@ -263,7 +244,6 @@ function renderInlineSnippet(
 
   text = escapeHtml(text);
 
-  // Image embeds inside transcluded notes; non-image nested embeds become clickable chips (prevent cycles)
   text = text.replace(
     /!\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]/g,
     (_full, target, pipe) => {
@@ -288,7 +268,6 @@ function renderInlineSnippet(
     }
   );
 
-  // Wikilinks
   text = text.replace(/\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]/g, (_m, target, alias) => {
     const rawTarget = unescapeHtml(target).trim();
     const notePart = rawTarget.split("#")[0].trim();
@@ -300,7 +279,6 @@ function renderInlineSnippet(
     );
   });
 
-  // External links: [label](https://... | http://... | mailto:...)
   text = text.replace(
     /\[([^\]\n]+)\]\(((?:https?:\/\/|mailto:)[^\s)]+)\)/gi,
     (_m, label, url) =>
@@ -309,7 +287,6 @@ function renderInlineSnippet(
       )
   );
 
-  // Bare URLs: https://... or http://...
   if (text.includes("http://") || text.includes("https://")) {
     text = text.replace(
       /https?:\/\/(?:(?!&(?:lt|gt|quot);)[^\s<>"'`])+/gi,
@@ -351,9 +328,6 @@ function renderInlineSnippet(
   return text;
 }
 
-/**
- * Lightweight, safe Markdown-to-HTML renderer for embedded transclusion bodies.
- */
 export function renderTranscludedMarkdownToHtml(
   markdown: string,
   existingKeys: Set<string>,

@@ -10,7 +10,7 @@ const BASE_CFG: GitSyncConfig = {
   schedule: "off",
   intervalMinutes: 60,
   dailyTime: "21:00",
-  weeklyDay: 0, // Sunday
+  weeklyDay: 0,
   weeklyTime: "20:00",
   pullBeforePush: true,
   commitTemplate: "vault backup: {{date}} {{time}} ({{count}} files)",
@@ -47,7 +47,6 @@ describe("gitSchedule", () => {
   });
 
   it("triggers weekly schedule on the configured weekday and time", () => {
-    // 2026-12-06 is Sunday (day 0), 2026-12-07 is Monday (day 1)
     const cfg: GitSyncConfig = {
       ...BASE_CFG,
       schedule: "weekly",

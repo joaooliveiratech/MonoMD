@@ -1,4 +1,3 @@
-/* CodeMirror 6 Styling */
 .cm-editor {
   height: 100%;
   background: transparent !important;
@@ -88,7 +87,6 @@
   background: color-mix(in srgb, var(--accent) 34%, transparent);
 }
 
-/* Strictly Read-Only Preview View */
 .preview-readonly {
   flex: 1;
   min-height: 0;
@@ -268,10 +266,6 @@
   word-break: normal;
 }
 
-/* Headings & Collapsible Section Fold Controls
-   NOTE: Never use vertical margin on .cm-line elements — CodeMirror 6 HeightMap
-   measures getBoundingClientRect().height (which ignores margins), so margins
-   desynchronize mouse hit-testing and ArrowUp/ArrowDown navigation. */
 .cm-md-heading {
   position: relative;
   margin: 0 !important;
@@ -402,7 +396,6 @@
   border-color: var(--accent);
 }
 
-/* YAML Frontmatter Properties Card */
 .cm-md-frontmatter {
   margin: 0;
   border-radius: 10px;
@@ -803,11 +796,10 @@
   color: #7dcfff;
 }
 
-/* Rendered Markdown Tables in Live Preview */
 .cm-md-table-wrap {
   position: relative;
-  margin: 8px 0;
-  overflow-x: auto;
+  margin: 10px 0;
+  overflow: hidden;
   border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--bg-panel);
@@ -817,45 +809,98 @@
   contain: layout style;
 }
 
-.cm-md-table-scroll {
+.cm-md-table-grid {
+  display: flex;
+  align-items: stretch;
   width: 100%;
+}
+
+.cm-md-table-scroll {
+  flex: 1 1 auto;
+  min-width: 0;
   overflow-x: auto;
 }
 
-.cm-md-table-toolbar {
-  position: absolute;
-  top: 5px;
-  right: 6px;
+.cm-md-table-add-col-rail {
+  flex: 0 0 26px;
   display: flex;
-  gap: 4px;
-  opacity: 0;
-  transition: opacity 0.14s ease;
-  z-index: 3;
-}
-
-.cm-md-table-wrap:hover .cm-md-table-toolbar,
-.cm-md-table-wrap:focus-within .cm-md-table-toolbar {
-  opacity: 1;
-}
-
-.cm-md-table-btn {
-  border: 1px solid var(--border-strong);
-  background: var(--bg-elevated);
-  color: var(--text-secondary);
-  font-size: 10.5px;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-left: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-elevated) 55%, transparent);
+  color: var(--text-muted);
+  font-size: 15px;
   font-weight: 500;
-  padding: 2px 6px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.cm-md-table-add-col-rail:hover {
+  background: color-mix(in srgb, var(--accent) 14%, var(--bg-elevated));
+  color: var(--accent);
+}
+
+.cm-md-table-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-top: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-elevated) 45%, var(--bg-panel));
+  padding: 2px 6px 2px 2px;
+}
+
+.cm-md-table-add-row-btn {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 5px 10px;
   border-radius: 5px;
   cursor: pointer;
+  text-align: left;
+  transition: background 0.14s ease, color 0.14s ease;
 }
 
-.cm-md-table-btn:hover {
+.cm-md-table-add-row-btn:hover {
+  background: var(--bg-hover);
+  color: var(--accent);
+}
+
+.cm-md-table-footer-btn {
+  flex: 0 0 auto;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  padding: 2px 7px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
+}
+
+.cm-md-table-footer-btn:hover {
   color: var(--accent);
   border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-elevated));
 }
 
 .preview-readonly .cm-md-table-wrap {
   margin: 12px 0;
+  overflow-x: auto;
 }
 
 .cm-md-table {
@@ -868,29 +913,161 @@
   overflow-wrap: break-word;
 }
 
+.cm-md-table.has-col-widths {
+  table-layout: fixed;
+}
+
 .cm-md-table th {
+  position: relative;
   background: var(--bg-elevated);
   color: var(--text-primary);
   font-weight: 600;
-  padding: 8px 12px;
+  padding: 7px 10px;
   border-bottom: 1px solid var(--border);
+  border-right: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
   white-space: nowrap;
   cursor: text;
 }
 
+.cm-md-table-col-resizer {
+  position: absolute;
+  top: 0;
+  right: -3px;
+  width: 7px;
+  height: 100%;
+  cursor: col-resize;
+  z-index: 4;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.cm-md-table-col-resizer::after {
+  content: "";
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 3px;
+  width: 2px;
+  border-radius: 1px;
+  background: transparent;
+  transition: background 0.12s ease;
+}
+
+.cm-md-table-col-resizer:hover::after,
+.cm-md-table-col-resizer.is-resizing::after {
+  background: var(--accent);
+}
+
+.cm-md-table th:last-child,
+.cm-md-table td:last-child {
+  border-right: none;
+}
+
 .cm-md-table td {
-  padding: 7px 12px;
+  padding: 7px 10px;
   border-bottom: 1px solid var(--border);
+  border-right: 1px solid color-mix(in srgb, var(--border) 45%, transparent);
   color: var(--text-secondary);
-  vertical-align: top;
-  min-width: 64px;
+  vertical-align: middle;
+  min-width: 48px;
   word-break: normal;
   overflow-wrap: break-word;
   cursor: text;
 }
 
-.cm-md-table td:first-child {
-  white-space: nowrap;
+.cm-md-table th.is-editing,
+.cm-md-table td.is-editing {
+  padding: 4px 6px;
+}
+
+.cm-md-table th.cm-md-table-gutter-head,
+.cm-md-table td.cm-md-table-gutter {
+  width: 24px;
+  min-width: 24px;
+  max-width: 24px;
+  padding: 0 2px;
+  text-align: center;
+  vertical-align: middle;
+  cursor: default;
+  border-right: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
+  background: color-mix(in srgb, var(--bg-elevated) 38%, transparent);
+}
+
+.cm-md-table-th-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 20px;
+}
+
+.cm-md-table-th-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cm-md-table-col-trigger,
+.cm-md-table-row-trigger {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+
+.cm-md-table th:hover .cm-md-table-col-trigger,
+.cm-md-table th:focus-within .cm-md-table-col-trigger,
+.cm-md-table tbody tr:hover .cm-md-table-row-trigger,
+.cm-md-table tbody tr:focus-within .cm-md-table-row-trigger {
+  opacity: 1;
+}
+
+.cm-md-table-col-trigger:hover,
+.cm-md-table-row-trigger:hover {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+}
+
+.cm-md-table-cell-empty {
+  display: inline-block;
+  min-width: 16px;
+  user-select: none;
+}
+
+.cm-md-table-check-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  vertical-align: middle;
+}
+
+.cm-md-table-check-cell.is-solo {
+  justify-content: center;
+  gap: 0;
+}
+
+.cm-md-table-checkbox {
+  margin: 0 !important;
+  vertical-align: middle;
+}
+
+.cm-md-table-check-cell.is-checked .cm-md-table-check-label {
+  text-decoration: line-through;
+  color: var(--text-muted);
 }
 
 .cm-md-table .cm-md-inline-code {
@@ -901,14 +1078,18 @@
 
 .cm-md-table-cell-input {
   width: 100%;
-  min-width: 72px;
-  border: 1px solid var(--accent);
+  min-width: 0;
+  box-sizing: border-box;
+  border: 1.5px solid var(--accent);
   border-radius: 4px;
   background: var(--bg-app);
   color: var(--text-primary);
   font-family: inherit;
   font-size: inherit;
-  padding: 2px 6px;
+  line-height: 1.4;
+  padding: 3px 6px;
+  outline: none;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent);
 }
 
 .cm-md-table tbody tr:last-child td {
@@ -919,7 +1100,145 @@
   background: var(--bg-hover);
 }
 
-/* Fenced Code Block Header & Footer in Live Preview */
+.cm-md-table tbody tr:hover td.cm-md-table-gutter {
+  background: color-mix(in srgb, var(--bg-elevated) 75%, var(--bg-hover));
+}
+
+/* Floating Table Context Menu */
+.cm-md-table-menu {
+  position: fixed;
+  z-index: 9999;
+  min-width: 190px;
+  padding: 4px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.36);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-family: var(--font-sans, inherit);
+}
+
+.cm-md-table-menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border);
+}
+
+.cm-md-table-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.cm-md-table-menu-item:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.cm-md-table-menu-item.is-active {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.cm-md-table-menu-item.is-danger {
+  color: #f7768e;
+}
+
+.cm-md-table-menu-item.is-danger:hover:not(:disabled) {
+  background: rgba(247, 118, 142, 0.14);
+}
+
+.cm-md-table-menu-item:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.cm-md-table-menu-icon {
+  width: 16px;
+  text-align: center;
+  font-size: 12px;
+  opacity: 0.85;
+  flex-shrink: 0;
+}
+
+.cm-md-table-menu-label {
+  flex: 1 1 auto;
+  white-space: nowrap;
+}
+
+/* Floating Quick-Insert Bar while Editing a Cell */
+.cm-md-table-quickbar {
+  position: fixed;
+  z-index: 9998;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 5px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.32);
+}
+
+.cm-md-table-quick-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 24px;
+  padding: 0 5px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.cm-md-table-quick-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.cm-md-table-quick-btn.is-check {
+  color: var(--accent);
+  font-size: 14px;
+}
+
+.cm-md-table-quick-btn.is-emoji {
+  font-size: 12px;
+}
+
+.cm-md-table-quick-btn.is-bold {
+  font-weight: 700;
+}
+
+.cm-md-table-quick-btn.is-code {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.cm-md-table-quick-sep {
+  width: 1px;
+  height: 14px;
+  margin: 0 2px;
+  background: var(--border);
+}
+
 .cm-md-code-header {
   display: flex;
   align-items: center;
@@ -991,7 +1310,6 @@
   opacity: 1;
 }
 
-/* Preview Code Block Syntax Tokens */
 .tok-keyword { color: var(--syn-keyword); font-weight: 500; }
 .tok-string { color: var(--syn-string); }
 .tok-number { color: var(--syn-number); }
@@ -1038,7 +1356,6 @@
   cursor: text;
 }
 
-/* Inline Image Preview & Lightbox */
 .cm-md-image-wrap {
   margin: 0;
   padding: 10px 0;
@@ -1169,7 +1486,6 @@
   background: rgba(255, 255, 255, 0.2);
 }
 
-/* Autocomplete popup */
 .cm-tooltip-autocomplete {
   background: var(--bg-elevated) !important;
   border: 1px solid var(--border) !important;
@@ -1188,7 +1504,6 @@
   color: var(--accent) !important;
 }
 
-/* Floating selection toolbar */
 .selection-toolbar {
   position: absolute;
   z-index: 30;
@@ -1242,10 +1557,6 @@
   white-space: nowrap;
 }
 
-
-/* =========================================================
-   Split View (Duas Notas Lado a Lado)
-   ========================================================= */
 .split-workspace {
   flex: 1;
   display: flex;
@@ -1323,9 +1634,6 @@
   padding: 3px 6px;
 }
 
-/* =========================================================
-   Mermaid Native Diagrams
-   ========================================================= */
 .cm-md-mermaid-card {
   margin: 14px 0;
   border-radius: 10px;
@@ -1384,9 +1692,6 @@
   width: 100%;
 }
 
-/* =========================================================
-   Lightbox Stage & Zoom Controls (Images + Mermaid)
-   ========================================================= */
 .lightbox-stage {
   display: flex;
   align-items: center;
@@ -1435,9 +1740,6 @@
   color: var(--text-secondary);
 }
 
-/* =========================================================
-   Wikilink Hover Preview Popover
-   ========================================================= */
 .wikilink-hover-popover {
   position: fixed;
   z-index: var(--z-popover);
@@ -1567,9 +1869,6 @@
   height: 5px;
 }
 
-/* =========================================================
-   Editor Drag & Drop Image Overlay
-   ========================================================= */
 .editor-host {
   position: relative;
 }
@@ -1595,9 +1894,6 @@
   pointer-events: none;
 }
 
-/* =========================================================
-   Settings Text & Select Inputs + UI Cursor Hygiene
-   ========================================================= */
 .settings-text-input,
 .settings-select {
   min-width: 195px;
@@ -1623,9 +1919,6 @@
   user-select: none;
 }
 
-
-
-/* ===== Focus / Typewriter Mode & Reading Time ===== */
 .cm-editor .cm-line {
   transition: opacity 180ms ease;
 }
@@ -1648,7 +1941,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* ===== Note & Section Transclusion ===== */
 .cm-md-transclusion {
   margin: 10px 0;
   border: 1px solid var(--border);
@@ -1758,8 +2050,6 @@
   color: var(--danger);
 }
 
-
-/* ── Readability & efficiency refinements ───────────────────────────── */
 .cm-placeholder {
   color: var(--text-muted) !important;
   opacity: 1;
@@ -1781,12 +2071,43 @@
   color: var(--text-primary);
 }
 
+.mode-raw .cm-md-heading,
+.mode-raw .cm-md-h1,
+.mode-raw .cm-md-h2,
+.mode-raw .cm-md-h3,
+.mode-raw .cm-md-h4,
+.mode-raw .cm-md-h5,
+.mode-raw .cm-md-h6 {
+  font-size: 1em !important;
+  line-height: 1.7 !important;
+  padding-top: 0 !important;
+  padding-bottom: 0 !important;
+  padding-left: 0 !important;
+  border-left: none !important;
+  border-bottom: none !important;
+  letter-spacing: 0 !important;
+}
+
+.mode-raw .cm-md-callout,
+.mode-raw .cm-md-callout-body {
+  padding-top: 0 !important;
+  padding-bottom: 0 !important;
+  border-radius: 0 !important;
+}
+
+.cm-editor .cm-md-table-wrap,
+.cm-editor .cm-md-mermaid-card,
+.cm-editor .cm-md-transclusion,
+.cm-editor .cm-md-math-block,
+.cm-editor .cm-md-query-card {
+  margin-top: 0 !important;
+  margin-bottom: 0 !important;
+}
+
 .cm-scroller {
   overscroll-behavior: contain;
 }
 
-
-/* Phase 4: Interactive YAML Frontmatter & Offline KaTeX Math */
 .cm-md-frontmatter-interactive .cm-md-fm-header {
   display: flex;
   align-items: center;
@@ -1964,7 +2285,6 @@
   cursor: pointer;
 }
 
-/* KaTeX Math Rendering */
 .cm-md-math-block {
   margin: 12px 0;
   padding: 10px 14px;
@@ -1991,7 +2311,6 @@
   color: var(--syn-func);
 }
 
-/* Phase 6: Block IDs (^id) & Footnotes ([^1]) */
 .cm-md-block-id {
   font-family: var(--font-mono);
   font-size: 0.78em;

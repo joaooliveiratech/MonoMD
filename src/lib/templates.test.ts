@@ -15,7 +15,7 @@ describe("templates & daily notes", () => {
   beforeEach(() => setLanguage("pt"));
 
   it("expands standard and custom date template variables", () => {
-    const fixedDate = new Date(2026, 11, 3, 9, 5, 12); // 2026-12-03 09:05:12
+    const fixedDate = new Date(2026, 11, 3, 9, 5, 12);
     const out = applyTemplateVariables(
       "# {{title}}\nData: {{date}} ({{date:DD/MM/YYYY}}) às {{time}} — {{weekday}}",
       { title: "Artigo SQL", date: fixedDate }
@@ -56,7 +56,7 @@ describe("templates & daily notes", () => {
   });
 
   it("builds weekly and monthly periodic note paths", () => {
-    const fixedDate = new Date(2026, 11, 18, 12, 0, 0); // 2026-12-18 (ISO W51)
+    const fixedDate = new Date(2026, 11, 18, 12, 0, 0);
     expect(buildWeeklyNotePath("Daily Notes", fixedDate)).toEqual({
       relPath: "Daily Notes/2026-W51.md",
       title: "2026-W51",

@@ -129,3 +129,16 @@ Supported directives: `tag:` / `tags:`, `folder:` / `from:`, `search:`, `<field>
 - **Periodic Notes (Weekly & Monthly) & Daily Task Rollover:** Open or create Weekly (`YYYY-Www`) and Monthly (`YYYY-MM`) notes from `⌘K`; creating a new Daily Note automatically carries over unfinished `- [ ]` tasks from the most recent previous Daily Note.
 - **Live Vim Mode Indicator:** Displays a color-coded `NORMAL` / `INSERT` / `VISUAL` / `REPLACE` badge in the status bar whenever Vim keybindings are enabled.
 - **Security Hardening & Native Performance:** Strict offline-first Tauri CSP, hardened symlink/attachment/export sandboxing, native `notify` filesystem watcher for real-time external changes, cross-platform `trash` crate (replacing `osascript`), `O(Notes + Assets)` orphan attachment detection, and `O(log F)` cached code-block navigation.
+
+---
+
+## 10. Quick Capture, Local Canvas, Visual Table Editor, Flashcards, Grouped Bookmarks, Side-by-Side Diff & Writing Stats
+
+- **Global Quick Capture (`⌘⇧Space`):** Native macOS global hotkey that opens a lightweight always-on-top floating capture window without focusing the main MonoMD window. Append bullets, tasks (`- [ ]`), or plain notes with optional timestamps directly to Today's Daily Note or `Inbox.md`.
+- **Local JSON Canvas Spatial Board (`.canvas`):** Infinite 2D spatial canvas with pan, zoom, dot grid, text cards, linked `.md` note cards with live excerpts, vault image cards, group containers, color coding, and Bezier arrow connections — stored in open JSON Canvas 1.0 format.
+- **Visual Markdown Table Editor & Sorting:** `Tab` / `Shift+Tab` cell navigation (auto-adding rows at the end), quick row/column shortcuts (`⌥⇧↓`, `⌥⇧↑`, `⌥⇧→`, `⌥⇧←`, `⌥⇧⌫`), plus a floating Table Toolbar with 1-click alignment (left/center/right), numeric-aware column sorting (A→Z / Z→A), and pipe formatting.
+- **100% Offline Spaced Repetition / Flashcards (`⌘⇧L`):** Automatically scans vault notes for `Question :: Answer`, bidirectional `Term ::: Definition`, and `#flashcard` blocks, running an interactive SM-2 review modal (`Space` to reveal, `1–4` to rate) persisted locally in `.monomd-flashcards.json`.
+- **Grouped Bookmarks & Snippets Dock:** Dedicated keyboard-navigable **Bookmarks** dock module supporting custom groups for notes, specific headings (`[[Note#Section]]`), saved searches, and reusable text snippets/quotes.
+- **Side-by-Side Git History Diff & Partial Restore (`⌘⌥G`):** `NoteHistoryModal` now offers a side-by-side comparator with word-level change highlights and per-hunk actions to copy an old snippet or restore just a single hunk into the current note.
+- **Smart Block Links & Selection Refactor (`⌘⇧X`):** Extract selected text into a new `.md` note and replace the selection with `[[New Note]]` or `![[New Note]]` from the Selection Toolbar or Command Palette, plus 1-click `[[Note#^block-id]]` block link copying.
+- **Offline Writing Statistics & Daily Goals (`⌘⌥S`):** Optional status bar word-goal progress indicator (`420 / 500 words`) and a 90-day consistency heatmap modal with current/longest streaks based on local Daily Notes and file modification times.

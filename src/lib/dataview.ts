@@ -1,9 +1,9 @@
 import type { NoteMeta } from "../types";
 
 export interface DataviewFilter {
-  field: string; // lowercase frontmatter key
+  field: string;
   op: "eq" | "neq" | "contains" | "lte" | "gte" | "lt" | "gt";
-  values: string[]; // OR-matched values for eq/contains, single value for comparisons
+  values: string[];
 }
 
 export interface DataviewQuery {
@@ -72,7 +72,6 @@ export function parseQueryBlock(source: string): DataviewQuery {
         query.limit = Math.min(500, Math.floor(n));
       }
     } else {
-      // Frontmatter property filter
       if (val.startsWith("<=")) {
         query.filters.push({ field: key, op: "lte", values: [val.slice(2).trim()] });
       } else if (val.startsWith(">=")) {

@@ -37,11 +37,6 @@ export interface PlainTextNodeLike {
   childNodes: ArrayLike<PlainTextNodeLike>;
 }
 
-/**
- * Serializes a sanitized preview DOM subtree to clean plain text while
- * preserving exact whitespace inside <pre> blocks and clean line breaks
- * between paragraphs, headings, lists, and tables.
- */
 export function serializeNodeToPlainText(root: PlainTextNodeLike): string {
   let result = "";
   let pendingBreaks = 0;
@@ -62,13 +57,11 @@ export function serializeNodeToPlainText(root: PlainTextNodeLike): string {
   };
 
   const walk = (node: PlainTextNodeLike, listContext?: { ordered: boolean; index: number }) => {
-    // Text node
     if (node.nodeType === 3) {
       emit(node.nodeValue ?? "");
       return;
     }
 
-    // Element or DocumentFragment
     if (node.nodeType !== 1 && node.nodeType !== 11) {
       return;
     }
@@ -163,19 +156,12 @@ export function serializeNodeToPlainText(root: PlainTextNodeLike): string {
   return result;
 }
 
-/**
- * Strips interactive preview UI chrome (code language <select>, Format/Copy
- * buttons, heading fold toggles, Mermaid toolbar, etc.) from a cloned
- * selection container and returns clean HTML + plain text for the clipboard.
- */
 export function buildCleanPreviewClipboardData(container: HTMLElement): {
   html: string;
   text: string;
 } {
-  // 1. Remove all interactive UI controls / chrome
   container.querySelectorAll(PREVIEW_UI_SELECTOR).forEach((el) => el.remove());
 
-  // 2. Unwrap .preview-codeblock into semantic <pre><code class="language-...">
   Array.from(container.querySelectorAll(".preview-codeblock")).forEach((block) => {
     const pre = block.querySelector("pre");
     if (!pre) {
@@ -193,13 +179,11 @@ export function buildCleanPreviewClipboardData(container: HTMLElement): {
     block.replaceWith(pre);
   });
 
-  // 3. Unwrap syntax-highlight spans (e.g. when selection is wholly inside <code>)
   Array.from(container.querySelectorAll('span[class*="tok-"]')).forEach((span) => {
     const doc = span.ownerDocument || document;
     span.replaceWith(doc.createTextNode(span.textContent ?? ""));
   });
 
-  // 4. Remove empty Mermaid cards if only their header fell inside the selection
   Array.from(container.querySelectorAll(".cm-md-mermaid-card")).forEach((card) => {
     if (!card.textContent?.trim() && !card.querySelector("svg, img")) {
       card.remove();

@@ -147,7 +147,6 @@ export function QuickModal({
     if (kind !== "switcher") return [];
     const trimmed = query.trim();
     if (!trimmed) {
-      // Empty state: prioritize Bookmarks, then Recent Notes, then remaining notes
       const byPath = new Map(notes.map((n) => [n.path, n]));
       const ordered: NoteMeta[] = [];
       const seen = new Set<string>();

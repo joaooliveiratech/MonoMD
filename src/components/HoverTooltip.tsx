@@ -8,10 +8,6 @@ export interface ParsedTooltip {
 const SHORTCUT_IN_PARENS_RE =
   /\s*\(((?:[^()]*[⌘⇧⌥⌃↵⌫↑↓←→][^()]*)|(?:Esc|Tab|Enter|Space|F(?:[1-9]|1[0-2])|\+|-|0|↑|↓|←|→))\)\s*$/;
 
-/**
- * Splits an optional trailing shortcut like "(⌘B)" or "(Esc)" from a tooltip string,
- * while preserving normal parenthetical prose like "(Pinned)" or "(Read-only)".
- */
 export function parseTooltipContent(
   rawText: string,
   explicitShortcut?: string | null
@@ -85,6 +81,14 @@ export function HoverTooltip() {
     };
 
     const hide = (immediate = false) => {
+      if (
+        !activeElRef.current &&
+        !isShownRef.current &&
+        showTimerRef.current === null &&
+        hideTimerRef.current === null
+      ) {
+        return;
+      }
       clearTimers();
       restoreNativeTitle(activeElRef.current);
       activeElRef.current = null;
@@ -98,6 +102,7 @@ export function HoverTooltip() {
         setCoords(null);
       } else {
         hideTimerRef.current = window.setTimeout(() => {
+          hideTimerRef.current = null;
           setTip(null);
           setCoords(null);
         }, 110);
@@ -189,7 +194,7 @@ export function HoverTooltip() {
     document.addEventListener("pointerout", onPointerOut, true);
     document.addEventListener("pointerdown", onImmediateHide, true);
     document.addEventListener("keydown", onImmediateHide, true);
-    document.addEventListener("scroll", onImmediateHide, true);
+    document.addEventListener("scroll", onImmediateHide, { capture: true, passive: true });
     window.addEventListener("blur", onImmediateHide);
 
     return () => {
@@ -199,7 +204,7 @@ export function HoverTooltip() {
       document.removeEventListener("pointerout", onPointerOut, true);
       document.removeEventListener("pointerdown", onImmediateHide, true);
       document.removeEventListener("keydown", onImmediateHide, true);
-      document.removeEventListener("scroll", onImmediateHide, true);
+      document.removeEventListener("scroll", onImmediateHide, { capture: true });
       window.removeEventListener("blur", onImmediateHide);
     };
   }, []);

@@ -27,19 +27,11 @@ export const focusModeField = StateField.define<boolean>({
   },
 });
 
-/**
- * Estimates reading time in minutes at a comfortable prose reading speed (default 200 WPM).
- * Returns 0 for empty notes, and at least 1 minute for non-empty notes.
- */
 export function estimateReadingTimeMinutes(wordCount: number, wpm = 200): number {
   if (!Number.isFinite(wordCount) || wordCount <= 0) return 0;
   return Math.max(1, Math.round(wordCount / wpm));
 }
 
-/**
- * Finds the 1-based inclusive line range of the paragraph containing `headPos`.
- * Paragraphs are separated by blank lines.
- */
 export function computeActiveParagraphLines(
   doc: Text,
   headPos: number
@@ -92,7 +84,7 @@ function buildFocusDecorations(view: EditorView): DecorationSet {
   return Decoration.set(decos, true);
 }
 
-function centerActiveLine(view: EditorView): void {
+function centerActiveLine(view: EditorView, smooth: boolean): void {
   const head = view.state.selection.main.head;
   view.requestMeasure({
     key: "monomd-typewriter-center",
@@ -104,14 +96,14 @@ function centerActiveLine(view: EditorView): void {
       if (scrollerRect.height <= 0) return null;
       const targetY = scrollerRect.top + scrollerRect.height * 0.44;
       const delta = coords.top - targetY;
-      if (Math.abs(delta) < 10) return null;
+      if (Math.abs(delta) < 16) return null;
       return Math.max(0, scroller.scrollTop + delta);
     },
     write(nextScrollTop, v) {
       if (nextScrollTop === null) return;
       v.scrollDOM.scrollTo({
         top: nextScrollTop,
-        behavior: "smooth",
+        behavior: smooth ? "smooth" : "auto",
       });
     },
   });
@@ -120,11 +112,13 @@ function centerActiveLine(view: EditorView): void {
 const focusModePlugin = ViewPlugin.fromClass(
   class {
     decorations: DecorationSet;
+    lastCenteredLine: number;
 
     constructor(view: EditorView) {
       this.decorations = buildFocusDecorations(view);
+      this.lastCenteredLine = view.state.doc.lineAt(view.state.selection.main.head).number;
       if (view.state.field(focusModeField, false)) {
-        centerActiveLine(view);
+        centerActiveLine(view, false);
       }
     }
 
@@ -139,12 +133,14 @@ const focusModePlugin = ViewPlugin.fromClass(
       }
 
       const pointerSelecting = update.state.field(pointerSelectingField, false);
-      if (
-        isActive &&
-        !pointerSelecting &&
-        (wasActive !== isActive || update.docChanged || update.selectionSet)
-      ) {
-        centerActiveLine(update.view);
+      if (isActive && !pointerSelecting) {
+        const curLine = update.state.doc.lineAt(update.state.selection.main.head).number;
+        const modeJustEnabled = !wasActive && isActive;
+        const lineChanged = curLine !== this.lastCenteredLine;
+        if (modeJustEnabled || lineChanged) {
+          this.lastCenteredLine = curLine;
+          centerActiveLine(update.view, !update.docChanged && !modeJustEnabled);
+        }
       }
     }
   },

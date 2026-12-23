@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { EditorSelection, EditorState, Text } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
 import { codeFolding, foldEffect, unfoldEffect } from "@codemirror/language";
 import {
   computeAllHeadingFoldRanges,
@@ -21,6 +22,7 @@ import {
   shouldRevealRange,
 } from "./livePreview";
 import { formatCodeBlock, highlightCodeToHtml } from "./codeUtils";
+import { splitPreviewTableRow } from "./MarkdownPreview";
 
 describe("livePreview helpers", () => {
   it("detects fenced code block open/close accurately", () => {
@@ -79,10 +81,8 @@ describe("livePreview helpers", () => {
       to: doc.line(8).to,
     });
 
-    // Line inside code fence should not fold
     expect(computeHeadingFoldRange(doc, 5)).toBeNull();
 
-    // Top-level heading folds to end of document
     const top = computeHeadingFoldRange(doc, 1);
     expect(top).toEqual({
       from: doc.line(1).to,
@@ -121,28 +121,23 @@ describe("livePreview helpers", () => {
     let state = EditorState.create({
       doc: "Hello **world** and more",
       extensions: [pointerSelectingField],
-      selection: EditorSelection.cursor(8), // inside **world** [6..15]
+      selection: EditorSelection.cursor(8),
     });
 
-    // Collapsed caret inside token reveals syntax
     expect(shouldRevealRange(state, 6, 15)).toBe(true);
-    // Collapsed caret outside token does not reveal
     expect(shouldRevealRange(state, 0, 5)).toBe(false);
 
-    // Non-empty range selection must NOT reveal syntax (prevents layout shift)
     state = state.update({
       selection: EditorSelection.range(0, 15),
     }).state;
     expect(shouldRevealRange(state, 6, 15)).toBe(false);
 
-    // Active pointer drag must NOT reveal syntax even if caret is collapsed
     state = state.update({
       selection: EditorSelection.cursor(8),
       effects: setPointerSelectingEffect.of(true),
     }).state;
     expect(shouldRevealRange(state, 6, 15)).toBe(false);
 
-    // Releasing pointer with collapsed caret restores reveal
     state = state.update({
       effects: setPointerSelectingEffect.of(false),
     }).state;
@@ -181,13 +176,11 @@ describe("livePreview helpers", () => {
     expect(all.get(6)).toEqual({ from: doc.line(6).to, to: doc.line(7).to });
     expect(all.has(8)).toBe(false);
 
-    // When both parent (1) and children (2, 4) are in canonical state, only top-level (1, 6) are folded in CM6
     expect(selectTopLevelFoldRanges(doc, [1, 2, 4, 6])).toEqual([
       { from: doc.line(1).to, to: doc.line(5).to },
       { from: doc.line(6).to, to: doc.line(7).to },
     ]);
 
-    // Once parent (1) is unfolded, nested children (2, 4) immediately resolve as active top-level folds
     expect(selectTopLevelFoldRanges(doc, [2, 4, 6])).toEqual([
       { from: doc.line(2).to, to: doc.line(3).to },
       { from: doc.line(4).to, to: doc.line(5).to },
@@ -201,12 +194,10 @@ describe("livePreview helpers", () => {
     });
     const initialFolded = [2, 4, 6];
 
-    // Insert 2 new lines at top of document
     const tr = state.update({ changes: { from: 0, to: 0, insert: "Line 1\nLine 2\n" } });
     const mapped = mapFoldedLinesAcrossChanges(initialFolded, state.doc, tr.changes, tr.state.doc);
     expect(mapped).toEqual([4, 6, 8]);
 
-    // Deleting a heading line removes it from folded list without affecting others
     state = tr.state;
     const docHeadingLine = state.doc.line(6);
     const trDel = state.update({
@@ -233,10 +224,54 @@ describe("livePreview helpers", () => {
     expect(isLineInCachedCodeBlock(state, 5)).toBe(true);
     expect(isLineInCachedCodeBlock(state, 6)).toBe(false);
 
-    // Single-line prose edit should preserve cached fence spans via fast-path mapping
     const line2 = state.doc.line(2);
     state = state.update({ changes: { from: line2.to, to: line2.to, insert: " world" } }).state;
     expect(isLineInCachedCodeBlock(state, 4)).toBe(true);
     expect(isLineInCachedCodeBlock(state, 6)).toBe(false);
+
+    const line2After = state.doc.line(2);
+    state = state.update({
+      changes: { from: line2After.to, to: line2After.to, insert: "\nnew prose\nmore prose" },
+    }).state;
+    expect(isLineInCachedCodeBlock(state, 4)).toBe(false);
+    expect(isLineInCachedCodeBlock(state, 5)).toBe(true);
+    expect(isLineInCachedCodeBlock(state, 6)).toBe(true);
+    expect(isLineInCachedCodeBlock(state, 7)).toBe(true);
+    expect(isLineInCachedCodeBlock(state, 8)).toBe(false);
+  });
+
+  it("splits preview table rows while preserving escaped pipes", () => {
+    expect(splitPreviewTableRow("| A | B \\| C | D |")).toEqual(["A", "B | C", "D"]);
+    expect(splitPreviewTableRow("| a\\|b | c |")).toEqual(["a|b", "c"]);
+  });
+
+  it("keeps frontmatter and table rendered as widgets in live mode even when cursor is inside them", () => {
+    const doc = [
+      "---",
+      "Type: Prompt",
+      "---",
+      "",
+      "| A | B |",
+      "| --- | --- |",
+      "| [ ] Task | Val |",
+    ].join("\n");
+
+    const state = EditorState.create({
+      doc,
+      selection: EditorSelection.cursor(0),
+      extensions: createLivePreviewExtensions("live", new Set()),
+    });
+
+    const decoSources = state.facet(EditorView.decorations);
+    let blockWidgetCount = 0;
+    for (const src of decoSources) {
+      if (typeof src !== "function") {
+        src.between(0, doc.length, (_from, _to, val) => {
+          if (val.spec.block && val.spec.widget) blockWidgetCount++;
+        });
+      }
+    }
+    // Both frontmatter (even with cursor at pos 0) and table remain rendered
+    expect(blockWidgetCount).toBe(2);
   });
 });

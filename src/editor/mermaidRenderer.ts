@@ -4,12 +4,30 @@ import { t } from "../i18n";
 let mermaidPromise: Promise<typeof mermaidType> | null = null;
 let initializedTheme: string | null = null;
 let renderCounter = 0;
+let cacheVersion = 0;
+const cacheListeners = new Set<() => void>();
 const svgCache = new Map<string, string>();
 const MAX_CACHE = 80;
 
+export function getMermaidCacheVersion(): number {
+  return cacheVersion;
+}
+
+export function subscribeMermaidCache(listener: () => void): () => void {
+  cacheListeners.add(listener);
+  return () => {
+    cacheListeners.delete(listener);
+  };
+}
+
 async function getMermaid(): Promise<typeof mermaidType> {
   if (!mermaidPromise) {
-    mermaidPromise = import("mermaid").then((m) => m.default);
+    mermaidPromise = import("mermaid")
+      .then((m) => m.default)
+      .catch((err) => {
+        mermaidPromise = null;
+        throw err;
+      });
   }
   return mermaidPromise;
 }
@@ -71,6 +89,13 @@ async function ensureMermaidInit(): Promise<{ mermaid: typeof mermaidType; theme
   return { mermaid, themeKey };
 }
 
+export function getCachedMermaidSvg(code: string): string | null {
+  const trimmed = code.trim();
+  if (!trimmed) return null;
+  const themeKey = getCurrentThemeKey();
+  return svgCache.get(`${themeKey}::${trimmed}`) ?? null;
+}
+
 export async function renderMermaidSvg(
   code: string
 ): Promise<{ svg: string } | { error: string }> {
@@ -94,7 +119,6 @@ export async function renderMermaidSvg(
     svgCache.set(cacheKey, svg);
     return { svg };
   } catch (err) {
-    // Clean up orphaned Mermaid error container if left in document.body
     if (typeof document !== "undefined") {
       document.getElementById(`d${id}`)?.remove();
       document.getElementById(id)?.remove();
@@ -107,4 +131,6 @@ export async function renderMermaidSvg(
 export function clearMermaidCache(): void {
   svgCache.clear();
   initializedTheme = null;
+  cacheVersion += 1;
+  cacheListeners.forEach((fn) => fn());
 }

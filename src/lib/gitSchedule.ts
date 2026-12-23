@@ -8,9 +8,6 @@ function parseTimeHHMM(raw: string): { hours: number; minutes: number } {
   return { hours, minutes };
 }
 
-/**
- * Returns the most recent scheduled slot at or before `now` for daily or weekly schedules.
- */
 function getMostRecentSlot(config: GitSyncConfig, now: Date): Date | null {
   if (config.schedule === "daily") {
     const { hours, minutes } = parseTimeHHMM(config.dailyTime);
@@ -53,9 +50,6 @@ function getMostRecentSlot(config: GitSyncConfig, now: Date): Date | null {
   return null;
 }
 
-/**
- * Returns true if an automatic Git commit/push should trigger right now.
- */
 export function isGitAutoSyncDue(
   config: GitSyncConfig,
   lastSyncIso: string | null | undefined,
@@ -78,9 +72,6 @@ export function isGitAutoSyncDue(
   return lastSyncMs < recentSlot.getTime();
 }
 
-/**
- * Computes the next upcoming scheduled sync time for display in Settings.
- */
 export function getNextScheduledSync(
   config: GitSyncConfig,
   lastSyncIso: string | null | undefined,

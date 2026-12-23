@@ -7,6 +7,7 @@ import {
   ArrowLeftRight,
   ArrowUp,
   ArrowUpRight,
+  Bookmark,
   Check,
   ChevronDown,
   ChevronRight,
@@ -23,12 +24,15 @@ import {
   FolderPlus,
   GripVertical,
   Hash,
+  Heading,
   Layers,
+  LayoutGrid,
   Link2,
   ListTree,
   Network,
   Pencil,
   Plus,
+  Quote,
   Rows2,
   Search,
   Star,
@@ -49,6 +53,8 @@ import {
 } from "../lib/settings";
 import type {
   BacklinkItem,
+  BookmarkGroup,
+  BookmarkItem,
   FileNode,
   GraphEdge,
   GraphNode,
@@ -56,7 +62,14 @@ import type {
   UnlinkedMention,
 } from "../types";
 
-const ALL_MODULES: PanelModuleId[] = ["files", "tags", "backlinks", "outline", "graph"];
+const ALL_MODULES: PanelModuleId[] = [
+  "files",
+  "tags",
+  "bookmarks",
+  "backlinks",
+  "outline",
+  "graph",
+];
 
 interface FlatItem {
   node: FileNode;
@@ -84,6 +97,8 @@ export interface DockPanelProps {
   outgoingLinks: string[];
   existingNoteKeys: Set<string>;
   bookmarks: string[];
+  bookmarkGroups?: BookmarkGroup[];
+  bookmarkItems?: BookmarkItem[];
   headings: HeadingItem[];
   graphNodes: GraphNode[];
   graphEdges: GraphEdge[];
@@ -105,6 +120,15 @@ export interface DockPanelProps {
   onMoveEntry: (oldRel: string, targetFolder: string) => void;
   onDeleteEntry: (node: FileNode) => void;
   onToggleBookmark: (relPath: string) => void;
+  onToggleBookmarkGroup?: (groupId: string) => void;
+  onAddBookmarkGroup?: (name: string) => void;
+  onDeleteBookmarkGroup?: (groupId: string) => void;
+  onRemoveBookmarkItem?: (id: string) => void;
+  onBookmarkActiveHeading?: () => void;
+  onBookmarkSearch?: (query: string) => void;
+  onRunSavedSearch?: (query: string) => void;
+  onInsertSnippet?: (text: string) => void;
+  onCreateCanvas?: (folder?: string) => void;
   onOpenInSplit: (relPath: string) => void;
   onDuplicateNote: (relPath: string) => void;
   onRevealEntry: (relPath: string) => void;
@@ -138,6 +162,8 @@ export const DockPanel = memo(function DockPanel({
   outgoingLinks,
   existingNoteKeys,
   bookmarks,
+  bookmarkGroups = [],
+  bookmarkItems = [],
   headings,
   graphNodes,
   graphEdges,
@@ -154,6 +180,15 @@ export const DockPanel = memo(function DockPanel({
   onMoveEntry,
   onDeleteEntry,
   onToggleBookmark,
+  onToggleBookmarkGroup,
+  onAddBookmarkGroup,
+  onDeleteBookmarkGroup,
+  onRemoveBookmarkItem,
+  onBookmarkActiveHeading,
+  onBookmarkSearch,
+  onRunSavedSearch,
+  onInsertSnippet,
+  onCreateCanvas,
   onOpenInSplit,
   onDuplicateNote,
   onRevealEntry,
@@ -176,6 +211,12 @@ export const DockPanel = memo(function DockPanel({
   const [tagSort, setTagSort] = useState<"count" | "alpha">("count");
   const [collapsedTagGroups, setCollapsedTagGroups] = useState<Set<string>>(() => new Set());
   const [bookmarksOpen, setBookmarksOpen] = useState(true);
+  const [bmFilter, setBmFilter] = useState("");
+  const [bmCursorIdx, setBmCursorIdx] = useState(0);
+  const [newBmGroupName, setNewBmGroupName] = useState("");
+  const [showNewBmGroup, setShowNewBmGroup] = useState(false);
+  const [newSavedSearch, setNewSavedSearch] = useState("");
+  const [showNewSearch, setShowNewSearch] = useState(false);
   const [showVaultMenu, setShowVaultMenu] = useState(false);
   const vaultMenuRef = useRef<HTMLDivElement | null>(null);
   const [draggingEntryPath, setDraggingEntryPath] = useState<string | null>(null);
@@ -325,7 +366,6 @@ export const DockPanel = memo(function DockPanel({
       if (cur?.is_dir && expandedDirs.has(cur.path)) {
         onToggleDir(cur.path);
       } else if (curItem && curItem.depth > 0) {
-        // Jump cursor to parent folder
         for (let idx = cursorIdx - 1; idx >= 0; idx--) {
           if (flatItems[idx].depth === curItem.depth - 1 && flatItems[idx].node.is_dir) {
             setCursorIdx(idx);
@@ -403,12 +443,14 @@ export const DockPanel = memo(function DockPanel({
       document.body.style.userSelect = "";
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("blur", onUp);
       activeDragCleanupRef.current = null;
     };
 
     activeDragCleanupRef.current = onUp;
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
+    window.addEventListener("blur", onUp);
   };
 
   const handleStackedResizeMouseDown = (
@@ -480,12 +522,14 @@ export const DockPanel = memo(function DockPanel({
       document.body.style.userSelect = "";
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("blur", onUp);
       activeDragCleanupRef.current = null;
     };
 
     activeDragCleanupRef.current = onUp;
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
+    window.addEventListener("blur", onUp);
   };
 
   const closeModule = (mod: PanelModuleId) => {
@@ -525,7 +569,6 @@ export const DockPanel = memo(function DockPanel({
     const target = e.target as HTMLElement | null;
     if (target?.closest("button")) return;
 
-    // Prevent WebKit/WKWebView from initiating text selection across the editor during drag
     e.preventDefault();
 
     const startX = e.clientX;
@@ -640,6 +683,8 @@ export const DockPanel = memo(function DockPanel({
         return <Folder size={12} />;
       case "tags":
         return <Hash size={12} />;
+      case "bookmarks":
+        return <Bookmark size={12} />;
       case "backlinks":
         return <ArrowDownLeft size={12} />;
       case "outline":
@@ -651,6 +696,7 @@ export const DockPanel = memo(function DockPanel({
 
   const moduleCount = (mod: PanelModuleId): string => {
     if (mod === "tags") return ` (${Object.keys(tags).length})`;
+    if (mod === "bookmarks" && bookmarkItems.length > 0) return ` (${bookmarkItems.length})`;
     if (mod === "backlinks") return ` (${backlinks.length})`;
     if (mod === "outline" && headings.length > 0) return ` (${headings.length})`;
     return "";
@@ -819,6 +865,16 @@ export const DockPanel = memo(function DockPanel({
               >
                 <FilePlus size={13} />
               </button>
+              {onCreateCanvas && (
+                <button
+                  className="icon-btn"
+                  onClick={() => onCreateCanvas()}
+                  title={t("canvas.newCanvas")}
+                  data-shortcut={shortcuts?.newCanvas ? formatShortcut(shortcuts.newCanvas) : undefined}
+                >
+                  <LayoutGrid size={13} />
+                </button>
+              )}
               <button
                 className="icon-btn"
                 onClick={() => onCreateFolder()}
@@ -995,6 +1051,8 @@ export const DockPanel = memo(function DockPanel({
                     <span className="tree-icon">
                       {node.is_dir ? (
                         isOpen ? <FolderOpen size={14} /> : <Folder size={14} />
+                      ) : node.path.toLowerCase().endsWith(".canvas") ? (
+                        <LayoutGrid size={14} />
                       ) : (
                         <FileText size={14} />
                       )}
@@ -1202,6 +1260,280 @@ export const DockPanel = memo(function DockPanel({
       );
     }
 
+    if (mod === "bookmarks") {
+      const q = bmFilter.trim().toLowerCase();
+      const filteredItems = bookmarkItems.filter(
+        (item) =>
+          !q ||
+          item.title.toLowerCase().includes(q) ||
+          (item.snippet && item.snippet.toLowerCase().includes(q)) ||
+          (item.query && item.query.toLowerCase().includes(q))
+      );
+
+      const activateBookmarkItem = (item: BookmarkItem) => {
+        if (item.kind === "note" && item.path) {
+          onSelectNote(item.path);
+          onFocusEditor();
+        } else if (item.kind === "heading" && item.path) {
+          onSelectNote(item.path, item.line);
+          onFocusEditor();
+        } else if (item.kind === "search" && item.query) {
+          onRunSavedSearch?.(item.query);
+        } else if (item.kind === "snippet" && item.snippet) {
+          if (onInsertSnippet) onInsertSnippet(item.snippet);
+          else onCopyText(item.snippet);
+        }
+      };
+
+      return (
+        <div
+          className="dock-module-body bookmarks-panel"
+          tabIndex={0}
+          onKeyDown={(e) => {
+            if ((e.target as HTMLElement).tagName === "INPUT") return;
+            if (filteredItems.length === 0) return;
+            if (e.key === "ArrowDown" || e.key === "j") {
+              e.preventDefault();
+              setBmCursorIdx((i) => Math.min(i + 1, filteredItems.length - 1));
+            } else if (e.key === "ArrowUp" || e.key === "k") {
+              e.preventDefault();
+              setBmCursorIdx((i) => Math.max(i - 1, 0));
+            } else if (e.key === "Enter") {
+              e.preventDefault();
+              const cur = filteredItems[bmCursorIdx];
+              if (cur) activateBookmarkItem(cur);
+            } else if (e.key === "Backspace" && (e.metaKey || e.ctrlKey)) {
+              e.preventDefault();
+              const cur = filteredItems[bmCursorIdx];
+              if (cur) onRemoveBookmarkItem?.(cur.id);
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              onFocusEditor();
+            }
+          }}
+        >
+          <div className="tag-filter-bar">
+            <Search size={12} />
+            <input
+              className="tag-filter-input"
+              value={bmFilter}
+              onChange={(e) => {
+                setBmFilter(e.target.value);
+                setBmCursorIdx(0);
+              }}
+              placeholder={t("bookmarks.filterPlaceholder")}
+            />
+            {bmFilter && (
+              <button
+                type="button"
+                className="tag-filter-clear"
+                onClick={() => setBmFilter("")}
+              >
+                <X size={11} />
+              </button>
+            )}
+          </div>
+
+          <div className="bm-quick-actions">
+            {activePath && (
+              <button
+                type="button"
+                className="bm-action-chip"
+                onClick={() => onToggleBookmark(activePath)}
+                title={t("bookmarks.toggleActiveNote")}
+              >
+                <Star size={11} />
+                <span>{t("bookmarks.addNote")}</span>
+              </button>
+            )}
+            {activePath && onBookmarkActiveHeading && (
+              <button
+                type="button"
+                className="bm-action-chip"
+                onClick={onBookmarkActiveHeading}
+                title={t("bookmarks.addHeadingTitle")}
+              >
+                <Heading size={11} />
+                <span>{t("bookmarks.addHeading")}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="bm-action-chip"
+              onClick={() => {
+                setShowNewSearch((v) => !v);
+                setShowNewBmGroup(false);
+              }}
+              title={t("bookmarks.addSearchTitle")}
+            >
+              <Search size={11} />
+              <span>{t("bookmarks.addSearch")}</span>
+            </button>
+            <button
+              type="button"
+              className="bm-action-chip"
+              onClick={() => {
+                setShowNewBmGroup((v) => !v);
+                setShowNewSearch(false);
+              }}
+              title={t("bookmarks.addGroupTitle")}
+            >
+              <FolderPlus size={11} />
+              <span>{t("bookmarks.addGroup")}</span>
+            </button>
+          </div>
+
+          {showNewBmGroup && (
+            <form
+              className="bm-inline-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (newBmGroupName.trim()) {
+                  onAddBookmarkGroup?.(newBmGroupName.trim());
+                  setNewBmGroupName("");
+                  setShowNewBmGroup(false);
+                }
+              }}
+            >
+              <input
+                className="bm-inline-input"
+                value={newBmGroupName}
+                autoFocus
+                placeholder={t("bookmarks.newGroupPlaceholder")}
+                onChange={(e) => setNewBmGroupName(e.target.value)}
+              />
+              <button type="submit" className="mini-btn">
+                <Check size={12} />
+              </button>
+            </form>
+          )}
+
+          {showNewSearch && (
+            <form
+              className="bm-inline-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (newSavedSearch.trim()) {
+                  onBookmarkSearch?.(newSavedSearch.trim());
+                  setNewSavedSearch("");
+                  setShowNewSearch(false);
+                }
+              }}
+            >
+              <input
+                className="bm-inline-input"
+                value={newSavedSearch}
+                autoFocus
+                placeholder={t("bookmarks.newSearchPlaceholder")}
+                onChange={(e) => setNewSavedSearch(e.target.value)}
+              />
+              <button type="submit" className="mini-btn">
+                <Check size={12} />
+              </button>
+            </form>
+          )}
+
+          <div className="panel-scroll bm-groups-list">
+            {bookmarkGroups.map((group) => {
+              const groupItems = filteredItems.filter((i) => i.groupId === group.id);
+              const collapsed = Boolean(group.collapsed) && !q;
+              return (
+                <div key={group.id} className="bm-group">
+                  <div className="bm-group-header">
+                    <button
+                      type="button"
+                      className="bm-group-toggle"
+                      onClick={() => onToggleBookmarkGroup?.(group.id)}
+                    >
+                      {collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                      <span className="truncate">{group.name}</span>
+                      <span className="badge">{groupItems.length}</span>
+                    </button>
+                    {bookmarkGroups.length > 1 && onDeleteBookmarkGroup && (
+                      <button
+                        type="button"
+                        className="bm-remove-btn"
+                        title={t("bookmarks.deleteGroup")}
+                        onClick={() => onDeleteBookmarkGroup(group.id)}
+                      >
+                        <Trash2 size={11} />
+                      </button>
+                    )}
+                  </div>
+                  {!collapsed && (
+                    <div className="bm-group-items">
+                      {groupItems.length === 0 ? (
+                        <div className="bm-empty-group">{t("bookmarks.emptyGroup")}</div>
+                      ) : (
+                        groupItems.map((item) => {
+                          const flatIdx = filteredItems.indexOf(item);
+                          const isCursor = flatIdx === bmCursorIdx;
+                          return (
+                            <div
+                              key={item.id}
+                              className={`bm-item-row ${isCursor ? "kb-cursor" : ""}`}
+                              onClick={() => {
+                                setBmCursorIdx(flatIdx);
+                                activateBookmarkItem(item);
+                              }}
+                              title={
+                                item.kind === "snippet"
+                                  ? item.snippet
+                                  : item.kind === "search"
+                                    ? item.query
+                                    : item.path
+                              }
+                            >
+                              <span className="bm-item-icon">
+                                {item.kind === "note" && <FileText size={12} />}
+                                {item.kind === "heading" && <Heading size={12} />}
+                                {item.kind === "search" && <Search size={12} />}
+                                {item.kind === "snippet" && <Quote size={12} />}
+                              </span>
+                              <div className="bm-item-text">
+                                <span className="truncate">{item.title}</span>
+                                {item.kind === "snippet" && item.snippet && (
+                                  <span className="bm-item-sub truncate">{item.snippet}</span>
+                                )}
+                              </div>
+                              {item.kind === "snippet" && item.snippet && (
+                                <button
+                                  type="button"
+                                  className="bm-remove-btn"
+                                  title={t("app.copy")}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onCopyText(item.snippet!);
+                                  }}
+                                >
+                                  <Copy size={11} />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="bm-remove-btn"
+                                title={t("bookmarks.removeItem")}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onRemoveBookmarkItem?.(item.id);
+                                }}
+                              >
+                                <X size={11} />
+                              </button>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      );
+    }
+
     if (mod === "backlinks") {
       return (
         <div className="panel-scroll">
@@ -1348,7 +1680,6 @@ export const DockPanel = memo(function DockPanel({
         }
       }}
     >
-      {/* Dock Header */}
       <div className="dock-toolbar">
         <span
           className="dock-title"
@@ -1374,7 +1705,6 @@ export const DockPanel = memo(function DockPanel({
                 return {
                   ...prev,
                   mode: nextMode,
-                  // When switching to stacked (split) mode, expand all sections so they visibly split the panel
                   collapsed: nextMode === "stacked" ? [] : prev.collapsed,
                 };
               })
@@ -1421,7 +1751,6 @@ export const DockPanel = memo(function DockPanel({
         </div>
       </div>
 
-      {/* Empty Dock Hint */}
       {config.modules.length === 0 ? (
         <div className="empty-hint" style={{ padding: 14 }}>
           {t("dock.emptyBefore")}<strong>+</strong>{t("dock.emptyAfter")}
@@ -1481,12 +1810,10 @@ export const DockPanel = memo(function DockPanel({
           </div>
         </>
       ) : (
-        /* Stacked mode: modules stacked vertically with draggable headers and vertical splitters */
         <div className="dock-stacked" ref={stackedRef}>
           {config.modules.map((mod, idx) => {
             const isCollapsed = config.collapsed.includes(mod);
             const weight = config.sectionWeights?.[mod] ?? (mod === "graph" ? 1.35 : 1);
-            // Find next non-collapsed module to show a vertical resizer between them
             const nextExpandedMod = !isCollapsed
               ? config.modules.slice(idx + 1).find((m) => !config.collapsed.includes(m))
               : undefined;
@@ -1580,7 +1907,6 @@ export const DockPanel = memo(function DockPanel({
         </div>
       )}
 
-      {/* File tree context menu */}
       {treeCtxMenu && (() => {
         if (treeCtxMenu.kind === "root") {
           return (
@@ -1862,7 +2188,6 @@ export const DockPanel = memo(function DockPanel({
         );
       })()}
 
-      {/* Resize handle */}
       <div
         className={`dock-resizer dock-resizer-${side}`}
         onMouseDown={handleResizeMouseDown}

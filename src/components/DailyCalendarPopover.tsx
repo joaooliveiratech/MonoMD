@@ -43,8 +43,7 @@ export function DailyCalendarPopover({
   }, [locale, viewYear, viewMonth]);
 
   const weekdays = useMemo(() => {
-    // Sunday..Saturday short labels
-    const base = new Date(2026, 0, 4); // Sunday
+    const base = new Date(2026, 0, 4);
     return Array.from({ length: 7 }, (_, i) => {
       const d = new Date(base);
       d.setDate(base.getDate() + i);

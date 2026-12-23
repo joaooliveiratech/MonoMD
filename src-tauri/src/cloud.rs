@@ -33,10 +33,14 @@ fn find_candidate_vaults(root: &Path) -> Vec<String> {
     };
 
     for entry in entries.filter_map(|e| e.ok()) {
-        let path = entry.path();
-        if !path.is_dir() {
+        let is_dir = entry
+            .file_type()
+            .map(|ft| ft.is_dir())
+            .unwrap_or(false);
+        if !is_dir {
             continue;
         }
+        let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with('.') {
             continue;
@@ -54,7 +58,7 @@ fn find_candidate_vaults(root: &Path) -> Vec<String> {
         }
     }
 
-    results.sort_by_key(|a| a.to_lowercase());
+    results.sort_by_cached_key(|a| a.to_lowercase());
     results.truncate(12);
     results
 }
@@ -129,7 +133,6 @@ pub fn detect_cloud_providers(active_vault_path: Option<&str>) -> Vec<CloudProvi
 
     let mut providers: Vec<CloudProviderInfo> = Vec::new();
 
-    // 1. iCloud Drive (macOS)
     let icloud_root = home
         .join("Library")
         .join("Mobile Documents")
@@ -142,7 +145,6 @@ pub fn detect_cloud_providers(active_vault_path: Option<&str>) -> Vec<CloudProvi
         active_ref,
     ));
 
-    // Scan macOS File Provider ~/Library/CloudStorage
     let cloud_storage = home.join("Library").join("CloudStorage");
     let mut found_gdrive = false;
     let mut found_onedrive = false;
@@ -224,7 +226,6 @@ pub fn detect_cloud_providers(active_vault_path: Option<&str>) -> Vec<CloudProvi
         }
     }
 
-    // Legacy / cross-platform fallbacks
     if !found_gdrive {
         let gdrive_legacy = home.join("Google Drive");
         providers.push(make_provider(
@@ -282,7 +283,6 @@ pub fn detect_cloud_providers(active_vault_path: Option<&str>) -> Vec<CloudProvi
         }
     }
 
-    // Additional popular cloud sync folders (shown if installed on disk)
     for (kind, label, folder_name) in [
         ("pcloud", "pCloud Drive", "pCloud Drive"),
         ("mega", "MEGA", "MEGA"),
@@ -304,12 +304,9 @@ pub fn detect_cloud_providers(active_vault_path: Option<&str>) -> Vec<CloudProvi
     providers
 }
 
-/// Fast path: matches `vault_path` directly against known cloud roots without scanning all
-/// providers or listing candidate vaults across disk.
 fn match_active_cloud_provider(vp: &Path) -> Option<(String, String, PathBuf)> {
     let home = dirs::home_dir()?;
 
-    // 1. iCloud Drive (macOS)
     let icloud_root = home
         .join("Library")
         .join("Mobile Documents")
@@ -318,7 +315,6 @@ fn match_active_cloud_provider(vp: &Path) -> Option<(String, String, PathBuf)> {
         return Some(("icloud".to_string(), "iCloud Drive".to_string(), icloud_root));
     }
 
-    // 2. macOS File Provider ~/Library/CloudStorage/<Provider>
     let cloud_storage = home.join("Library").join("CloudStorage");
     if let Ok(rel) = vp.strip_prefix(&cloud_storage) {
         if let Some(first_comp) = rel.components().next() {
@@ -358,7 +354,6 @@ fn match_active_cloud_provider(vp: &Path) -> Option<(String, String, PathBuf)> {
         }
     }
 
-    // 3. Legacy / cross-platform direct folders under $HOME
     let gdrive_legacy = resolve_google_drive_content_dir(&home.join("Google Drive"));
     if vp.starts_with(&gdrive_legacy) {
         return Some((
@@ -401,6 +396,7 @@ pub fn get_active_cloud_status(vault_path: &str) -> ActiveCloudStatus {
         for entry in WalkDir::new(vp)
             .max_depth(5)
             .into_iter()
+            .filter_entry(|e| e.depth() == 0 || e.file_name() != ".git")
             .filter_map(|e| e.ok())
         {
             if entry.file_type().is_file() {
@@ -475,12 +471,15 @@ pub fn migrate_vault_to_cloud(
         return Err(format!("Cloud folder does not exist: {}", provider_root));
     }
     let clean_name = sanitize_vault_folder_name(vault_name)?;
-    let dst = root.join(clean_name);
+    let canon_src = fs::canonicalize(&src).unwrap_or_else(|_| src.clone());
+    let canon_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    let dst = root.join(&clean_name);
+    let canon_dst = canon_root.join(&clean_name);
 
-    if dst == src {
+    if dst == src || canon_dst == canon_src {
         return Err("Destination vault is the same as the current vault".to_string());
     }
-    if dst.starts_with(&src) {
+    if dst.starts_with(&src) || canon_dst.starts_with(&canon_src) {
         return Err("Destination cannot be inside the current vault".to_string());
     }
 
@@ -537,8 +536,12 @@ pub fn rename_vault_folder(vault_path: &str, new_name: &str) -> Result<String, S
         .map(|s| s.eq_ignore_ascii_case(&clean_name))
         .unwrap_or(false);
 
-    if dst.exists() && !same_case_insensitive {
-        return Err(format!("A folder named '{}' already exists", clean_name));
+    if dst.exists() {
+        let same_underlying = same_case_insensitive
+            && fs::canonicalize(&src).ok() == fs::canonicalize(&dst).ok();
+        if !same_underlying {
+            return Err(format!("A folder named '{}' already exists", clean_name));
+        }
     }
 
     fs::rename(&src, &dst).map_err(|e| format!("Failed to rename vault: {}", e))?;
@@ -552,7 +555,6 @@ pub fn delete_vault_folder(vault_path: &str) -> Result<(), String> {
     }
     let canon_target = fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
 
-    // Safety guard: refuse to delete home directory, protected system dirs, root, or a cloud provider root itself
     if let Some(home) = dirs::home_dir() {
         let canon_home = fs::canonicalize(&home).unwrap_or(home);
         let protected = [
@@ -574,7 +576,6 @@ pub fn delete_vault_folder(vault_path: &str) -> Result<(), String> {
         }) {
             return Err("Refusing to delete a protected system folder".to_string());
         }
-        // Also refuse to delete hidden dot-directories directly inside $HOME
         if canon_target.parent() == Some(canon_home.as_path())
             && canon_target
                 .file_name()
@@ -588,20 +589,28 @@ pub fn delete_vault_folder(vault_path: &str) -> Result<(), String> {
     if canon_target.parent().is_none() {
         return Err("Refusing to delete filesystem root".to_string());
     }
-    let providers = detect_cloud_providers(None);
-    if providers.iter().any(|p| {
-        let cp = fs::canonicalize(&p.root_path).unwrap_or_else(|_| PathBuf::from(&p.root_path));
-        cp == canon_target
-    }) {
-        return Err("Refusing to delete a cloud provider root folder".to_string());
+    if let Some((_, _, provider_root)) = match_active_cloud_provider(&canon_target) {
+        let cp = fs::canonicalize(&provider_root).unwrap_or(provider_root);
+        if cp == canon_target {
+            return Err("Refusing to delete a cloud provider root folder".to_string());
+        }
     }
 
-    // Prefer native OS Trash (fast, cross-platform, no Finder automation prompt), fallback to remove_dir_all
     if trash::delete(&canon_target).is_ok() && !target.exists() {
         return Ok(());
     }
 
     fs::remove_dir_all(&target).map_err(|e| format!("Failed to remove vault folder: {}", e))
+}
+
+fn spawn_and_reap(cmd: &mut std::process::Command, err_prefix: &str) -> Result<(), String> {
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("{}: {}", err_prefix, e))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 pub fn reveal_in_file_manager(path: &str) -> Result<(), String> {
@@ -611,16 +620,13 @@ pub fn reveal_in_file_manager(path: &str) -> Result<(), String> {
     }
     #[cfg(target_os = "macos")]
     {
-        // Use `open -R` for files and macOS bundles (.app, .pkg, etc.) so items are revealed in Finder, never executed.
         let is_plain_dir = target.is_dir() && target.extension().is_none();
         let mut cmd = std::process::Command::new("open");
         if !is_plain_dir {
             cmd.arg("-R");
         }
-        cmd.arg(&target)
-            .spawn()
-            .map_err(|e| format!("Failed to open Finder: {}", e))?;
-        Ok(())
+        cmd.arg(&target);
+        spawn_and_reap(&mut cmd, "Failed to open Finder")
     }
     #[cfg(target_os = "windows")]
     {
@@ -630,9 +636,7 @@ pub fn reveal_in_file_manager(path: &str) -> Result<(), String> {
         } else {
             cmd.arg(&target);
         }
-        cmd.spawn()
-            .map_err(|e| format!("Failed to open Explorer: {}", e))?;
-        return Ok(());
+        return spawn_and_reap(&mut cmd, "Failed to open Explorer");
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -641,11 +645,9 @@ pub fn reveal_in_file_manager(path: &str) -> Result<(), String> {
         } else {
             target.parent().unwrap_or(target.as_path())
         };
-        std::process::Command::new("xdg-open")
-            .arg(open_dir)
-            .spawn()
-            .map_err(|e| format!("Failed to open file manager: {}", e))?;
-        return Ok(());
+        let mut cmd = std::process::Command::new("xdg-open");
+        cmd.arg(open_dir);
+        return spawn_and_reap(&mut cmd, "Failed to open file manager");
     }
 }
 
@@ -671,27 +673,21 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
     let trimmed = validate_external_url(url)?;
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open")
-            .arg(trimmed)
-            .spawn()
-            .map_err(|e| format!("Failed to open browser: {}", e))?;
-        Ok(())
+        let mut cmd = std::process::Command::new("open");
+        cmd.arg(trimmed);
+        spawn_and_reap(&mut cmd, "Failed to open browser")
     }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", trimmed])
-            .spawn()
-            .map_err(|e| format!("Failed to open browser: {}", e))?;
-        return Ok(());
+        let mut cmd = std::process::Command::new("rundll32");
+        cmd.args(["url.dll,FileProtocolHandler", trimmed]);
+        return spawn_and_reap(&mut cmd, "Failed to open browser");
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        std::process::Command::new("xdg-open")
-            .arg(trimmed)
-            .spawn()
-            .map_err(|e| format!("Failed to open browser: {}", e))?;
-        return Ok(());
+        let mut cmd = std::process::Command::new("xdg-open");
+        cmd.arg(trimmed);
+        return spawn_and_reap(&mut cmd, "Failed to open browser");
     }
 }
 

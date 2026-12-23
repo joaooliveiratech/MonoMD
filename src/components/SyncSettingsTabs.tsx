@@ -85,7 +85,6 @@ export function CloudSettingsTab({
   const [vaultNameDraft, setVaultNameDraft] = useState("MonoMdVault");
   const [showUnavailable, setShowUnavailable] = useState(false);
 
-  // Inline rename & delete confirmation state
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [confirmDeletePath, setConfirmDeletePath] = useState<string | null>(null);
@@ -208,7 +207,6 @@ export function CloudSettingsTab({
 
   return (
     <div className="settings-group">
-      {/* Active Vault Summary Card */}
       <div className="sync-summary-card">
         <div className="sync-summary-main">
           <div className="sync-summary-icon">
@@ -229,7 +227,6 @@ export function CloudSettingsTab({
           </div>
         </div>
 
-        {/* Inline Rename Bar for Active Vault */}
         {renamingPath === vaultPath && (
           <div className="vault-inline-action-bar">
             <input
@@ -262,7 +259,6 @@ export function CloudSettingsTab({
           </div>
         )}
 
-        {/* Inline Delete Confirmation for Active Vault */}
         {confirmDeletePath === vaultPath && (
           <div className="sync-banner err vault-delete-confirm">
             <AlertTriangle size={14} />
@@ -351,7 +347,6 @@ export function CloudSettingsTab({
         </div>
       )}
 
-      {/* Vault Name Input for New / Migrated Cloud Vaults */}
       <div className="setting-row">
         <div>
           <div className="setting-title">{t("cloud.vaultName")}</div>
@@ -365,7 +360,6 @@ export function CloudSettingsTab({
         />
       </div>
 
-      {/* Detected Cloud Providers */}
       <div className="section-label" style={{ padding: "4px 0 0" }}>
         {t("cloud.providers.title")}
       </div>
@@ -554,7 +548,6 @@ export function CloudSettingsTab({
         </div>
       )}
 
-      {/* Collapsible Unavailable Cloud Providers */}
       {unavailableProviders.length > 0 && (
         <div className="cloud-unavailable-section">
           <button
@@ -579,7 +572,6 @@ export function CloudSettingsTab({
         </div>
       )}
 
-      {/* Cloud Saving Preferences */}
       <div className="setting-row" style={{ marginTop: 6 }}>
         <div>
           <div className="setting-title">{t("cloud.safeMode.title")}</div>
@@ -656,10 +648,6 @@ export function CloudSettingsTab({
   );
 }
 
-/* ========================================================================= */
-/* Git Sync Settings Tab                                                     */
-/* ========================================================================= */
-
 const GIT_PROVIDER_PRESETS = [
   { id: "github", placeholder: "git@github.com:username/MonoMdVault.git" },
   { id: "gitlab", placeholder: "git@gitlab.com:username/MonoMdVault.git" },
@@ -715,7 +703,6 @@ export function GitSettingsTab({
   const [showManualRemote, setShowManualRemote] = useState(false);
   const [editingRemote, setEditingRemote] = useState(false);
 
-  // Explicit Commit Profile state
   const [editingProfile, setEditingProfile] = useState(!savedProfile);
   const [selectedAccountKey, setSelectedAccountKey] = useState<string>(() =>
     savedProfile?.username ? `${savedProfile.provider}:${savedProfile.username}` : ""
@@ -739,7 +726,6 @@ export function GitSettingsTab({
       if (st.branch) setBranch(st.branch);
       if (st.provider && st.provider !== "none") setProviderPreset(st.provider);
 
-      // If user has a saved GitHub profile and gh is currently on another account, align gh silently
       if (savedProfile?.provider === "github" && savedProfile.username) {
         const ghAuth = auths.find((a) => a.provider === "github");
         const match = ghAuth?.accounts.find((a) => a.username === savedProfile.username);
@@ -748,7 +734,6 @@ export function GitSettingsTab({
             const switched = await gitSwitchAccount("github", match.username, match.host);
             setAuthList(switched);
           } catch {
-            // keep loaded authList if silent switch fails
           }
         }
       }
@@ -763,7 +748,6 @@ export function GitSettingsTab({
     void loadGit();
   }, [loadGit]);
 
-  // All CLI accounts across detected providers (for explicit selection)
   const availableAccounts = useMemo(() => {
     const items: Array<{ provider: string; username: string; host: string; protocol: string | null }> = [];
     for (const auth of authList) {
@@ -1068,7 +1052,6 @@ export function GitSettingsTab({
         </div>
       )}
 
-      {/* 1. Sync Status Hero Card */}
       {status && !status.is_repo ? (
         <div className="git-card">
           <div className="sync-summary-main">
@@ -1123,7 +1106,6 @@ export function GitSettingsTab({
                     </span>
                   </div>
 
-                  {/* Last Sync & Error Summary */}
                   <div className="git-last-sync-line">
                     {lastLogEntry?.status === "error" ? (
                       <span className="git-last-sync-err" title={lastLogEntry.summary}>
@@ -1198,7 +1180,6 @@ export function GitSettingsTab({
         )
       )}
 
-      {/* 2. Commit Profile Card (Explicit Selection — shows ONLY the saved profile when set) */}
       <div className="git-card">
         <div className="git-card-row-head">
           <div>
@@ -1366,7 +1347,6 @@ export function GitSettingsTab({
         )}
       </div>
 
-      {/* 3. Repository Connection Card (compact single row when already connected) */}
       <div className="git-card">
         <div className="git-card-row-head">
           <div style={{ minWidth: 0, flex: 1 }}>
@@ -1567,7 +1547,6 @@ export function GitSettingsTab({
         )}
       </div>
 
-      {/* 4. Sync Automation & Preferences */}
       <div className="git-prefs-card">
         <div className="setting-row setting-row-stacked">
           <div>
@@ -1716,7 +1695,6 @@ export function GitSettingsTab({
         </div>
       </div>
 
-      {/* 5. Sync History (Last syncs & errors) */}
       <div className="git-card">
         <div className="git-card-row-head">
           <div className="setting-title">{t("git.history.title")}</div>
@@ -1767,7 +1745,6 @@ export function GitSettingsTab({
         )}
       </div>
 
-      {/* 6. Recent commits */}
       {status && status.recent_commits.length > 0 && (
         <div>
           <div className="section-label" style={{ padding: "2px 0 6px" }}>

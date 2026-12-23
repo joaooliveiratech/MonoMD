@@ -26,15 +26,6 @@ export function formatDatePattern(date: Date, pattern: string): string {
     .replace(/ss/g, ss);
 }
 
-/**
- * Expands smart template variables:
- * - {{date}} -> YYYY-MM-DD
- * - {{time}} -> HH:mm
- * - {{datetime}} -> YYYY-MM-DD HH:mm
- * - {{weekday}} -> Nome do dia da semana
- * - {{title}} -> Note title
- * - {{date:FORMAT}} -> Custom pattern (e.g. {{date:DD/MM/YYYY}})
- */
 export function applyTemplateVariables(
   templateContent: string,
   opts: { title: string; date?: Date }
@@ -56,9 +47,6 @@ export function applyTemplateVariables(
     .replace(/\{\{\s*title\s*\}\}/gi, () => opts.title);
 }
 
-/**
- * Finds all notes inside the configured templates folder (e.g. "99 - Templates").
- */
 export function findTemplateNotes(notes: NoteMeta[], templatesFolder: string): NoteMeta[] {
   const norm = templatesFolder.trim().replace(/^\/+|\/+$/g, "").toLowerCase();
   if (!norm) return [];
@@ -70,9 +58,6 @@ export function findTemplateNotes(notes: NoteMeta[], templatesFolder: string): N
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
-/**
- * Builds the relative path for today's Daily Note (e.g. "Daily Notes/2026-12-03.md").
- */
 export function buildDailyNotePath(dailyNotesFolder: string, date: Date = new Date()): {
   relPath: string;
   title: string;
@@ -98,7 +83,6 @@ tags:
 - [ ] 
 
 ## ${t("lib.daily.notes")}
-
 
 ## ${t("lib.daily.review")}
 - 
@@ -129,9 +113,6 @@ export function buildPastedImageFilename(
   return `${t("lib.pastedImage.prefix")}_${stamp}.${ext}`;
 }
 
-/**
- * Computes ISO 8601 week year and week number (1-53).
- */
 export function getIsoWeek(date: Date): { year: number; week: number } {
   const d = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
   const dayNum = d.getUTCDay() || 7;
@@ -169,7 +150,6 @@ tags:
 
 ## ${t("lib.daily.notes")}
 
-
 ## ${t("lib.daily.review")}
 - 
 `;
@@ -201,16 +181,11 @@ tags:
 
 ## ${t("lib.daily.notes")}
 
-
 ## ${t("lib.daily.review")}
 - 
 `;
 }
 
-/**
- * Extracts unfinished Markdown tasks (`- [ ] ...`) outside fenced code blocks
- * for automatic rollover into a new Daily Note.
- */
 export function extractUnfinishedTasks(markdown: string): string[] {
   const tasks: string[] = [];
   let activeFence: { char: string; len: number } | null = null;

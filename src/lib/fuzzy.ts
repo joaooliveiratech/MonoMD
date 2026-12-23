@@ -3,10 +3,6 @@ export interface FuzzyResult<T> {
   score: number;
 }
 
-/**
- * Lightweight fuzzy scorer tailored for Quick Switcher and Command Palette.
- * Rewards consecutive matches, word-boundary starts, and prefix hits.
- */
 export function fuzzyScore(query: string, target: string): number {
   const q = query.trim().toLowerCase();
   if (!q) return 1;

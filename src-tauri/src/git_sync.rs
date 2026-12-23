@@ -1,11 +1,28 @@
-use once_cell::sync::OnceCell;
+use once_cell::sync::{Lazy, OnceCell};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 
-static CACHED_GIT_VERSION: OnceCell<Option<String>> = OnceCell::new();
+static CACHED_GIT_VERSION: OnceCell<String> = OnceCell::new();
+static EXTENDED_PATH: Lazy<String> = Lazy::new(|| {
+    let base = std::env::var("PATH").unwrap_or_default();
+    let extras = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
+    let mut parts: Vec<String> = Vec::new();
+    for e in extras {
+        if !base.split(':').any(|p| p == e) {
+            parts.push(e.to_string());
+        }
+    }
+    if !base.is_empty() {
+        parts.push(base);
+    }
+    parts.join(":")
+});
+static CLI_BIN_CACHE: Lazy<Mutex<HashMap<String, PathBuf>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteRepoItem {
@@ -39,6 +56,11 @@ pub struct GitProviderAuth {
 }
 
 fn find_cli_binary(name: &str) -> PathBuf {
+    if let Ok(cache) = CLI_BIN_CACHE.lock() {
+        if let Some(found) = cache.get(name) {
+            return found.clone();
+        }
+    }
     let candidates = [
         PathBuf::from("/opt/homebrew/bin").join(name),
         PathBuf::from("/usr/local/bin").join(name),
@@ -46,31 +68,26 @@ fn find_cli_binary(name: &str) -> PathBuf {
     ];
     for c in candidates {
         if c.exists() && c.is_file() {
+            if let Ok(mut cache) = CLI_BIN_CACHE.lock() {
+                cache.insert(name.to_string(), c.clone());
+            }
             return c;
         }
     }
     if let Some(home) = dirs::home_dir() {
         let local_bin = home.join(".local/bin").join(name);
         if local_bin.exists() && local_bin.is_file() {
+            if let Ok(mut cache) = CLI_BIN_CACHE.lock() {
+                cache.insert(name.to_string(), local_bin.clone());
+            }
             return local_bin;
         }
     }
     PathBuf::from(name)
 }
 
-fn extended_path_env() -> String {
-    let base = std::env::var("PATH").unwrap_or_default();
-    let extras = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
-    let mut parts: Vec<String> = Vec::new();
-    for e in extras {
-        if !base.split(':').any(|p| p == e) {
-            parts.push(e.to_string());
-        }
-    }
-    if !base.is_empty() {
-        parts.push(base);
-    }
-    parts.join(":")
+fn extended_path_env() -> &'static str {
+    EXTENDED_PATH.as_str()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,7 +158,6 @@ fn run_git(vault_root: &Path, args: &[&str]) -> Result<String, String> {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C");
 
-    // Ensure SSH never hangs waiting on an interactive passphrase prompt in headless subprocess
     if std::env::var_os("GIT_SSH_COMMAND").is_none() {
         cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o ConnectTimeout=15");
     }
@@ -162,24 +178,24 @@ fn run_git(vault_root: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 fn git_version() -> Option<String> {
-    CACHED_GIT_VERSION
-        .get_or_init(|| {
-            let out = Command::new(find_cli_binary("git"))
-                .arg("--version")
-                .env("PATH", extended_path_env())
-                .output()
-                .ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if text.is_empty() {
-                None
-            } else {
-                Some(text)
-            }
-        })
-        .clone()
+    if let Some(v) = CACHED_GIT_VERSION.get() {
+        return Some(v.clone());
+    }
+    let out = Command::new(find_cli_binary("git"))
+        .arg("--version")
+        .env("PATH", extended_path_env())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        let _ = CACHED_GIT_VERSION.set(text.clone());
+        Some(text)
+    }
 }
 
 struct ParsedPorcelainV2 {
@@ -229,7 +245,6 @@ fn parse_porcelain_v2_status(raw: &str) -> ParsedPorcelainV2 {
                 }
             }
         } else if let Some(rest) = line.strip_prefix("1 ") {
-            // 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>
             let mut parts = rest.splitn(8, ' ');
             let xy = parts.next().unwrap_or("..");
             if let Some(path) = parts.nth(6) {
@@ -239,7 +254,6 @@ fn parse_porcelain_v2_status(raw: &str) -> ParsedPorcelainV2 {
                 });
             }
         } else if let Some(rest) = line.strip_prefix("2 ") {
-            // 2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path><sep><origPath>
             let mut parts = rest.splitn(9, ' ');
             let xy = parts.next().unwrap_or("R.");
             if let Some(paths) = parts.nth(7) {
@@ -250,7 +264,6 @@ fn parse_porcelain_v2_status(raw: &str) -> ParsedPorcelainV2 {
                 });
             }
         } else if let Some(rest) = line.strip_prefix("u ") {
-            // u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>
             let mut parts = rest.splitn(10, ' ');
             if let Some(path) = parts.nth(9) {
                 changed_files.push(GitFileChange {
@@ -297,6 +310,10 @@ fn read_local_git_config(vault_root: &Path) -> HashMap<String, String> {
 }
 
 fn parse_ahead_behind(vault_root: &Path, branch: &str, has_remote: bool) -> (usize, usize) {
+    if !has_remote {
+        return (0, 0);
+    }
+
     let parse_counts = |out: &str| -> Option<(usize, usize)> {
         let parts: Vec<&str> = out.split_whitespace().collect();
         if parts.len() == 2 {
@@ -308,20 +325,6 @@ fn parse_ahead_behind(vault_root: &Path, branch: &str, has_remote: bool) -> (usi
         }
     };
 
-    if let Ok(out) = run_git(
-        vault_root,
-        &["rev-list", "--left-right", "--count", "HEAD...@{u}"],
-    ) {
-        if let Some(res) = parse_counts(&out) {
-            return res;
-        }
-    }
-
-    if !has_remote {
-        return (0, 0);
-    }
-
-    // Fallback 1: compare against origin/<branch> if it exists locally
     let remote_ref = format!("HEAD...origin/{}", branch);
     if let Ok(out) = run_git(vault_root, &["rev-list", "--left-right", "--count", &remote_ref]) {
         if let Some(res) = parse_counts(&out) {
@@ -329,7 +332,6 @@ fn parse_ahead_behind(vault_root: &Path, branch: &str, has_remote: bool) -> (usi
         }
     }
 
-    // Fallback 2: remote is configured, but branch has never been pushed yet — count local commits
     if let Ok(out) = run_git(vault_root, &["rev-list", "--count", "HEAD"]) {
         if let Ok(count) = out.trim().parse::<usize>() {
             return (count, 0);
@@ -519,7 +521,6 @@ pub fn git_init_repo(vault_root: &Path, branch: Option<&str>) -> Result<GitStatu
     let branch_name = validate_branch_name(raw_branch)?;
 
     if run_git(vault_root, &["init", "-b", branch_name]).is_err() {
-        // Fallback for older git versions without -b
         run_git(vault_root, &["init"])?;
         let _ = run_git(vault_root, &["checkout", "-B", branch_name]);
     }
@@ -536,7 +537,6 @@ pub fn git_configure_remote(
     if url.is_empty() {
         return Err("Remote URL cannot be empty".to_string());
     }
-    // Reject flag injection and restrict remote URL schemes
     if url.starts_with('-') || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("Invalid remote URL".to_string());
     }
@@ -580,6 +580,8 @@ fn apply_local_signing_key(vault_root: &Path, signing_key: Option<&str>) {
     let clean = raw.trim();
     if clean.is_empty() {
         let _ = run_git(vault_root, &["config", "--local", "--unset", "user.signingkey"]);
+        let _ = run_git(vault_root, &["config", "--local", "--unset", "commit.gpgsign"]);
+        let _ = run_git(vault_root, &["config", "--local", "--unset", "gpg.format"]);
         return;
     }
     if clean.starts_with('-') {
@@ -674,7 +676,6 @@ pub fn git_commit_and_push(
         return Err("Commit message cannot be empty".to_string());
     }
 
-    // Apply explicit commit profile locally before committing so commits always match the selected user
     if let (Some(name), Some(email)) = (
         author_name.map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('-')),
         author_email.map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('-')),
@@ -712,7 +713,6 @@ pub fn git_commit_and_push(
         }
 
         if pull_before_push {
-            // Pull only if the remote branch already exists
             let remote_has_branch = run_git(
                 vault_root,
                 &["ls-remote", "--heads", "origin", target_branch],
@@ -779,7 +779,6 @@ pub fn parse_gh_auth_status(output: &str) -> Vec<GitAccountInfo> {
             continue;
         }
 
-        // Top-level host header (no leading indentation, e.g., "github.com")
         if !line.starts_with(' ')
             && !line.starts_with('\t')
             && !trimmed.contains(' ')
@@ -877,7 +876,6 @@ pub fn discover_ssh_signing_keys() -> Vec<String> {
             }
         }
     }
-    // Sort signing keys (*signing*.pub) first, then alphabetically
     keys.sort_by(|a, b| {
         let a_sign = a.to_lowercase().contains("signing");
         let b_sign = b.to_lowercase().contains("signing");
@@ -900,7 +898,6 @@ pub fn match_signing_key_for_user(keys: &[String], username: Option<&str>) -> Op
             .to_lowercase()
     };
 
-    // 1. Exact username match on a *_signing.pub key
     if let Some(k) = keys.iter().find(|k| {
         let f = file_stem(k);
         f.contains("signing") && f.contains(&user_lower)
@@ -908,7 +905,6 @@ pub fn match_signing_key_for_user(keys: &[String], username: Option<&str>) -> Op
         return Some(k.clone());
     }
 
-    // 2. Partial token match on a *_signing.pub key (e.g. "JoaoIdez" -> "idez")
     if let Some(k) = keys.iter().find(|k| {
         let f = file_stem(k);
         if !f.contains("signing") {
@@ -926,7 +922,6 @@ pub fn match_signing_key_for_user(keys: &[String], username: Option<&str>) -> Op
         return Some(k.clone());
     }
 
-    // 3. Exact username match on any .pub key
     keys.iter()
         .find(|k| file_stem(k).contains(&user_lower))
         .cloned()
@@ -972,7 +967,6 @@ fn fetch_gh_author_identity(gh_bin: &Path, fallback_login: Option<&str>) -> (Opt
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    // If public email is hidden, try primary email via gh api user/emails
     if email.is_none() {
         #[derive(Deserialize)]
         struct GhEmail {
@@ -997,7 +991,6 @@ fn fetch_gh_author_identity(gh_bin: &Path, fallback_login: Option<&str>) -> (Opt
         }
     }
 
-    // Fallback to official GitHub noreply email so GitHub always attributes commits to the exact account
     if email.is_none() {
         if let Some(ref l) = login {
             email = Some(match user.id {
@@ -1060,7 +1053,6 @@ fn fetch_gh_repos(gh_bin: &Path, prefer_ssh: bool) -> Vec<RemoteRepoItem> {
 pub fn detect_git_auth() -> Vec<GitProviderAuth> {
     let mut results = Vec::new();
 
-    // 1. GitHub CLI (gh)
     let gh_bin = find_cli_binary("gh");
     let gh_installed = Command::new(&gh_bin)
         .arg("--version")
@@ -1135,7 +1127,6 @@ pub fn detect_git_auth() -> Vec<GitProviderAuth> {
         });
     }
 
-    // 2. GitLab CLI (glab)
     let glab_bin = find_cli_binary("glab");
     let glab_installed = Command::new(&glab_bin)
         .arg("--version")
@@ -1249,7 +1240,6 @@ pub fn git_switch_account(
                 return Err(if !stderr.is_empty() { stderr } else { stdout });
             }
 
-            // Keep git's credential helper in sync with the switched gh account
             let _ = Command::new(&gh_bin)
                 .args(["auth", "setup-git"])
                 .env("PATH", extended_path_env())
@@ -1283,7 +1273,7 @@ pub fn git_start_browser_auth(provider: &str, suggested_repo_name: Option<&str>)
                     "{} auth login --web --git-protocol https",
                     shell_single_quote(&gh_bin.to_string_lossy())
                 );
-                Command::new("osascript")
+                let mut child = Command::new("osascript")
                     .args([
                         "-e",
                         "on run argv",
@@ -1302,6 +1292,9 @@ pub fn git_start_browser_auth(provider: &str, suggested_repo_name: Option<&str>)
                     ])
                     .spawn()
                     .map_err(|e| format!("Failed to start GitHub browser auth: {}", e))?;
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
                 return Ok("Opened GitHub browser sign-in flow".to_string());
             }
 
@@ -1324,7 +1317,7 @@ pub fn git_start_browser_auth(provider: &str, suggested_repo_name: Option<&str>)
             #[cfg(target_os = "macos")]
             if has_glab {
                 let cmd = format!("{} auth login", shell_single_quote(&glab_bin.to_string_lossy()));
-                Command::new("osascript")
+                let mut child = Command::new("osascript")
                     .args([
                         "-e",
                         "on run argv",
@@ -1343,6 +1336,9 @@ pub fn git_start_browser_auth(provider: &str, suggested_repo_name: Option<&str>)
                     ])
                     .spawn()
                     .map_err(|e| format!("Failed to start GitLab browser auth: {}", e))?;
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
                 return Ok("Opened GitLab browser sign-in flow".to_string());
             }
 
@@ -1390,7 +1386,6 @@ pub fn git_create_and_connect_repo(
         .unwrap_or("main");
     let branch_name = validate_branch_name(raw_branch)?;
 
-    // 1. Ensure Git repo + .gitignore + at least one commit
     if !vault_root.join(".git").exists() {
         git_init_repo(vault_root, Some(branch_name))?;
     } else {
@@ -1406,15 +1401,14 @@ pub fn git_create_and_connect_repo(
         }
     }
 
-    // Remove stale origin if present so --remote=origin succeeds cleanly
+    let prev_origin = run_git(vault_root, &["remote", "get-url", "origin"]).ok();
     let _ = run_git(vault_root, &["remote", "remove", "origin"]);
 
     let visibility_flag = if is_private { "--private" } else { "--public" };
 
-    match provider {
+    let result = match provider {
         "github" => {
             let gh_bin = find_cli_binary("gh");
-            // Ensure git uses gh's keyring credentials for HTTPS push
             let _ = Command::new(&gh_bin)
                 .args(["auth", "setup-git"])
                 .env("PATH", extended_path_env())
@@ -1433,14 +1427,17 @@ pub fn git_create_and_connect_repo(
                 ])
                 .env("PATH", extended_path_env())
                 .output()
-                .map_err(|e| format!("Failed to run GitHub CLI (gh): {}", e))?;
+                .map_err(|e| format!("Failed to run GitHub CLI (gh): {}", e));
 
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                return Err(if !stderr.is_empty() { stderr } else { stdout });
+            match out {
+                Ok(o) if o.status.success() => Ok(get_git_status(vault_root)),
+                Ok(o) => {
+                    let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                    let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    Err(if !stderr.is_empty() { stderr } else { stdout })
+                }
+                Err(e) => Err(e),
             }
-            Ok(get_git_status(vault_root))
         }
         "gitlab" => {
             let glab_bin = find_cli_binary("glab");
@@ -1449,20 +1446,39 @@ pub fn git_create_and_connect_repo(
                 .args(["repo", "create", &clean_name, visibility_flag])
                 .env("PATH", extended_path_env())
                 .output()
-                .map_err(|e| format!("Failed to run GitLab CLI (glab): {}", e))?;
+                .map_err(|e| format!("Failed to run GitLab CLI (glab): {}", e));
 
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                return Err(if !stderr.is_empty() { stderr } else { stdout });
+            match out {
+                Ok(o) if o.status.success() => {
+                    if run_git(vault_root, &["remote", "get-url", "origin"]).is_ok() {
+                        match run_git(vault_root, &["push", "-u", "origin", branch_name]) {
+                            Ok(_) => Ok(get_git_status(vault_root)),
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        Ok(get_git_status(vault_root))
+                    }
+                }
+                Ok(o) => {
+                    let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                    let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    Err(if !stderr.is_empty() { stderr } else { stdout })
+                }
+                Err(e) => Err(e),
             }
-            if run_git(vault_root, &["remote", "get-url", "origin"]).is_ok() {
-                run_git(vault_root, &["push", "-u", "origin", branch_name])?;
-            }
-            Ok(get_git_status(vault_root))
         }
         _ => Err("Automatic repository creation requires GitHub (gh) or GitLab (glab) CLI".to_string()),
+    };
+
+    if result.is_err() {
+        if let Some(old_url) = prev_origin {
+            if run_git(vault_root, &["remote", "get-url", "origin"]).is_err() {
+                let _ = run_git(vault_root, &["remote", "add", "origin", &old_url]);
+            }
+        }
     }
+
+    result
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1485,7 +1501,7 @@ pub fn git_note_history(
     limit: usize,
 ) -> Result<Vec<NoteVersionEntry>, String> {
     let _ = crate::vault::safe_resolve(vault_root, rel_path)?;
-    let clean_rel = rel_path.trim().trim_start_matches('/');
+    let clean_rel = crate::vault::normalize_rel_path(rel_path);
     let lim = limit.clamp(1, 100).to_string();
     let out = run_git(
         vault_root,
@@ -1496,7 +1512,7 @@ pub fn git_note_history(
             "--follow",
             "--pretty=format:%H\t%h\t%s\t%cr\t%an",
             "--",
-            clean_rel,
+            &clean_rel,
         ],
     )?;
     let entries = out
@@ -1530,14 +1546,14 @@ pub fn git_note_diff(
     commit_hash: &str,
 ) -> Result<String, String> {
     let _ = crate::vault::safe_resolve(vault_root, rel_path)?;
-    let clean_rel = rel_path.trim().trim_start_matches('/');
+    let clean_rel = crate::vault::normalize_rel_path(rel_path);
     let clean_hash = commit_hash.trim();
     if !is_valid_commit_hash(clean_hash) {
         return Err("Invalid commit hash".to_string());
     }
     run_git(
         vault_root,
-        &["show", "--no-color", "--format=", clean_hash, "--", clean_rel],
+        &["show", "--no-color", "--format=", clean_hash, "--", &clean_rel],
     )
 }
 
@@ -1594,7 +1610,6 @@ mod tests {
         assert!(dir.join(".gitignore").exists());
         assert!(!status.changed_files.is_empty());
 
-        // Set local git user for test commit and disable signing so test is hermetic
         let _ = run_git(&dir, &["config", "user.email", "test@monomd.local"]);
         let _ = run_git(&dir, &["config", "user.name", "MonoMD Test"]);
         let _ = run_git(&dir, &["config", "commit.gpgsign", "false"]);
@@ -1610,7 +1625,6 @@ mod tests {
         assert_eq!(after.recent_commits[0].message, "Initial test commit");
         assert_eq!(after.ahead, 0);
 
-        // Once a remote is configured (without upstream pushed yet), local commits count as ahead
         let with_remote =
             git_configure_remote(&dir, "https://github.com/example/vault.git", Some("main"))
                 .unwrap();

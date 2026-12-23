@@ -232,11 +232,44 @@ export interface CloudSyncConfig {
 export interface GitSyncConfig {
   schedule: GitAutoSyncSchedule;
   intervalMinutes: number;
-  dailyTime: string; // "HH:MM"
-  weeklyDay: number; // 0 (Sun) .. 6 (Sat)
-  weeklyTime: string; // "HH:MM"
+  dailyTime: string;
+  weeklyDay: number;
+  weeklyTime: string;
   pullBeforePush: boolean;
   commitTemplate: string;
   defaultBranch: string;
   profile: GitSyncProfile | null;
+}
+
+export interface WritingDayActivity {
+  date: string;
+  notes_count: number;
+  words: number;
+}
+
+export interface VaultNoteContentItem {
+  path: string;
+  name: string;
+  content: string;
+}
+
+export type BookmarkItemKind = "note" | "heading" | "search" | "snippet";
+
+export interface BookmarkItem {
+  id: string;
+  kind: BookmarkItemKind;
+  title: string;
+  groupId: string;
+  path?: string;
+  heading?: string;
+  line?: number;
+  query?: string;
+  snippet?: string;
+  createdAt: number;
+}
+
+export interface BookmarkGroup {
+  id: string;
+  name: string;
+  collapsed?: boolean;
 }

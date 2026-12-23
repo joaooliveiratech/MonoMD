@@ -19,7 +19,6 @@ function initialLanguage(): Language {
     const v = localStorage.getItem(LANG_STORAGE_KEY);
     if (isLanguage(v)) return v;
   } catch {
-    /* ignore */
   }
   return DEFAULT_LANGUAGE;
 }
@@ -37,7 +36,6 @@ export function setLanguage(lang: Language): void {
   try {
     localStorage.setItem(LANG_STORAGE_KEY, lang);
   } catch {
-    /* ignore */
   }
   if (typeof document !== "undefined") document.documentElement.lang = lang === "pt" ? "pt-BR" : "en";
   listeners.forEach((l) => l());
@@ -48,19 +46,16 @@ function subscribe(cb: () => void): () => void {
   return () => listeners.delete(cb);
 }
 
-/** Subscribe a component to language changes; returns the current language. */
 export function useLanguage(): Language {
   return useSyncExternalStore(subscribe, getLanguage, getLanguage);
 }
 
-/** Translate `key`. `{name}` placeholders are replaced from `params`. Falls back to English, then to the key. */
 export function t(key: string, params?: Record<string, string | number>): string {
   const str = locales[current][key] ?? locales.en[key] ?? key;
   if (!params) return str;
   return str.replace(/\{(\w+)\}/g, (m, k) => (k in params ? String(params[k]) : m));
 }
 
-/** BCP-47 locale for Intl / toLocale*String. */
 export function dateLocale(): string {
   return current === "pt" ? "pt-BR" : "en-US";
 }

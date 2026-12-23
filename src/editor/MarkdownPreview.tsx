@@ -2,7 +2,13 @@ import { forwardRef, memo, useDeferredValue, useEffect, useImperativeHandle, use
 import { detectFenceOpen, isFenceClose, parseFrontmatterLines } from "./livePreview";
 import { CODE_LANGUAGES, formatCodeBlock, highlightCodeToHtml } from "./codeUtils";
 import { buildCleanPreviewClipboardData } from "./previewCopy";
-import { renderMermaidSvg } from "./mermaidRenderer";
+import { parseTableCellCheckbox } from "./tableEditor";
+import {
+  getCachedMermaidSvg,
+  getMermaidCacheVersion,
+  renderMermaidSvg,
+  subscribeMermaidCache,
+} from "./mermaidRenderer";
 import { INLINE_MATH_RE, renderMathBlock, renderMathInline } from "./mathRenderer";
 import { isImageTarget, parseImageEmbedMeta, resolveImageSrc } from "../lib/vaultAssets";
 import {
@@ -22,6 +28,7 @@ import { t, useLanguage } from "../i18n";
 
 export interface MarkdownPreviewHandle {
   scrollToLine: (line: number) => void;
+  getScrollRatio: () => number;
   setScrollRatio: (ratio: number) => void;
   foldAll: () => void;
   unfoldAll: () => void;
@@ -256,14 +263,31 @@ const PreviewMermaidBlock = memo(function PreviewMermaidBlock({
   line: number;
   onOpenMermaid?: (svg: string, title: string) => void;
 }) {
-  const [svg, setSvg] = useState<string | null>(null);
+  const [svg, setSvg] = useState<string | null>(() => getCachedMermaidSvg(code));
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [cacheVer, setCacheVer] = useState(() => getMermaidCacheVersion());
+  const copyTimerRef = useRef<number | null>(null);
   useLanguage();
+
+  useEffect(() => subscribeMermaidCache(() => setCacheVer(getMermaidCacheVersion())), []);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
     setError(null);
+    const cached = getCachedMermaidSvg(code);
+    if (cached) {
+      setSvg(cached);
+      return;
+    }
     void renderMermaidSvg(code).then((res) => {
       if (!active) return;
       if ("svg" in res) {
@@ -276,7 +300,7 @@ const PreviewMermaidBlock = memo(function PreviewMermaidBlock({
     return () => {
       active = false;
     };
-  }, [code]);
+  }, [code, cacheVer]);
 
   return (
     <div className="cm-md-mermaid-card" data-line={line}>
@@ -299,7 +323,13 @@ const PreviewMermaidBlock = memo(function PreviewMermaidBlock({
             onClick={() => {
               navigator.clipboard?.writeText(code);
               setCopied(true);
-              setTimeout(() => setCopied(false), 1200);
+              if (copyTimerRef.current !== null) {
+                window.clearTimeout(copyTimerRef.current);
+              }
+              copyTimerRef.current = window.setTimeout(() => {
+                copyTimerRef.current = null;
+                setCopied(false);
+              }, 1200);
             }}
           >
             {copied ? t("preview.copied") : t("preview.copy")}
@@ -413,7 +443,6 @@ function renderInline(raw: string, ctx: InlineRenderContext): string {
 
   text = escapeHtml(text);
 
-  // Obsidian image embeds: ![[cover.webp]] or ![[cover.webp|400]]
   text = text.replace(
     /!\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]/g,
     (full, target, pipe) => {
@@ -424,7 +453,6 @@ function renderInline(raw: string, ctx: InlineRenderContext): string {
     }
   );
 
-  // Standard Markdown images: ![alt](src) (remote or local vault path)
   text = text.replace(
     /!\[([^\]]*)\]\(([^)\n]+)\)/g,
     (_m, alt, src) => {
@@ -434,7 +462,6 @@ function renderInline(raw: string, ctx: InlineRenderContext): string {
     }
   );
 
-  // Wikilinks: [[Target]] or [[Target#Heading|Alias]]
   text = text.replace(/\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]/g, (_m, target, alias) => {
     const rawTarget = unescapeHtml(target).trim();
     const noteTarget = rawTarget.split("#")[0].trim();
@@ -444,7 +471,6 @@ function renderInline(raw: string, ctx: InlineRenderContext): string {
     return stash(`<span class="${cls}" data-wikilink="${escapeHtml(rawTarget)}">${label}</span>`);
   });
 
-  // Standard Markdown links: [label](https://... | http://... | mailto:...)
   text = text.replace(
     /\[([^\]\n]+)\]\(((?:https?:\/\/|mailto:)[^\s)]+)\)/gi,
     (_m, label, url) =>
@@ -453,7 +479,6 @@ function renderInline(raw: string, ctx: InlineRenderContext): string {
       )
   );
 
-  // Autolinks: <https://...> or <mailto:...>
   if (text.includes("&lt;")) {
     text = text.replace(
       /&lt;((?:https?:\/\/|mailto:)(?:(?!&(?:lt|gt|quot);)[^\s<>"'`])+)&gt;/gi,
@@ -464,7 +489,6 @@ function renderInline(raw: string, ctx: InlineRenderContext): string {
     );
   }
 
-  // Bare URLs: https://... or http://...
   if (text.includes("http://") || text.includes("https://")) {
     text = text.replace(
       /https?:\/\/(?:(?!&(?:lt|gt|quot);)[^\s<>"'`])+/gi,
@@ -481,7 +505,6 @@ function renderInline(raw: string, ctx: InlineRenderContext): string {
     );
   }
 
-  // Footnote references: [^id]
   text = text.replace(
     /\[\^([A-Za-z0-9_-]+)\]/g,
     (_m, id) =>
@@ -492,8 +515,8 @@ function renderInline(raw: string, ctx: InlineRenderContext): string {
   text = text.replace(/(?<!\w)___([^_\n]+)___(?!\w)/g, `<strong class="cm-md-bold"><em class="cm-md-italic">$1</em></strong>`);
   text = text.replace(/\*\*([^*\n]+)\*\*/g, `<strong class="cm-md-bold">$1</strong>`);
   text = text.replace(/(?<!\w)__([^_\n]+)__(?!\w)/g, `<strong class="cm-md-bold">$1</strong>`);
-  text = text.replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, `<em class="cm-md-italic">$1</em>`);
-  text = text.replace(/(?<!\w)_([^_\n]+)_(?!\w)/g, `<em class="cm-md-italic">$1</em>`);
+  text = text.replace(/(?<!\*)\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)/g, `<em class="cm-md-italic">$1</em>`);
+  text = text.replace(/(?<!\w)_(?!\s|_)([^_\n]+?)(?<!\s|_)_(?!\w)/g, `<em class="cm-md-italic">$1</em>`);
   text = text.replace(/~~([^~\n]+)~~/g, `<del class="cm-md-strike">$1</del>`);
   text = text.replace(/==([^=\n]+)==/g, `<mark class="cm-md-highlight">$1</mark>`);
 
@@ -507,22 +530,36 @@ function renderInline(raw: string, ctx: InlineRenderContext): string {
   return text;
 }
 
-function splitTableRow(line: string): string[] {
+export function splitPreviewTableRow(line: string): string[] {
   let trimmed = line.trim();
   if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
-  if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
-  return trimmed.split("|").map((c) => c.trim());
+  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) trimmed = trimmed.slice(0, -1);
+  const cells: string[] = [];
+  let cur = "";
+  for (let i = 0; i < trimmed.length; i++) {
+    if (trimmed[i] === "\\" && trimmed[i + 1] === "|") {
+      cur += "|";
+      i++;
+    } else if (trimmed[i] === "|") {
+      cells.push(cur.trim());
+      cur = "";
+    } else {
+      cur += trimmed[i];
+    }
+  }
+  cells.push(cur.trim());
+  return cells;
 }
 
 function isTableSep(line: string): boolean {
   const trimmed = line.trim();
   if (!trimmed.includes("|")) return false;
-  const cells = splitTableRow(trimmed);
+  const cells = splitPreviewTableRow(trimmed);
   return cells.length > 0 && cells.every((c) => /^:?-{3,}:?$/.test(c));
 }
 
 function parseAligns(line: string): string[] {
-  return splitTableRow(line).map((c) => {
+  return splitPreviewTableRow(line).map((c) => {
     const l = c.startsWith(":");
     const r = c.endsWith(":");
     if (l && r) return "center";
@@ -551,7 +588,6 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
   };
   let i = 0;
 
-  // 0. YAML Frontmatter at line 0
   if (lines.length >= 3 && lines[0].trim() === "---") {
     let closeIdx = -1;
     const maxScan = Math.min(lines.length, 120);
@@ -608,7 +644,6 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
       continue;
     }
 
-    // Fenced code block
     const fenceOpen = detectFenceOpen(line);
     if (fenceOpen) {
       const startLineNo = lineNo;
@@ -673,7 +708,6 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
       continue;
     }
 
-    // Block Math $$...$$ (single-line or multi-line)
     if (trimmed.startsWith("$$")) {
       const singleMath = /^\$\$(.+?)\$\$$/.exec(trimmed);
       if (singleMath && singleMath[1].trim()) {
@@ -705,7 +739,6 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
       }
     }
 
-    // Footnote definition: [^id]: text
     const fnDefMatch = /^\[\^([A-Za-z0-9_-]+)\]:\s*(.+)$/.exec(trimmed);
     if (fnDefMatch) {
       footnotes.push({ id: fnDefMatch[1], text: fnDefMatch[2].trim(), line: lineNo });
@@ -713,7 +746,6 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
       continue;
     }
 
-    // Standalone note/section transclusion ![[Note]] or ![[Note#Section]]
     const transMatch = /^!\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]$/.exec(trimmed);
     if (transMatch && !isImageTarget(transMatch[1])) {
       const rawTarget = transMatch[1].trim();
@@ -730,7 +762,6 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
       continue;
     }
 
-    // Horizontal rule
     if (/^(\s*[-*_]\s*){3,}$/.test(line)) {
       blocks.push({
         id: nextId("hr"),
@@ -741,7 +772,6 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
       continue;
     }
 
-    // Heading
     const hMatch = /^(#{1,6})\s+(.+?)\s*$/.exec(line);
     if (hMatch) {
       const lvl = hMatch[1].length;
@@ -755,14 +785,13 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
       continue;
     }
 
-    // Table
     if (trimmed.includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) {
-      const headers = splitTableRow(line);
+      const headers = splitPreviewTableRow(line);
       const aligns = parseAligns(lines[i + 1]);
       i += 2;
       const bodyRows: string[][] = [];
       while (i < lines.length && lines[i].trim().includes("|") && lines[i].trim() !== "") {
-        bodyRows.push(splitTableRow(lines[i]));
+        bodyRows.push(splitPreviewTableRow(lines[i]));
         i++;
       }
       const ths = headers
@@ -774,10 +803,14 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
       const trs = bodyRows
         .map((row) => {
           const tds = headers
-            .map(
-              (_h, idx) =>
-                `<td style="text-align:${aligns[idx] || "left"}">${renderInline(row[idx] || "", ctx)}</td>`
-            )
+            .map((_h, idx) => {
+              const rawCell = row[idx] || "";
+              const cb = parseTableCellCheckbox(rawCell);
+              const inner = cb
+                ? `<div class="cm-md-table-check-cell${cb.checked ? " is-checked" : ""}${cb.label ? "" : " is-solo"}"><input type="checkbox" class="cm-md-checkbox cm-md-table-checkbox" disabled ${cb.checked ? "checked" : ""} />${cb.label ? `<span class="cm-md-table-check-label">${renderInline(cb.label, ctx)}</span>` : ""}</div>`
+                : renderInline(rawCell, ctx);
+              return `<td style="text-align:${aligns[idx] || "left"}">${inner}</td>`;
+            })
             .join("");
           return `<tr>${tds}</tr>`;
         })
@@ -790,7 +823,6 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
       continue;
     }
 
-    // Callout or Blockquote
     if (trimmed.startsWith(">")) {
       const calloutMatch =
         /^>\s*\[!(NOTE|TIP|WARNING|IMPORTANT|INFO|CAUTION)\]\s*(.*)$/i.exec(trimmed);
@@ -843,22 +875,26 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
       continue;
     }
 
-    // Task list / Unordered list
     if (/^\s*[-*+]\s+/.test(line)) {
       const items: string[] = [];
       while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+        const rawIndent = /^(\s*)/.exec(lines[i])?.[1] || "";
+        const spaces = rawIndent.replace(/\t/g, "  ").length;
+        const depth = Math.min(6, Math.floor(spaces / 2));
         const taskM = /^\s*[-*+]\s+\[([ xX])\]\s*(.*)$/.exec(lines[i]);
         if (taskM) {
           const checked = taskM[1].toLowerCase() === "x";
           const taskLineNo = i + 1;
+          const indentAttr = depth > 0 ? ` style="padding-left:${depth * 18}px"` : "";
           items.push(
-            `<li class="preview-task-item ${checked ? "done" : ""}">` +
+            `<li class="preview-task-item ${checked ? "done" : ""}"${indentAttr}>` +
               `<input type="checkbox" data-task-line="${taskLineNo}" ${checked ? "checked" : ""} class="cm-md-checkbox" />` +
               `<span>${renderInline(taskM[2], ctx)}</span></li>`
           );
         } else {
           const contentText = lines[i].replace(/^\s*[-*+]\s+/, "");
-          items.push(`<li>${renderInline(contentText, ctx)}</li>`);
+          const indentAttr = depth > 0 ? ` style="margin-left:${depth * 18}px"` : "";
+          items.push(`<li${indentAttr}>${renderInline(contentText, ctx)}</li>`);
         }
         i++;
       }
@@ -870,12 +906,15 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
       continue;
     }
 
-    // Ordered list
     if (/^\s*\d+\.\s+/.test(line)) {
       const items: string[] = [];
       while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        const rawIndent = /^(\s*)/.exec(lines[i])?.[1] || "";
+        const spaces = rawIndent.replace(/\t/g, "  ").length;
+        const depth = Math.min(6, Math.floor(spaces / 2));
+        const indentAttr = depth > 0 ? ` style="margin-left:${depth * 18}px"` : "";
         const contentText = lines[i].replace(/^\s*\d+\.\s+/, "");
-        items.push(`<li>${renderInline(contentText, ctx)}</li>`);
+        items.push(`<li${indentAttr}>${renderInline(contentText, ctx)}</li>`);
         i++;
       }
       blocks.push({
@@ -886,7 +925,6 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
       continue;
     }
 
-    // Paragraph
     const paraLines: string[] = [];
     while (
       i < lines.length &&
@@ -894,6 +932,11 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
       !/^(#{1,6}\s|>|\s*[-*+]\s|\s*\d+\.\s|(\s*[-*_]\s*){3,}$)/.test(lines[i]) &&
       !detectFenceOpen(lines[i])
     ) {
+      const nextTrim = lines[i].trim();
+      if (nextTrim.startsWith("$$")) break;
+      if (/^\[\^[A-Za-z0-9_-]+\]:\s+/.test(nextTrim)) break;
+      const nextTrans = /^!\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]$/.exec(nextTrim);
+      if (nextTrans && !isImageTarget(nextTrans[1])) break;
       if (lines[i].includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) {
         break;
       }
@@ -950,7 +993,17 @@ export const MarkdownPreview = memo(forwardRef<MarkdownPreviewHandle, MarkdownPr
   ) {
     const lang = useLanguage();
     const containerRef = useRef<HTMLDivElement | null>(null);
+    const programmaticScrollRef = useRef(false);
+    const programmaticScrollTimerRef = useRef<number | null>(null);
     const collapsedHeadings = useMemo(() => new Set<number>(foldedLines), [foldedLines]);
+
+    useEffect(() => {
+      return () => {
+        if (programmaticScrollTimerRef.current !== null) {
+          window.clearTimeout(programmaticScrollTimerRef.current);
+        }
+      };
+    }, []);
 
     useEffect(() => {
       if (autoFocus) {
@@ -975,7 +1028,6 @@ export const MarkdownPreview = memo(forwardRef<MarkdownPreviewHandle, MarkdownPr
 
     useImperativeHandle(ref, () => ({
       scrollToLine(line: number) {
-        // Compute only the ancestor headings that actually enclose `line`
         const enclosing = new Set<number>();
         const stack: { line: number; level: number }[] = [];
         for (let i = 0; i < blocks.length; i++) {
@@ -999,7 +1051,6 @@ export const MarkdownPreview = memo(forwardRef<MarkdownPreviewHandle, MarkdownPr
           if (!container) return;
           let target = container.querySelector(`[data-line="${line}"]`);
           if (!target) {
-            // Fall back to the nearest preceding block that covers this line
             const all = container.querySelectorAll<HTMLElement>("[data-line]");
             let bestLine = -1;
             for (const el of all) {
@@ -1015,11 +1066,25 @@ export const MarkdownPreview = memo(forwardRef<MarkdownPreviewHandle, MarkdownPr
           }
         }, 20);
       },
+      getScrollRatio() {
+        const el = containerRef.current;
+        if (!el) return 0;
+        const maxScroll = el.scrollHeight - el.clientHeight;
+        return maxScroll > 0 ? Math.max(0, Math.min(1, el.scrollTop / maxScroll)) : 0;
+      },
       setScrollRatio(ratio: number) {
         const el = containerRef.current;
         if (!el) return;
         const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+        programmaticScrollRef.current = true;
         el.scrollTop = Math.max(0, Math.min(1, ratio)) * maxScroll;
+        if (programmaticScrollTimerRef.current !== null) {
+          window.clearTimeout(programmaticScrollTimerRef.current);
+        }
+        programmaticScrollTimerRef.current = window.setTimeout(() => {
+          programmaticScrollRef.current = false;
+          programmaticScrollTimerRef.current = null;
+        }, 80);
       },
       foldAll() {
         const all: number[] = [];
@@ -1037,7 +1102,7 @@ export const MarkdownPreview = memo(forwardRef<MarkdownPreviewHandle, MarkdownPr
       unfoldAll() {
         onFoldedLinesChange([]);
       },
-    }));
+    }), [blocks, foldedLines, onFoldedLinesChange]);
 
     const toggleHeading = (line: number) => {
       const next = new Set(foldedLines);
@@ -1173,6 +1238,17 @@ export const MarkdownPreview = memo(forwardRef<MarkdownPreviewHandle, MarkdownPr
         return;
       }
 
+      const fnAnchor = target.closest('a[href^="#fn-"]') as HTMLAnchorElement | null;
+      if (fnAnchor && containerRef.current) {
+        const targetId = fnAnchor.getAttribute("href")?.slice(1);
+        if (targetId) {
+          e.preventDefault();
+          const fnEl = containerRef.current.querySelector(`[id="${CSS.escape(targetId)}"]`);
+          fnEl?.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+        return;
+      }
+
       const linkEl = target.closest("[data-external-url]") as HTMLElement | null;
       if (linkEl) {
         const url = linkEl.getAttribute("data-external-url");
@@ -1183,7 +1259,6 @@ export const MarkdownPreview = memo(forwardRef<MarkdownPreviewHandle, MarkdownPr
       }
     };
 
-    // Determine visibility of each block based on collapsed headings
     let hiddenUnderLevel: number | null = null;
     const rendered: React.ReactNode[] = [];
 
@@ -1400,7 +1475,7 @@ export const MarkdownPreview = memo(forwardRef<MarkdownPreviewHandle, MarkdownPr
         onMouseOver={handleMouseOver}
         onMouseOut={handleMouseOut}
         onScroll={(e) => {
-          if (!onScrollRatioChange) return;
+          if (programmaticScrollRef.current || !onScrollRatioChange) return;
           const el = e.currentTarget;
           const maxScroll = el.scrollHeight - el.clientHeight;
           onScrollRatioChange(maxScroll > 0 ? el.scrollTop / maxScroll : 0);

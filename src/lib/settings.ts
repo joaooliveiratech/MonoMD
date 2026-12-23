@@ -1,4 +1,6 @@
 import type {
+  BookmarkGroup,
+  BookmarkItem,
   CloudSyncConfig,
   EditorFontFamily,
   EditorMode,
@@ -9,7 +11,7 @@ import type {
 import { DEFAULT_LANGUAGE, isLanguage, t } from "../i18n";
 import type { Language } from "../i18n";
 
-export type PanelModuleId = "files" | "tags" | "backlinks" | "outline" | "graph";
+export type PanelModuleId = "files" | "tags" | "bookmarks" | "backlinks" | "outline" | "graph";
 export type DockSide = "left" | "right";
 export type DockLayoutMode = "tabs" | "stacked";
 
@@ -55,7 +57,12 @@ export type ShortcutActionId =
   | "openNoteHistory"
   | "openSettings"
   | "shortcutsHelp"
-  | "gitCommit";
+  | "gitCommit"
+  | "quickCapture"
+  | "newCanvas"
+  | "openFlashcards"
+  | "extractSelection"
+  | "openWritingStats";
 
 export interface ThemePreset {
   id: ThemeMode;
@@ -181,6 +188,10 @@ export const MODULE_META: Record<PanelModuleId, { label: string; description: st
     get label() { return t("lib.module.tags.label"); },
     get description() { return t("lib.module.tags.description"); },
   },
+  bookmarks: {
+    get label() { return t("lib.module.bookmarks.label"); },
+    get description() { return t("lib.module.bookmarks.description"); },
+  },
   backlinks: {
     get label() { return t("lib.module.backlinks.label"); },
     get description() { return t("lib.module.backlinks.description"); },
@@ -228,6 +239,11 @@ export const SHORTCUT_LABELS: Record<ShortcutActionId, string> = {
   get openSettings() { return t("lib.shortcut.openSettings"); },
   get shortcutsHelp() { return t("lib.shortcut.shortcutsHelp"); },
   get gitCommit() { return t("lib.shortcut.gitCommit"); },
+  get quickCapture() { return t("lib.shortcut.quickCapture"); },
+  get newCanvas() { return t("lib.shortcut.newCanvas"); },
+  get openFlashcards() { return t("lib.shortcut.openFlashcards"); },
+  get extractSelection() { return t("lib.shortcut.extractSelection"); },
+  get openWritingStats() { return t("lib.shortcut.openWritingStats"); },
 };
 
 export const DEFAULT_SHORTCUTS: Record<ShortcutActionId, string> = {
@@ -263,6 +279,11 @@ export const DEFAULT_SHORTCUTS: Record<ShortcutActionId, string> = {
   openSettings: "Mod+,",
   shortcutsHelp: "Mod+/",
   gitCommit: "Mod+Shift+G",
+  quickCapture: "Mod+Shift+Space",
+  newCanvas: "Mod+Alt+N",
+  openFlashcards: "Mod+Shift+L",
+  extractSelection: "Mod+Shift+X",
+  openWritingStats: "Mod+Alt+S",
 };
 
 export type EditorShortcutId =
@@ -469,6 +490,14 @@ export interface AppSettings {
   language: Language;
   cloudSync: CloudSyncConfig;
   gitSync: GitSyncConfig;
+  quickCaptureEnabled: boolean;
+  quickCaptureShortcut: string;
+  quickCaptureTarget: "daily" | "inbox";
+  quickCaptureInboxPath: string;
+  quickCaptureTimestamp: boolean;
+  dailyWordGoal: number;
+  noteWordGoal: number;
+  showWordGoalInStatusBar: boolean;
 }
 
 export const DEFAULT_CLOUD_SYNC: CloudSyncConfig = {
@@ -515,7 +544,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     visible: true,
     mode: "tabs",
     width: 244,
-    modules: ["files", "tags"],
+    modules: ["files", "tags", "bookmarks"],
     activeTab: "files",
     collapsed: [],
     sectionWeights: {},
@@ -532,6 +561,14 @@ export const DEFAULT_SETTINGS: AppSettings = {
   language: DEFAULT_LANGUAGE,
   cloudSync: { ...DEFAULT_CLOUD_SYNC },
   gitSync: { ...DEFAULT_GIT_SYNC },
+  quickCaptureEnabled: true,
+  quickCaptureShortcut: "Cmd+Shift+Space",
+  quickCaptureTarget: "daily",
+  quickCaptureInboxPath: "Inbox.md",
+  quickCaptureTimestamp: true,
+  dailyWordGoal: 500,
+  noteWordGoal: 0,
+  showWordGoalInStatusBar: true,
 };
 
 const STORAGE_KEY = "monomd-settings-v1";
@@ -605,7 +642,6 @@ export function saveSettings(settings: AppSettings): void {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
   } catch {
-    // ignore storage quota errors
   }
 }
 
@@ -613,6 +649,8 @@ export interface VaultWorkspaceState {
   openTabs: string[];
   pinnedTabs?: string[];
   bookmarks?: string[];
+  bookmarkGroups?: BookmarkGroup[];
+  bookmarkItems?: BookmarkItem[];
   recentNotes?: string[];
   activePath: string | null;
   expandedDirs: string[];
@@ -781,13 +819,9 @@ export function saveWorkspaceState(vaultPath: string, state: VaultWorkspaceState
   try {
     localStorage.setItem(WORKSPACE_STORAGE_PREFIX + vaultPath, JSON.stringify(state));
   } catch {
-    // ignore storage quota errors
   }
 }
 
-/**
- * Formats a canonical shortcut string like "Mod+Shift+E" into macOS glyphs "⌘⇧E".
- */
 export function formatShortcut(combo: string): string {
   if (!combo) return "";
   return combo
@@ -819,10 +853,6 @@ export function formatShortcut(combo: string): string {
     .join("");
 }
 
-/**
- * Converts our canonical shortcut format ("Mod+Alt+ArrowDown", "Mod+D")
- * into CodeMirror 6 keybinding format ("Mod-Alt-ArrowDown", "Mod-d").
- */
 export function toCodeMirrorKey(combo: string): string {
   const parts = combo.split("+");
   const key = parts[parts.length - 1];
@@ -866,10 +896,6 @@ function normalizeEventKey(e: KeyboardEvent): string {
   return key;
 }
 
-/**
- * Converts a KeyboardEvent into a canonical shortcut string (e.g. "Mod+Shift+F"),
- * or null if only modifier keys were pressed.
- */
 export function eventToShortcut(e: KeyboardEvent): string | null {
   const key = e.key;
   if (["Meta", "Control", "Shift", "Alt"].includes(key)) return null;
@@ -883,9 +909,6 @@ export function eventToShortcut(e: KeyboardEvent): string | null {
   return parts.join("+");
 }
 
-/**
- * Checks whether a KeyboardEvent matches a canonical shortcut string like "Mod+Shift+B".
- */
 export function matchesShortcut(e: KeyboardEvent, combo: string): boolean {
   if (!combo) return false;
   const parts = combo.split("+");

@@ -4,9 +4,6 @@ export function isImageTarget(target: string): boolean {
   return IMAGE_EXT_RE.test(target.trim());
 }
 
-/**
- * Encodes a vault-relative path for the custom Tauri `vault-asset://localhost/...` protocol.
- */
 export function buildVaultAssetUrl(relPath: string): string {
   const clean = relPath.replace(/^\/+/, "");
   const encoded = clean
@@ -16,10 +13,6 @@ export function buildVaultAssetUrl(relPath: string): string {
   return `vault-asset://localhost/${encoded}`;
 }
 
-/**
- * Resolves a Markdown image reference (remote URL, Obsidian filename, or relative path)
- * to a renderable `src` URL using the vault's indexed `assets` map.
- */
 export function resolveImageSrc(
   rawTarget: string,
   assets: Record<string, string>,
@@ -41,18 +34,15 @@ export function resolveImageSrc(
   try {
     decoded = decodeURIComponent(trimmed);
   } catch {
-    // keep raw if malformed percent encoding
   }
 
   const normalized = decoded.replace(/^\.\//, "").replace(/^\/+/, "");
   const lower = normalized.toLowerCase();
 
-  // 1. Direct match by relative path or filename in vault assets index
   if (assets[lower]) {
     return buildVaultAssetUrl(assets[lower]);
   }
 
-  // 2. Relative to current note's folder (e.g. `./img.png` or `../assets/img.png`)
   if (currentNotePath) {
     const dirParts = currentNotePath.split("/").slice(0, -1);
     const relParts = decoded.split("/");
@@ -71,7 +61,6 @@ export function resolveImageSrc(
     }
   }
 
-  // 3. Fallback by bare basename
   const basename = lower.split("/").pop() || lower;
   if (assets[basename]) {
     return buildVaultAssetUrl(assets[basename]);
@@ -80,9 +69,6 @@ export function resolveImageSrc(
   return null;
 }
 
-/**
- * Parses Obsidian image embed options such as `![[cover.webp|400]]` or `![[cover.webp|Alt text|500]]`.
- */
 export function parseImageEmbedMeta(
   rawTarget: string,
   rawPipe?: string

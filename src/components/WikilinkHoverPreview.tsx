@@ -51,7 +51,6 @@ export function WikilinkHoverPreview({
   const [content, setContent] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
-  // Close popover on Escape
   useEffect(() => {
     if (!hover) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -120,7 +119,6 @@ export function WikilinkHoverPreview({
     const sliced = parsed?.headingTarget
       ? extractMarkdownSection(content, parsed.headingTarget) ?? stripFrontmatter(content)
       : stripFrontmatter(content);
-    // Cap preview to first ~80 lines so huge notes stay snappy
     const capped = sliced.split(/\r?\n/).slice(0, 80).join("\n");
     return renderTranscludedMarkdownToHtml(
       capped,

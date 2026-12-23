@@ -1,12 +1,10 @@
 export const en: Record<string, string> = {
-  // Settings Navigation
   "settings.sec.sync": "Cloud & Git",
   "settings.nav.cloud": "Cloud & Vault",
   "settings.nav.git": "Git Sync",
   "settings.h.cloud": "Cloud Storage & Vault",
   "settings.h.git": "Git Sync (GitHub, GitLab & more)",
 
-  // Cloud Settings
   "cloud.activeVault": "Active Vault",
   "cloud.localFolder": "Local folder",
   "cloud.syncedWith": "Synced via {provider}",
@@ -47,7 +45,6 @@ export const en: Record<string, string> = {
   "cloud.msg.migrated": "Vault copied to cloud and opened: {path}",
   "cloud.msg.error": "Cloud action failed: {error}",
 
-  // Git Settings
   "git.notInstalled": "Git was not found on your system PATH. Install Git (or Xcode Command Line Tools) to enable repository sync.",
   "git.notRepo.title": "This Vault is not a Git repository yet",
   "git.notRepo.sub": "Initialize Git in this Vault to version your notes and push to GitHub, GitLab, Bitbucket, Codeberg or any Git remote.",
@@ -148,7 +145,6 @@ export const en: Record<string, string> = {
   "git.history.action.auto": "Auto-sync",
   "git.history.action.create": "Create",
 
-  // Git Commit Modal
   "gitModal.title": "Git Commit & Push",
   "gitModal.branch": "Branch: {branch}",
   "gitModal.noRemote": "No remote configured — will commit locally only. Configure a remote in Settings → Git Sync.",
@@ -165,7 +161,6 @@ export const en: Record<string, string> = {
   "gitModal.configure": "Settings…",
   "gitModal.working": "Syncing…",
 
-  // Statusbar & Commands
   "app.cmd.cloudSettings": "Cloud Vaults & Sync Settings…",
   "app.cmd.gitCommit": "Git: Commit & Push…",
   "app.cmd.gitPull": "Git: Pull Remote Changes",
@@ -182,14 +177,12 @@ export const en: Record<string, string> = {
 };
 
 export const pt: Record<string, string> = {
-  // Settings Navigation
   "settings.sec.sync": "Nuvem & Git",
   "settings.nav.cloud": "Nuvem & Vault",
   "settings.nav.git": "Git Sync",
   "settings.h.cloud": "Armazenamento em Nuvem & Vault",
   "settings.h.git": "Sincronização Git (GitHub, GitLab e outros)",
 
-  // Cloud Settings
   "cloud.activeVault": "Vault Ativo",
   "cloud.localFolder": "Pasta local",
   "cloud.syncedWith": "Sincronizado via {provider}",
@@ -230,7 +223,6 @@ export const pt: Record<string, string> = {
   "cloud.msg.migrated": "Vault copiado para a nuvem e aberto: {path}",
   "cloud.msg.error": "Falha na ação de nuvem: {error}",
 
-  // Git Settings
   "git.notInstalled": "Git não encontrado no PATH do sistema. Instale o Git (ou Xcode Command Line Tools) para ativar a sincronização.",
   "git.notRepo.title": "Este Vault ainda não é um repositório Git",
   "git.notRepo.sub": "Inicialize o Git neste Vault para versionar suas notas e enviar para GitHub, GitLab, Bitbucket, Codeberg ou outro servidor Git.",
@@ -331,7 +323,6 @@ export const pt: Record<string, string> = {
   "git.history.action.auto": "Auto-sync",
   "git.history.action.create": "Criar",
 
-  // Git Commit Modal
   "gitModal.title": "Git Commit & Push",
   "gitModal.branch": "Branch: {branch}",
   "gitModal.noRemote": "Nenhum remoto configurado — o commit será apenas local. Configure um remoto em Configurações → Git Sync.",
@@ -348,7 +339,6 @@ export const pt: Record<string, string> = {
   "gitModal.configure": "Configurar…",
   "gitModal.working": "Sincronizando…",
 
-  // Statusbar & Commands
   "app.cmd.cloudSettings": "Vaults na Nuvem e Sincronização…",
   "app.cmd.gitCommit": "Git: Fazer Commit e Enviar…",
   "app.cmd.gitPull": "Git: Baixar Alterações do Remoto (Pull)",

@@ -35,7 +35,14 @@ All workspace and editor shortcuts in MonoMD can be customized under **Settings 
 | Navigation History Back / Forward | `⌘[` / `⌘]` |
 | Toggle Editor Full Width | `⌘⌥W` |
 | Open Vault Tasks Aggregator | `⌘⇧A` |
-| Open Note Version History (Git) | `⌘⌥G` |
+| Open Note Version History (Git Side-by-Side Diff) | `⌘⌥G` |
+| Global Quick Capture Floating Window | `⌘⇧Space` |
+| New Local Canvas Board (`.canvas`) | `⌘⌥N` |
+| Open Flashcards Review (SM-2) | `⌘⇧L` |
+| Extract Selection to New Note (`[[Note]]`) | `⌘⇧X` |
+| Writing Statistics & Daily Goals (90-Day Heatmap) | `⌘⌥S` |
+| Table Cell Next / Previous (inside Markdown table) | `Tab` / `⇧Tab` |
+| Table Insert Row Below / Above / Col Right / Left | `⌥⇧↓` / `⌥⇧↑` / `⌥⇧→` / `⌥⇧←` |
 | Git: Commit & Push | `⌘⇧G` |
 | Open Vault… | `⌘O` |
 | Keyboard Shortcuts Reference | `⌘/` |

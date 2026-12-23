@@ -1,6 +1,15 @@
-import { useEffect, useState } from "react";
-import { GitCommitHorizontal, History, RotateCcw, X } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import {
+  Columns2,
+  Copy,
+  FileDiff,
+  GitCommitHorizontal,
+  History,
+  RotateCcw,
+  X,
+} from "lucide-react";
 import { gitNoteContentAt, gitNoteDiff, gitNoteHistory } from "../lib/vaultApi";
+import { applyHunkRestore, computeSideBySideDiff, type DiffHunk } from "../lib/diff";
 import type { NoteVersionEntry } from "../types";
 import { t, useLanguage } from "../i18n";
 
@@ -8,7 +17,9 @@ interface NoteHistoryModalProps {
   open: boolean;
   vaultPath: string;
   notePath: string;
+  currentContent: string;
   onRestoreContent: (content: string, shortHash: string) => void;
+  onCopySnippet?: (text: string) => void;
   onClose: () => void;
 }
 
@@ -16,7 +27,9 @@ export function NoteHistoryModal({
   open,
   vaultPath,
   notePath,
+  currentContent,
   onRestoreContent,
+  onCopySnippet,
   onClose,
 }: NoteHistoryModalProps) {
   useLanguage();
@@ -24,6 +37,8 @@ export function NoteHistoryModal({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [selectedHash, setSelectedHash] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<"side-by-side" | "unified">("side-by-side");
+  const [oldContent, setOldContent] = useState<string>("");
   const [diffText, setDiffText] = useState<string>("");
   const [diffLoading, setDiffLoading] = useState(false);
   const [confirmingRestore, setConfirmingRestore] = useState(false);
@@ -56,21 +71,27 @@ export function NoteHistoryModal({
   useEffect(() => {
     if (!open || !vaultPath || !notePath || !selectedHash) {
       setDiffText("");
+      setOldContent("");
       return;
     }
     let active = true;
     setDiffLoading(true);
     setConfirmingRestore(false);
-    gitNoteDiff(vaultPath, notePath, selectedHash)
-      .then((txt) => {
+    Promise.all([
+      gitNoteContentAt(vaultPath, notePath, selectedHash),
+      gitNoteDiff(vaultPath, notePath, selectedHash),
+    ])
+      .then(([histContent, patch]) => {
         if (active) {
-          setDiffText(txt);
+          setOldContent(histContent);
+          setDiffText(patch);
           setDiffLoading(false);
         }
       })
       .catch((err) => {
         if (active) {
           setDiffText(String(err));
+          setOldContent("");
           setDiffLoading(false);
         }
       });
@@ -78,6 +99,11 @@ export function NoteHistoryModal({
       active = false;
     };
   }, [open, vaultPath, notePath, selectedHash]);
+
+  const sideBySide = useMemo(
+    () => computeSideBySideDiff(oldContent, currentContent),
+    [oldContent, currentContent]
+  );
 
   if (!open) return null;
 
@@ -87,7 +113,7 @@ export function NoteHistoryModal({
   const handleConfirmRestore = async () => {
     if (!selectedEntry) return;
     try {
-      const restored = await gitNoteContentAt(vaultPath, notePath, selectedEntry.full_hash);
+      const restored = oldContent || (await gitNoteContentAt(vaultPath, notePath, selectedEntry.full_hash));
       onRestoreContent(restored, selectedEntry.short_hash);
       onClose();
     } catch (err) {
@@ -95,10 +121,27 @@ export function NoteHistoryModal({
     }
   };
 
+  const handleRestoreHunk = (hunk: DiffHunk) => {
+    if (!selectedEntry) return;
+    const next = applyHunkRestore(currentContent, hunk);
+    onRestoreContent(next, `${selectedEntry.short_hash} (hunk)`);
+  };
+
+  const handleCopyHunk = (hunk: DiffHunk) => {
+    const snippet = hunk.oldLines.join("\n");
+    if (onCopySnippet) {
+      onCopySnippet(snippet);
+    } else if (navigator.clipboard) {
+      void navigator.clipboard.writeText(snippet);
+    }
+  };
+
+  const seenHunks = new Set<number>();
+
   return (
     <div className="modal-backdrop" onMouseDown={onClose}>
       <div
-        className="modal-card dataview-modal history-modal"
+        className="modal-card dataview-modal history-modal history-modal-wide"
         role="dialog"
         aria-modal="true"
         aria-label={t("history.modalTitle", { name: noteName })}
@@ -121,6 +164,24 @@ export function NoteHistoryModal({
             )}
           </div>
           <div className="dataview-modal-actions">
+            <div className="history-mode-toggle">
+              <button
+                type="button"
+                className={`qc-pill ${viewMode === "side-by-side" ? "active" : ""}`}
+                onClick={() => setViewMode("side-by-side")}
+              >
+                <Columns2 size={12} />
+                <span>{t("history.sideBySide")}</span>
+              </button>
+              <button
+                type="button"
+                className={`qc-pill ${viewMode === "unified" ? "active" : ""}`}
+                onClick={() => setViewMode("unified")}
+              >
+                <FileDiff size={12} />
+                <span>{t("history.unified")}</span>
+              </button>
+            </div>
             {selectedEntry && !confirmingRestore && (
               <button
                 type="button"
@@ -193,16 +254,17 @@ export function NoteHistoryModal({
               <div className="history-diff-pane">
                 {diffLoading ? (
                   <div className="dataview-empty">{t("wikilink.loading")}</div>
-                ) : (
+                ) : viewMode === "unified" ? (
                   <pre className="history-diff-pre">
                     {diffText.split("\n").map((line, idx) => {
-                      const cls = line.startsWith("+") && !line.startsWith("+++")
-                        ? "diff-add"
-                        : line.startsWith("-") && !line.startsWith("---")
-                          ? "diff-del"
-                          : line.startsWith("@@")
-                            ? "diff-hunk"
-                            : "diff-ctx";
+                      const cls =
+                        line.startsWith("+") && !line.startsWith("+++")
+                          ? "diff-add"
+                          : line.startsWith("-") && !line.startsWith("---")
+                            ? "diff-del"
+                            : line.startsWith("@@")
+                              ? "diff-hunk"
+                              : "diff-ctx";
                       return (
                         <div key={idx} className={`diff-line ${cls}`}>
                           {line || " "}
@@ -210,6 +272,97 @@ export function NoteHistoryModal({
                       );
                     })}
                   </pre>
+                ) : (
+                  <div className="sbs-diff-container">
+                    <div className="sbs-diff-header">
+                      <span>
+                        {t("history.versionColumn", {
+                          hash: selectedEntry?.short_hash || "",
+                        })}
+                      </span>
+                      <span>{t("history.currentColumn")}</span>
+                    </div>
+                    <div className="sbs-diff-rows">
+                      {sideBySide.rows.map((row, idx) => {
+                        const showHunkBar =
+                          row.hunkId !== undefined && !seenHunks.has(row.hunkId);
+                        if (row.hunkId !== undefined) seenHunks.add(row.hunkId);
+                        const hunk =
+                          row.hunkId !== undefined
+                            ? sideBySide.hunks[row.hunkId]
+                            : null;
+                        return (
+                          <div key={idx}>
+                            {showHunkBar && hunk && (
+                              <div className="sbs-hunk-bar">
+                                <span className="sbs-hunk-label">
+                                  {t("history.hunkLabel", { num: hunk.id + 1 })}
+                                </span>
+                                <div className="sbs-hunk-actions">
+                                  {hunk.oldLines.length > 0 && (
+                                    <button
+                                      type="button"
+                                      className="sbs-hunk-btn"
+                                      onClick={() => handleCopyHunk(hunk)}
+                                    >
+                                      <Copy size={11} />
+                                      <span>{t("history.copySnippet")}</span>
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="sbs-hunk-btn primary"
+                                    onClick={() => handleRestoreHunk(hunk)}
+                                  >
+                                    <RotateCcw size={11} />
+                                    <span>{t("history.restoreHunk")}</span>
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                            <div className={`sbs-row sbs-${row.kind}`}>
+                              <div className="sbs-cell sbs-left">
+                                <span className="sbs-ln">
+                                  {row.leftLineNo ?? ""}
+                                </span>
+                                <span className="sbs-code">
+                                  {row.leftTokens
+                                    ? row.leftTokens.map((tok, ti) =>
+                                        tok.changed ? (
+                                          <mark key={ti} className="sbs-word-del">
+                                            {tok.text}
+                                          </mark>
+                                        ) : (
+                                          <span key={ti}>{tok.text}</span>
+                                        )
+                                      )
+                                    : row.leftText || " "}
+                                </span>
+                              </div>
+                              <div className="sbs-cell sbs-right">
+                                <span className="sbs-ln">
+                                  {row.rightLineNo ?? ""}
+                                </span>
+                                <span className="sbs-code">
+                                  {row.rightTokens
+                                    ? row.rightTokens.map((tok, ti) =>
+                                        tok.changed ? (
+                                          <mark key={ti} className="sbs-word-add">
+                                            {tok.text}
+                                          </mark>
+                                        ) : (
+                                          <span key={ti}>{tok.text}</span>
+                                        )
+                                      )
+                                    : row.rightText || " "}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
                 )}
               </div>
             </>

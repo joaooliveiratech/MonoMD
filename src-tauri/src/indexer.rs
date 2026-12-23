@@ -182,7 +182,6 @@ fn detect_fence_open(trimmed: &str) -> Option<(char, usize)> {
     }
     let count = trimmed.chars().take_while(|&c| c == first).count();
     if count >= 3 {
-        // Per CommonMark, backtick info strings cannot contain backticks
         if first == '`' && trimmed[count..].contains('`') {
             return None;
         }
@@ -197,7 +196,6 @@ fn is_fence_close(trimmed: &str, fence_char: char, min_len: usize) -> bool {
     count >= min_len && trimmed[count..].trim().is_empty()
 }
 
-/// Returns the 0-based inclusive end line index of YAML frontmatter if present at line 0.
 fn find_frontmatter_end(lines: &[&str]) -> Option<usize> {
     if lines.first().map(|l| l.trim()) != Some("---") {
         return None;
@@ -211,9 +209,6 @@ fn find_frontmatter_end(lines: &[&str]) -> Option<usize> {
     None
 }
 
-/// Parses YAML frontmatter key/value pairs into a lowercase-keyed map.
-/// Supports scalar values (`status: active`), quoted values, inline lists (`[a, b]`),
-/// and multi-line `- item` YAML lists.
 pub fn parse_frontmatter(content: &str) -> BTreeMap<String, Vec<String>> {
     let lines: Vec<&str> = content.lines().collect();
     let Some(end) = find_frontmatter_end(&lines) else {
@@ -316,7 +311,6 @@ pub fn parse_links_and_tags(content: &str) -> (Vec<(String, usize, String)>, Vec
     for (idx, line) in lines.iter().enumerate() {
         if let Some(end) = fm_end {
             if idx <= end {
-                // Extract wikilinks from frontmatter values too (e.g., Hub: "[[Index]]")
                 for caps in WIKILINK_RE.captures_iter(line) {
                     if let Some(target) = caps.get(1) {
                         let target_str = target.as_str().trim().to_string();
@@ -378,7 +372,6 @@ pub fn parse_links_and_tags(content: &str) -> (Vec<(String, usize, String)>, Vec
             continue;
         }
 
-        // Ignore inline code spans when scanning for wikilinks and tags (zero-alloc fast path when no backtick)
         let has_links = line.contains("[[");
         let has_tags = line.contains('#');
         if !has_links && !has_tags {
@@ -412,25 +405,72 @@ pub fn parse_links_and_tags(content: &str) -> (Vec<(String, usize, String)>, Vec
     (links, tags)
 }
 
+fn strip_prefix_case_insensitive<'a>(s: &'a str, prefix_lower: &str) -> Option<&'a str> {
+    if prefix_lower.is_empty() {
+        return Some(s);
+    }
+    let mut pref_chars = prefix_lower.chars();
+    for (byte_idx, ch) in s.char_indices() {
+        for lc in ch.to_lowercase() {
+            match pref_chars.next() {
+                Some(pc) if pc == lc => {}
+                _ => return None,
+            }
+        }
+        if pref_chars.as_str().is_empty() {
+            return Some(&s[byte_idx + ch.len_utf8()..]);
+        }
+    }
+    None
+}
+
 fn strip_inline_code(line: &str) -> Cow<'_, str> {
     if !line.contains('`') {
         return Cow::Borrowed(line);
     }
-    let mut out = String::with_capacity(line.len());
-    let mut in_code = false;
-    for ch in line.chars() {
-        if ch == '`' {
-            in_code = !in_code;
-            continue;
-        }
-        if !in_code {
-            out.push(ch);
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    let mut text_start = 0;
+
+    while i < len {
+        if bytes[i] == b'`' {
+            let mut tick_count = 0;
+            while i + tick_count < len && bytes[i + tick_count] == b'`' {
+                tick_count += 1;
+            }
+            let mut j = i + tick_count;
+            let mut found_close = None;
+            while j < len {
+                if bytes[j] == b'`' {
+                    let mut close_ticks = 0;
+                    while j + close_ticks < len && bytes[j + close_ticks] == b'`' {
+                        close_ticks += 1;
+                    }
+                    if close_ticks == tick_count {
+                        found_close = Some(j + close_ticks);
+                        break;
+                    }
+                    j += close_ticks;
+                } else {
+                    j += 1;
+                }
+            }
+            if let Some(code_end) = found_close {
+                out.push_str(&line[text_start..i]);
+                i = code_end;
+                text_start = code_end;
+                continue;
+            }
+            i += tick_count;
+        } else {
+            i += 1;
         }
     }
+    out.push_str(&line[text_start..]);
     Cow::Owned(out)
 }
-
-type RawNoteLinks = (String, String, Vec<(String, usize, String)>);
 
 #[derive(Debug, Clone)]
 pub struct CachedNoteEntry {
@@ -522,28 +562,24 @@ fn assemble_vault_index(
     assets: &HashMap<String, String>,
 ) -> VaultIndex {
     let mut notes: Vec<NoteMeta> = Vec::with_capacity(notes_by_path.len());
-    let mut raw_links: Vec<RawNoteLinks> = Vec::with_capacity(notes_by_path.len());
-    let mut name_to_path: HashMap<String, String> = HashMap::with_capacity(notes_by_path.len() * 2);
-    let mut path_to_tags: HashMap<String, Vec<String>> = HashMap::with_capacity(notes_by_path.len());
+    let mut name_to_path: HashMap<String, &str> = HashMap::with_capacity(notes_by_path.len() * 2);
     let mut tags_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for entry in notes_by_path.values() {
-        let rel_path = &entry.meta.path;
-        let name = &entry.meta.name;
+        let rel_path = entry.meta.path.as_str();
+        let name = entry.meta.name.as_str();
 
         for tag in &entry.meta.tags {
             tags_map
                 .entry(tag.clone())
                 .or_default()
-                .push(rel_path.clone());
+                .push(rel_path.to_string());
         }
 
-        name_to_path.insert(normalize_note_key(name), rel_path.clone());
-        name_to_path.insert(normalize_note_key(rel_path), rel_path.clone());
-        path_to_tags.insert(rel_path.clone(), entry.meta.tags.clone());
+        name_to_path.insert(normalize_note_key(name), rel_path);
+        name_to_path.insert(normalize_note_key(rel_path), rel_path);
 
         notes.push(entry.meta.clone());
-        raw_links.push((rel_path.clone(), name.clone(), entry.raw_links.clone()));
     }
 
     notes.sort_by_cached_key(|a| a.path.to_lowercase());
@@ -557,16 +593,18 @@ fn assemble_vault_index(
     let mut link_counts: HashMap<String, usize> = HashMap::new();
     let mut ghost_nodes: HashMap<String, String> = HashMap::new();
 
-    for (source_path, source_name, links) in raw_links {
-        for (target_raw, line, snippet) in links {
-            let key = normalize_note_key(&target_raw);
-            let target_id = if let Some(resolved_path) = name_to_path.get(&key) {
-                resolved_path.clone()
+    for entry in notes_by_path.values() {
+        let source_path = &entry.meta.path;
+        let source_name = &entry.meta.name;
+        for (target_raw, line, snippet) in &entry.raw_links {
+            let key = normalize_note_key(target_raw);
+            let target_id = if let Some(&resolved_path) = name_to_path.get(&key) {
+                resolved_path.to_string()
             } else {
                 let ghost_id = format!("ghost:{}", key);
                 ghost_nodes
                     .entry(ghost_id.clone())
-                    .or_insert(target_raw.clone());
+                    .or_insert_with(|| target_raw.clone());
                 ghost_id
             };
 
@@ -576,11 +614,12 @@ fn assemble_vault_index(
                 .push(BacklinkItem {
                     source_path: source_path.clone(),
                     source_name: source_name.clone(),
-                    line,
-                    snippet,
+                    line: *line,
+                    snippet: snippet.clone(),
                 });
 
-            if source_path != target_id && edge_set.insert((source_path.clone(), target_id.clone()))
+            if source_path != &target_id
+                && edge_set.insert((source_path.clone(), target_id.clone()))
             {
                 *link_counts.entry(source_path.clone()).or_insert(0) += 1;
                 *link_counts.entry(target_id.clone()).or_insert(0) += 1;
@@ -599,7 +638,7 @@ fn assemble_vault_index(
             label: n.name.clone(),
             exists: true,
             link_count: *link_counts.get(&n.path).unwrap_or(&0),
-            tags: path_to_tags.get(&n.path).cloned().unwrap_or_default(),
+            tags: n.tags.clone(),
         })
         .collect();
 
@@ -674,7 +713,6 @@ impl VaultCache {
         }
     }
 
-    /// Incrementally updates a single note in RAM and re-assembles the index without disk I/O.
     pub fn upsert_note(&mut self, rel_path: &str, content: &str) {
         let normalized = rel_path.replace('\\', "/");
         if let Some(existing) = self.notes_by_path.get(&normalized) {
@@ -687,7 +725,6 @@ impl VaultCache {
         self.index = assemble_vault_index(&self.notes_by_path, &self.assets);
     }
 
-    /// Removes a note or an entire folder subtree from RAM and re-assembles the index.
     pub fn remove_entry(&mut self, rel_path: &str) {
         let normalized = rel_path.replace('\\', "/").trim_end_matches('/').to_string();
         let prefix = format!("{}/", normalized);
@@ -704,7 +741,6 @@ impl VaultCache {
         }
     }
 
-    /// Registers a newly saved attachment in the in-memory asset map.
     pub fn register_asset(&mut self, rel_path: &str) {
         let rel_str = rel_path.replace('\\', "/");
         let ext = Path::new(&rel_str)
@@ -723,7 +759,6 @@ impl VaultCache {
         self.index.assets = self.assets.clone();
     }
 
-    /// Sub-millisecond full-text search directly against in-memory cached note contents.
     pub fn search(&self, query: &str, max_results: usize) -> Vec<SearchMatch> {
         let q = query.trim().to_lowercase();
         if q.is_empty() {
@@ -738,8 +773,13 @@ impl VaultCache {
             if !entry.content_lower.contains(&q) {
                 continue;
             }
-            for (idx, line) in entry.content.lines().enumerate() {
-                if line.to_lowercase().contains(&q) {
+            for (idx, (line, line_lower)) in entry
+                .content
+                .lines()
+                .zip(entry.content_lower.lines())
+                .enumerate()
+            {
+                if line_lower.contains(&q) {
                     matches.push(SearchMatch {
                         path: entry.meta.path.clone(),
                         name: entry.meta.name.clone(),
@@ -755,7 +795,6 @@ impl VaultCache {
         matches
     }
 
-    /// Finds unlinked mentions of the target note's title or frontmatter aliases in RAM.
     pub fn find_unlinked_mentions(
         &self,
         target_rel_path: &str,
@@ -785,7 +824,6 @@ impl VaultCache {
         if raw_terms.is_empty() {
             return Vec::new();
         }
-        // Longest terms first so longer aliases match before shorter substrings
         raw_terms.sort_by_key(|t| std::cmp::Reverse(t.len()));
         let terms_lower: Vec<String> = raw_terms.iter().map(|t| t.to_lowercase()).collect();
         let pattern = raw_terms
@@ -811,7 +849,6 @@ impl VaultCache {
 
             let lines: Vec<&str> = entry.content.lines().collect();
             let mut idx = 0usize;
-            // Skip YAML frontmatter
             if lines.first().map(|l| l.trim()) == Some("---") {
                 for (k, l) in lines.iter().enumerate().skip(1).take(120) {
                     let t = l.trim();
@@ -857,7 +894,6 @@ impl VaultCache {
         results
     }
 
-    /// Aggregates all Markdown checklist tasks (`- [ ]` / `- [x]`) across the vault in RAM.
     pub fn list_tasks(&self) -> Vec<TaskItem> {
         let mut tasks = Vec::new();
         for note in &self.index.notes {
@@ -910,7 +946,6 @@ impl VaultCache {
                             }
                         }
                     }
-                    // Also inherit note-level tags if useful? Keep explicit task tags + note tags merged without duplicates
                     for nt in &entry.meta.tags {
                         if !task_tags.contains(nt) {
                             task_tags.push(nt.clone());
@@ -938,7 +973,6 @@ impl VaultCache {
         tasks
     }
 
-    /// Advanced full-text search in RAM supporting Regex, Case-Sensitive, folder, and tag filters.
     pub fn search_advanced(&self, opts: &SearchOptions) -> Result<Vec<SearchMatch>, String> {
         let q = opts.query.trim();
         if q.is_empty() {
@@ -968,12 +1002,13 @@ impl VaultCache {
             None
         };
         let q_lower = q.to_lowercase();
+        let folder_prefix = folder_filter.as_ref().map(|ff| format!("{}/", ff));
 
         let mut matches = Vec::new();
         for note in &self.index.notes {
             if let Some(ref ff) = folder_filter {
                 let nf = note.folder.to_lowercase();
-                if nf != *ff && !nf.starts_with(&format!("{}/", ff)) {
+                if nf != *ff && !folder_prefix.as_deref().map(|p| nf.starts_with(p)).unwrap_or(false) {
                     continue;
                 }
             }
@@ -995,13 +1030,18 @@ impl VaultCache {
                 }
             }
 
-            for (idx, line) in entry.content.lines().enumerate() {
+            for (idx, (line, line_lower)) in entry
+                .content
+                .lines()
+                .zip(entry.content_lower.lines())
+                .enumerate()
+            {
                 let is_hit = if let Some(ref re) = compiled_re {
                     re.is_match(line)
                 } else if opts.case_sensitive {
                     line.contains(q)
                 } else {
-                    line.to_lowercase().contains(&q_lower)
+                    line_lower.contains(&q_lower)
                 };
                 if is_hit {
                     matches.push(SearchMatch {
@@ -1019,7 +1059,6 @@ impl VaultCache {
         Ok(matches)
     }
 
-    /// Replaces matching occurrences across filtered vault notes atomically and updates RAM cache.
     pub fn replace_in_vault(
         &mut self,
         opts: &SearchOptions,
@@ -1054,6 +1093,7 @@ impl VaultCache {
             .map(|s| s.trim().trim_start_matches('#').to_lowercase())
             .filter(|s| !s.is_empty());
 
+        let folder_prefix = folder_filter.as_ref().map(|ff| format!("{}/", ff));
         let target_paths: Vec<String> = self
             .index
             .notes
@@ -1061,7 +1101,12 @@ impl VaultCache {
             .filter(|note| {
                 if let Some(ref ff) = folder_filter {
                     let nf = note.folder.to_lowercase();
-                    if nf != *ff && !nf.starts_with(&format!("{}/", ff)) {
+                    if nf != *ff
+                        && !folder_prefix
+                            .as_deref()
+                            .map(|p| nf.starts_with(p))
+                            .unwrap_or(false)
+                    {
                         return false;
                     }
                 }
@@ -1079,6 +1124,7 @@ impl VaultCache {
         let mut replacements = 0usize;
         let mut updated_paths = Vec::new();
         let mut pending_updates: Vec<(String, String)> = Vec::new();
+        let mut write_err: Option<String> = None;
 
         for rel_path in target_paths {
             let Some(entry) = self.notes_by_path.get(&rel_path) else {
@@ -1089,8 +1135,17 @@ impl VaultCache {
                 continue;
             }
             let next_content = re.replace_all(&entry.content, replacement).to_string();
-            let full = crate::vault::safe_resolve(&self.vault_root, &rel_path)?;
-            crate::vault::write_atomic(&full, &next_content).map_err(|e| e.to_string())?;
+            let full = match crate::vault::safe_resolve(&self.vault_root, &rel_path) {
+                Ok(p) => p,
+                Err(e) => {
+                    write_err = Some(e);
+                    break;
+                }
+            };
+            if let Err(e) = crate::vault::write_atomic(&full, &next_content) {
+                write_err = Some(e);
+                break;
+            }
             files_updated += 1;
             replacements += count;
             updated_paths.push(rel_path.clone());
@@ -1105,6 +1160,10 @@ impl VaultCache {
             self.index = assemble_vault_index(&self.notes_by_path, &self.assets);
         }
 
+        if let Some(err) = write_err {
+            return Err(err);
+        }
+
         Ok(ReplaceResult {
             files_updated,
             replacements,
@@ -1112,8 +1171,6 @@ impl VaultCache {
         })
     }
 
-    /// Renames `#old_tag` (and nested `#old_tag/...` subtags) across both YAML frontmatter
-    /// and Markdown body across the vault, skipping fenced code blocks and inline code spans.
     pub fn rename_tag_in_vault(
         &mut self,
         old_tag: &str,
@@ -1142,20 +1199,11 @@ impl VaultCache {
         let old_lower = clean_old.to_lowercase();
         let old_prefix_lower = format!("{}/", old_lower);
         let escaped_old = regex::escape(clean_old);
-        // Matches #old_tag or #old_tag/... preceded by start-of-segment, whitespace, or '('
-        let body_re = Regex::new(&format!(
-            r"(?i)(^|[\s(])#({})((?:/[A-Za-zÀ-ÿ0-9_\-/]*)?)(?:$|[^A-Za-zÀ-ÿ0-9_\-/])",
-            escaped_old
-        ))
-        .map_err(|e| e.to_string())?;
-
-        // Simpler, non-consuming boundary replacement on non-code slices
         let body_tag_re = Regex::new(&format!(
             r"(?i)(^|[\s(])#({})(/[A-Za-zÀ-ÿ0-9_\-/]*)?",
             escaped_old
         ))
         .map_err(|e| e.to_string())?;
-        let _ = body_re;
 
         let target_paths: Vec<String> = self
             .index
@@ -1173,6 +1221,7 @@ impl VaultCache {
         let mut replacements = 0usize;
         let mut updated_paths = Vec::new();
         let mut refreshed_entries: Vec<(String, String)> = Vec::new();
+        let mut write_err: Option<String> = None;
 
         for rel_path in target_paths {
             let Some(entry) = self.notes_by_path.get(&rel_path) else {
@@ -1199,7 +1248,6 @@ impl VaultCache {
                     (*seg, "")
                 };
 
-                // 1. YAML Frontmatter tags
                 if let Some(end) = fm_end {
                     if idx <= end {
                         if idx > 0 && idx < end {
@@ -1245,15 +1293,16 @@ impl VaultCache {
                                                     clean_new,
                                                     quote
                                                 )
-                                            } else if bare_low.starts_with(&old_prefix_lower) {
+                                            } else if let Some(rest) =
+                                                strip_prefix_case_insensitive(bare, &old_prefix_lower)
+                                            {
                                                 file_hits += 1;
-                                                let suffix = &bare[old_lower.len()..];
                                                 format!(
-                                                    "{}{}{}{}{}",
+                                                    "{}{}{}/{}{}",
                                                     quote,
                                                     if has_hash { "#" } else { "" },
                                                     clean_new,
-                                                    suffix,
+                                                    rest,
                                                     quote
                                                 )
                                             } else {
@@ -1301,16 +1350,17 @@ impl VaultCache {
                                             ));
                                             out.push_str(ending);
                                             continue;
-                                        } else if bare_low.starts_with(&old_prefix_lower) {
+                                        } else if let Some(rest) =
+                                            strip_prefix_case_insensitive(bare, &old_prefix_lower)
+                                        {
                                             file_hits += 1;
-                                            let suffix = &bare[old_lower.len()..];
                                             out.push_str(&format!(
-                                                "{} {}{}{}{}{}",
+                                                "{} {}{}{}/{}{}",
                                                 before_val,
                                                 quote,
                                                 if has_hash { "#" } else { "" },
                                                 clean_new,
-                                                suffix,
+                                                rest,
                                                 quote
                                             ));
                                             out.push_str(ending);
@@ -1328,7 +1378,6 @@ impl VaultCache {
                     }
                 }
 
-                // 2. Skip fenced code blocks
                 let trimmed = line.trim_start();
                 if let Some((fc, flen)) = fence {
                     out.push_str(line);
@@ -1351,14 +1400,12 @@ impl VaultCache {
                     continue;
                 }
 
-                // 3. Replace inline #tags outside inline code spans
                 let replace_plain = |slice: &str, hits: &mut usize| -> String {
                     let mut res = String::with_capacity(slice.len());
                     let mut last = 0usize;
                     for caps in body_tag_re.captures_iter(slice) {
                         let m = caps.get(0).unwrap();
                         let end = m.end();
-                        // Ensure we aren't matching a prefix of a longer tag segment (e.g. #dev vs #devops)
                         let next_char = slice[end..].chars().next();
                         let is_boundary = next_char
                             .map(|c| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '/')))
@@ -1425,9 +1472,17 @@ impl VaultCache {
             }
 
             if file_hits > 0 && out != entry.content {
-                let full = crate::vault::safe_resolve(&self.vault_root, &rel_path)?;
-                crate::vault::write_atomic(&full, &out)
-                    .map_err(|e| format!("Failed to update {}: {}", rel_path, e))?;
+                let full = match crate::vault::safe_resolve(&self.vault_root, &rel_path) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        write_err = Some(e);
+                        break;
+                    }
+                };
+                if let Err(e) = crate::vault::write_atomic(&full, &out) {
+                    write_err = Some(format!("Failed to update {}: {}", rel_path, e));
+                    break;
+                }
                 files_updated += 1;
                 replacements += file_hits;
                 updated_paths.push(rel_path.clone());
@@ -1445,6 +1500,10 @@ impl VaultCache {
             self.index = assemble_vault_index(&self.notes_by_path, &self.assets);
         }
 
+        if let Some(err) = write_err {
+            return Err(err);
+        }
+
         Ok(ReplaceResult {
             files_updated,
             replacements,
@@ -1452,9 +1511,7 @@ impl VaultCache {
         })
     }
 
-    /// Lists image/attachment files in the vault not referenced by any Markdown note in O(Notes + Assets).
     pub fn find_orphan_attachments(&self) -> Vec<OrphanAttachment> {
-        // Deduplicate canonical rel_paths from self.assets
         let mut unique_assets: Vec<String> = self
             .assets
             .values()
@@ -1507,7 +1564,6 @@ impl VaultCache {
     }
 }
 
-/// Toggles a Markdown task checkbox on `line_no` (1-based) in `rel_path` atomically.
 pub fn toggle_task_in_file(
     vault_root: &Path,
     rel_path: &str,
@@ -1551,7 +1607,6 @@ fn is_word_char(c: char) -> bool {
 
 fn masked_unlinked_ranges(line: &str) -> Vec<(usize, usize)> {
     let mut blocked: Vec<(usize, usize)> = Vec::new();
-    // Block inline code spans `...`
     let bytes = line.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -1569,25 +1624,29 @@ fn masked_unlinked_ranges(line: &str) -> Vec<(usize, usize)> {
             i += 1;
         }
     }
-    // Block existing [[...]] wikilinks, markdown links [..](..), and bare URLs
-    for m in WIKILINK_RE.find_iter(line) {
-        blocked.push((m.start(), m.end()));
+    if line.contains("[[") {
+        for m in WIKILINK_RE.find_iter(line) {
+            blocked.push((m.start(), m.end()));
+        }
     }
-    for m in MD_LINK_RE.find_iter(line) {
-        blocked.push((m.start(), m.end()));
+    if line.contains("](") {
+        for m in MD_LINK_RE.find_iter(line) {
+            blocked.push((m.start(), m.end()));
+        }
     }
-    for m in BARE_URL_RE.find_iter(line) {
-        blocked.push((m.start(), m.end()));
+    if line.contains("http") {
+        for m in BARE_URL_RE.find_iter(line) {
+            blocked.push((m.start(), m.end()));
+        }
     }
     blocked
 }
 
 fn find_first_unlinked_in_line(line: &str, term_re: &Regex) -> Option<String> {
-    if !term_re.is_match(line) {
-        return None;
-    }
+    let mut matches = term_re.find_iter(line).peekable();
+    matches.peek()?;
     let blocked = masked_unlinked_ranges(line);
-    for m in term_re.find_iter(line) {
+    for m in matches {
         let start = m.start();
         let end = m.end();
         if blocked.iter().any(|&(bs, be)| start < be && end > bs) {
@@ -1610,7 +1669,6 @@ fn find_first_unlinked_in_line(line: &str, term_re: &Regex) -> Option<String> {
     None
 }
 
-/// Converts a single unlinked mention on `line_no` (1-based) of `source_rel_path` into a `[[wikilink]]`.
 pub fn link_unlinked_mention_in_file(
     vault_root: &Path,
     source_rel_path: &str,
@@ -1685,7 +1743,6 @@ pub fn build_vault_index(vault_root: &Path) -> VaultIndex {
     VaultCache::build(vault_root).index
 }
 
-/// Replaces wikilinks outside fenced code blocks and inline code spans while preserving line endings.
 fn replace_wikilinks_outside_code<F>(content: &str, mut replacer: F) -> (String, bool)
 where
     F: FnMut(&regex::Captures) -> Option<String>,
@@ -1724,7 +1781,6 @@ where
             continue;
         }
 
-        // Split line into inline-code and non-code chunks
         let bytes = line.as_bytes();
         let mut i = 0usize;
         let mut text_start = 0usize;
@@ -1734,7 +1790,6 @@ where
                 while i + tick_count < bytes.len() && bytes[i + tick_count] == b'`' {
                     tick_count += 1;
                 }
-                // Find matching closing backtick run of exact length
                 let mut j = i + tick_count;
                 let mut found_close = None;
                 while j < bytes.len() {
@@ -1753,7 +1808,6 @@ where
                     }
                 }
                 if let Some(code_end) = found_close {
-                    // Process non-code slice before this inline code span
                     let plain = &line[text_start..i];
                     let replaced = WIKILINK_RE.replace_all(plain, |caps: &regex::Captures| {
                         if let Some(rep) = replacer(caps) {
@@ -1790,9 +1844,6 @@ where
     (out, changed)
 }
 
-/// Updates `[[OldName]]`, `[[OldName#Heading]]`, `[[OldName|Alias]]`, `[[old/path]]`,
-/// and folder-qualified `[[OldFolder/Note]]` references across all `.md` files in the vault
-/// after a note or folder is renamed (skipping fenced code blocks and inline code spans).
 pub fn update_wikilinks_for_rename(
     vault_root: &Path,
     old_rel: &str,
@@ -1852,9 +1903,9 @@ pub fn update_wikilinks_for_rename(
             let target = caps.get(1).map(|m| m.as_str()).unwrap_or("");
             let replacement_target: String = if is_folder_rename {
                 let normalized_target = target.trim().replace('\\', "/");
-                let target_lower = normalized_target.to_lowercase();
-                if target_lower.starts_with(&old_folder_prefix_lower) {
-                    let rest = &normalized_target[old_folder_prefix_lower.len()..];
+                if let Some(rest) =
+                    strip_prefix_case_insensitive(&normalized_target, &old_folder_prefix_lower)
+                {
                     format!("{}{}", new_folder_prefix, rest)
                 } else {
                     return None;
@@ -2117,7 +2168,6 @@ tags:
         assert_eq!(cache.index.notes.len(), 1);
         assert_eq!(cache.search("ligado", 10).len(), 1);
 
-        // Incremental upsert in RAM without touching disk
         cache.upsert_note("notes/Beta.md", "# Beta\nConteudo incremental #tauri");
         assert_eq!(cache.index.notes.len(), 2);
         assert_eq!(
@@ -2128,7 +2178,6 @@ tags:
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, "notes/Beta.md");
 
-        // Remove folder subtree
         cache.remove_entry("notes");
         assert!(cache.index.notes.is_empty());
         assert!(cache.search("incremental", 10).is_empty());
@@ -2221,7 +2270,6 @@ tags:
 
         let mut cache = VaultCache::build(&dir);
 
-        // Regex + case-sensitive search
         let hits = cache
             .search_advanced(&SearchOptions {
                 query: "FooBar\\d+".to_string(),
@@ -2235,7 +2283,6 @@ tags:
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, "docs/Guide.md");
 
-        // Replace in vault
         let rep = cache
             .replace_in_vault(
                 &SearchOptions {
@@ -2255,7 +2302,6 @@ tags:
             .unwrap()
             .contains("Use MonoMD"));
 
-        // Orphan attachments detection
         let orphans = cache.find_orphan_attachments();
         assert_eq!(orphans.len(), 1);
         assert_eq!(orphans[0].rel_path, "assets/orphan.webp");

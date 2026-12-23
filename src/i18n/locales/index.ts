@@ -10,8 +10,9 @@ import * as markdownPreview from "./markdownPreview";
 import * as editorMisc from "./editorMisc";
 import * as sync from "./sync";
 import * as features from "./features";
+import * as productivity from "./productivity";
 
-const modules = [app, dockPanel, graphView, quickModal, wikilink, settingsModal, settingsLib, markdownPreview, editorMisc, sync, features];
+const modules = [app, dockPanel, graphView, quickModal, wikilink, settingsModal, settingsLib, markdownPreview, editorMisc, sync, features, productivity];
 
 export const locales: Record<Language, Record<string, string>> = {
   en: Object.assign({}, ...modules.map((m) => m.en)),

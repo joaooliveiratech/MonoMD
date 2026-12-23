@@ -1,5 +1,4 @@
 :root {
-  /* Standardized Design Scale Tokens */
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
@@ -300,7 +299,6 @@
   padding: 0;
 }
 
-/* Ultra-clean minimalist scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;

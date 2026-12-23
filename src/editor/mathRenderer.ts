@@ -42,8 +42,4 @@ export function renderMathBlock(tex: string): string {
   return renderMathCached(tex, true);
 }
 
-/**
- * Matches inline LaTeX `$...$` while avoiding `$$...$$`, escaped `\$`,
- * and currency amounts like `$ 100` or `$50 and $60` with leading/trailing spaces.
- */
 export const INLINE_MATH_RE = /(?<!\\|\$)\$(?!\s|\$)([^\n$]+?)(?<!\s|\\)\$(?!\$)/g;

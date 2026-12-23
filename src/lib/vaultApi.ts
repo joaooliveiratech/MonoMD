@@ -17,6 +17,8 @@ import type {
   TaskItem,
   UnlinkedMention,
   VaultIndex,
+  VaultNoteContentItem,
+  WritingDayActivity,
 } from "../types";
 
 export const isTauri = (): boolean =>
@@ -250,7 +252,6 @@ export async function writePersistedState(json: string): Promise<void> {
   try {
     await invoke<void>("write_persisted_state", { json });
   } catch {
-    // ignore disk write errors
   }
 }
 
@@ -269,7 +270,6 @@ export async function saveExportFile(
     await invoke<void>("write_export_file", { targetPath: selected, content });
     return selected;
   }
-  // Browser / dev fallback
   const blob = new Blob([content], {
     type: extension === "html" ? "text/html;charset=utf-8" : "text/markdown;charset=utf-8",
   });
@@ -352,7 +352,6 @@ export async function openExternalUrl(url: string): Promise<void> {
       await invoke<void>("open_external_url_cmd", { url: trimmed });
       return;
     } catch {
-      // Fallback below if IPC fails
     }
   }
   window.open(trimmed, "_blank", "noopener,noreferrer");
@@ -493,5 +492,85 @@ export async function gitPull(
   return invoke<GitSyncResult>("git_pull_cmd", {
     vaultPath,
     branch: branch ?? null,
+  });
+}
+
+export async function getActiveVaultPath(): Promise<string | null> {
+  if (!isTauri()) return null;
+  try {
+    return await invoke<string | null>("get_active_vault_path_cmd");
+  } catch {
+    return null;
+  }
+}
+
+export async function toggleQuickCaptureWindow(): Promise<void> {
+  if (!isTauri()) return;
+  return invoke<void>("toggle_quick_capture_window_cmd");
+}
+
+export async function setQuickCaptureHotkey(
+  enabled: boolean,
+  shortcut: string
+): Promise<void> {
+  if (!isTauri()) return;
+  return invoke<void>("set_quick_capture_hotkey_cmd", { enabled, shortcut });
+}
+
+export async function appendQuickCapture(
+  vaultPath: string,
+  relPath: string,
+  entryText: string,
+  headerIfNew?: string
+): Promise<string> {
+  return invoke<string>("append_quick_capture_cmd", {
+    vaultPath,
+    relPath,
+    entryText,
+    headerIfNew: headerIfNew ?? null,
+  });
+}
+
+export async function getWritingActivity(
+  vaultPath: string,
+  days = 90
+): Promise<WritingDayActivity[]> {
+  if (!isTauri()) return [];
+  return invoke<WritingDayActivity[]>("get_writing_activity_cmd", {
+    vaultPath,
+    days,
+  });
+}
+
+export async function readVaultDataFile(
+  vaultPath: string,
+  fileName: string
+): Promise<string | null> {
+  if (!isTauri()) return null;
+  return invoke<string | null>("read_vault_data_file_cmd", {
+    vaultPath,
+    fileName,
+  });
+}
+
+export async function writeVaultDataFile(
+  vaultPath: string,
+  fileName: string,
+  content: string
+): Promise<void> {
+  if (!isTauri()) return;
+  return invoke<void>("write_vault_data_file_cmd", {
+    vaultPath,
+    fileName,
+    content,
+  });
+}
+
+export async function listVaultMarkdownContents(
+  vaultPath: string
+): Promise<VaultNoteContentItem[]> {
+  if (!isTauri()) return [];
+  return invoke<VaultNoteContentItem[]>("list_vault_markdown_contents_cmd", {
+    vaultPath,
   });
 }
