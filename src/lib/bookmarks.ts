@@ -1,4 +1,7 @@
 import type { BookmarkGroup, BookmarkItem } from "../types";
+import { createId } from "./ids";
+import { getNoteDisplayName } from "./paths";
+import { remapPathAfterRename } from "./tabs";
 
 export const DEFAULT_BOOKMARK_GROUP_ID = "default";
 export const SNIPPETS_BOOKMARK_GROUP_ID = "snippets";
@@ -11,7 +14,7 @@ export function createDefaultBookmarkGroups(): BookmarkGroup[] {
 }
 
 export function createBookmarkId(): string {
-  return `bm_${Math.random().toString(36).slice(2, 9)}${Date.now().toString(36).slice(-4)}`;
+  return createId("bm");
 }
 
 export function hydrateBookmarksFromLegacy(
@@ -138,17 +141,20 @@ export function addSnippetBookmarkItem(
 export function remapBookmarksAfterRename(
   items: BookmarkItem[],
   oldRel: string,
-  newRel: string
+  newRel: string,
+  isDir = false
 ): BookmarkItem[] {
-  const newName = newRel.split("/").pop()?.replace(/\.(md|canvas)$/i, "") || newRel;
   return items.map((item) => {
-    if (item.path !== oldRel) return item;
+    if (!item.path) return item;
+    const remapped = remapPathAfterRename(item.path, oldRel, newRel, isDir);
+    if (remapped === item.path) return item;
+    const newName = getNoteDisplayName(remapped);
     if (item.kind === "note") {
-      return { ...item, path: newRel, title: newName };
+      return { ...item, path: remapped, title: newName };
     }
     if (item.kind === "heading" && item.heading) {
-      return { ...item, path: newRel, title: `${newName}#${item.heading}` };
+      return { ...item, path: remapped, title: `${newName}#${item.heading}` };
     }
-    return { ...item, path: newRel };
+    return { ...item, path: remapped };
   });
 }

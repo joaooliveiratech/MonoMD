@@ -1,4 +1,5 @@
 import katex from "katex";
+import { escapeHtml } from "../markdown/html";
 
 const MATH_CACHE_LIMIT = 400;
 const mathHtmlCache = new Map<string, string>();
@@ -8,7 +9,12 @@ function renderMathCached(tex: string, displayMode: boolean): string {
   if (!trimmed) return "";
   const cacheKey = `${displayMode ? "D" : "I"}:${trimmed}`;
   const hit = mathHtmlCache.get(cacheKey);
-  if (hit !== undefined) return hit;
+  if (hit !== undefined) {
+    // True LRU promotion
+    mathHtmlCache.delete(cacheKey);
+    mathHtmlCache.set(cacheKey, hit);
+    return hit;
+  }
 
   let html: string;
   try {
@@ -20,10 +26,7 @@ function renderMathCached(tex: string, displayMode: boolean): string {
       trust: false,
     });
   } catch {
-    html = trimmed
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;");
+    html = escapeHtml(trimmed);
   }
 
   if (mathHtmlCache.size >= MATH_CACHE_LIMIT) {

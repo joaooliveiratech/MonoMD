@@ -79,8 +79,8 @@
 }
 
 .sync-badge.warn {
-  background: rgba(224, 175, 104, 0.16);
-  color: #e0af68;
+  background: color-mix(in srgb, var(--status-warn) 16%, transparent);
+  color: var(--status-warn);
 }
 
 .sync-badge.muted {
@@ -354,19 +354,19 @@
 
 .git-status-pill.added,
 .git-status-pill.untracked {
-  background: rgba(158, 206, 106, 0.18);
-  color: #9ece6a;
+  background: color-mix(in srgb, var(--status-success) 18%, transparent);
+  color: var(--status-success);
 }
 
 .git-status-pill.modified,
 .git-status-pill.renamed {
-  background: rgba(224, 175, 104, 0.18);
-  color: #e0af68;
+  background: color-mix(in srgb, var(--status-warn) 18%, transparent);
+  color: var(--status-warn);
 }
 
 .git-status-pill.deleted,
 .git-status-pill.conflict {
-  background: rgba(247, 118, 142, 0.18);
+  background: color-mix(in srgb, var(--danger) 18%, transparent);
   color: var(--danger);
 }
 
@@ -417,7 +417,7 @@
 }
 
 .status-pill-btn.dirty {
-  color: #e0af68;
+  color: var(--status-warn);
 }
 
 .status-pill-btn.syncing {
@@ -429,7 +429,7 @@
   position: fixed;
   right: 16px;
   bottom: 36px;
-  z-index: 999;
+  z-index: var(--z-toast);
   padding: 8px 13px;
   border-radius: 8px;
   background: var(--bg-elevated);
@@ -722,7 +722,7 @@
   width: 6px;
   height: 6px;
   border-radius: 999px;
-  background: #9ece6a;
+  background: var(--status-success);
   flex-shrink: 0;
 }
 
@@ -1001,13 +1001,13 @@
 }
 
 .topbar-sync-btn.dirty {
-  color: #e0af68;
-  border-color: rgba(224, 175, 104, 0.28);
-  background: rgba(224, 175, 104, 0.08);
+  color: var(--status-warn);
+  border-color: color-mix(in srgb, var(--status-warn) 28%, transparent);
+  background: color-mix(in srgb, var(--status-warn) 8%, transparent);
 }
 
 .topbar-sync-btn.dirty:hover {
-  background: rgba(224, 175, 104, 0.15);
+  background: color-mix(in srgb, var(--status-warn) 15%, transparent);
 }
 
 .topbar-sync-btn.syncing {
@@ -1022,8 +1022,8 @@
   height: 15px;
   padding: 0 4px;
   border-radius: 999px;
-  background: rgba(224, 175, 104, 0.24);
-  color: #e0af68;
+  background: color-mix(in srgb, var(--status-warn) 24%, transparent);
+  color: var(--status-warn);
   font-size: 10px;
   font-weight: 700;
   line-height: 1;
@@ -1183,7 +1183,7 @@
 }
 
 .git-history-icon.ok {
-  color: #9ece6a;
+  color: var(--status-success);
 }
 
 .git-history-icon.error {
@@ -1257,7 +1257,9 @@
 .prompt-modal,
 .git-commit-modal,
 .graph-modal-box,
-.dataview-modal {
+.dataview-modal,
+.flashcards-modal,
+.stats-modal {
   animation: modalPopIn 0.15s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
@@ -1298,21 +1300,6 @@ textarea:focus-visible {
 .dataview-search-box:focus-within {
   border-color: var(--accent);
   box-shadow: 0 0 0 2px var(--accent-soft);
-}
-
-[data-theme="light"] .cm-md-image-edit-btn:hover,
-[data-theme="sepia"] .cm-md-image-edit-btn:hover {
-  color: #ffffff;
-}
-
-[data-theme="light"] .status-pill-btn.dirty,
-[data-theme="sepia"] .status-pill-btn.dirty {
-  color: #b45309;
-}
-
-[data-theme="light"] .git-history-icon.ok,
-[data-theme="sepia"] .git-history-icon.ok {
-  color: #1f7a3e;
 }
 
 [data-theme="light"] .modal-backdrop,

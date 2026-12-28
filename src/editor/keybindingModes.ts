@@ -43,29 +43,33 @@ const emacsKeymapExtension: Extension = keymap.of([
   },
 ]);
 
+export interface LoadedKeymapMode {
+  extension: Extension;
+  initialVimMode: VimModeLabel | null;
+}
+
+interface VimInternalState {
+  insertMode?: boolean;
+  visualMode?: boolean;
+  visualLine?: boolean;
+  visualBlock?: boolean;
+  mode?: string;
+}
+
 export async function loadKeymapModeExtension(
   mode: EditorKeymapMode,
   onVimModeChange?: (label: VimModeLabel | null) => void
-): Promise<Extension> {
+): Promise<LoadedKeymapMode> {
   if (mode === "emacs") {
-    onVimModeChange?.(null);
-    return emacsKeymapExtension;
+    return { extension: emacsKeymapExtension, initialVimMode: null };
   }
   if (mode === "vim") {
     const { vim, getCM } = await import("@replit/codemirror-vim");
     let lastLabel: VimModeLabel | null = null;
     const detectMode = (view: EditorView) => {
-      if (!onVimModeChange) return;
+      if (!onVimModeChange || !view.hasFocus) return;
       const cm = getCM(view);
-      const vimState = cm?.state?.vim as
-        | {
-            insertMode?: boolean;
-            visualMode?: boolean;
-            visualLine?: boolean;
-            visualBlock?: boolean;
-            mode?: string;
-          }
-        | undefined;
+      const vimState = cm?.state?.vim as VimInternalState | undefined;
       let next: VimModeLabel = "NORMAL";
       if (vimState) {
         if (vimState.mode === "replace") next = "REPLACE";
@@ -79,14 +83,15 @@ export async function loadKeymapModeExtension(
         onVimModeChange(next);
       }
     };
-    onVimModeChange?.("NORMAL");
-    return [
-      vim(),
-      EditorView.updateListener.of((update) => {
-        detectMode(update.view);
-      }),
-    ];
+    return {
+      initialVimMode: "NORMAL",
+      extension: [
+        vim(),
+        EditorView.updateListener.of((update) => {
+          detectMode(update.view);
+        }),
+      ],
+    };
   }
-  onVimModeChange?.(null);
-  return [];
+  return { extension: [], initialVimMode: null };
 }

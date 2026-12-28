@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
+use crate::util::spawn_and_reap;
 use crate::vault::ensure_starter_vault;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,7 +81,80 @@ fn path_is_inside(vault_path: Option<&Path>, root: &Path) -> bool {
     let Some(vp) = vault_path else {
         return false;
     };
-    vp.starts_with(root)
+    if vp.starts_with(root) {
+        return true;
+    }
+    match (fs::canonicalize(vp), fs::canonicalize(root)) {
+        (Ok(cvp), Ok(croot)) => cvp.starts_with(croot),
+        _ => false,
+    }
+}
+
+const LEGACY_CLOUD_PROVIDERS: &[(&str, &str, &str, bool)] = &[
+    // (kind, label, home_folder_name, always_show)
+    ("onedrive", "OneDrive", "OneDrive", true),
+    ("dropbox", "Dropbox", "Dropbox", true),
+    ("box", "Box", "Box", false),
+    ("proton_drive", "Proton Drive", "Proton Drive", false),
+    ("pcloud", "pCloud Drive", "pCloud Drive", false),
+    ("mega", "MEGA", "MEGA", false),
+    ("nextcloud", "Nextcloud", "Nextcloud", false),
+    ("syncthing", "Syncthing", "Sync", false),
+];
+
+fn classify_cloud_storage_entry(
+    name: &str,
+    path: &Path,
+) -> Option<(String, &'static str, String, PathBuf)> {
+    if let Some(account) = name.strip_prefix("GoogleDrive-") {
+        let root = resolve_google_drive_content_dir(path);
+        let label = if account.is_empty() {
+            "Google Drive".to_string()
+        } else {
+            format!("Google Drive ({})", account)
+        };
+        Some((format!("google_drive:{}", account), "google_drive", label, root))
+    } else if let Some(account) = name.strip_prefix("OneDrive-") {
+        let label = if account.is_empty() || account.eq_ignore_ascii_case("Personal") {
+            "OneDrive".to_string()
+        } else {
+            format!("OneDrive ({})", account)
+        };
+        Some((
+            format!("onedrive:{}", account),
+            "onedrive",
+            label,
+            path.to_path_buf(),
+        ))
+    } else if name == "Dropbox" || name.starts_with("Dropbox-") {
+        let label = if name == "Dropbox" {
+            "Dropbox".to_string()
+        } else {
+            name.replace('-', " ")
+        };
+        Some((
+            format!("dropbox:{}", name),
+            "dropbox",
+            label,
+            path.to_path_buf(),
+        ))
+    } else if name.starts_with("Box-") || name == "Box" {
+        Some((
+            format!("box:{}", name),
+            "box",
+            "Box".to_string(),
+            path.to_path_buf(),
+        ))
+    } else if name.starts_with("ProtonDrive") {
+        Some((
+            format!("proton_drive:{}", name),
+            "proton_drive",
+            "Proton Drive".to_string(),
+            path.to_path_buf(),
+        ))
+    } else {
+        None
+    }
 }
 
 fn make_provider(
@@ -146,11 +220,7 @@ pub fn detect_cloud_providers(active_vault_path: Option<&str>) -> Vec<CloudProvi
     ));
 
     let cloud_storage = home.join("Library").join("CloudStorage");
-    let mut found_gdrive = false;
-    let mut found_onedrive = false;
-    let mut found_dropbox = false;
-    let mut found_box = false;
-    let mut found_proton = false;
+    let mut found_kinds = std::collections::HashSet::<&'static str>::new();
 
     if let Ok(entries) = fs::read_dir(&cloud_storage) {
         let mut dir_entries: Vec<(String, PathBuf)> = entries
@@ -161,72 +231,14 @@ pub fn detect_cloud_providers(active_vault_path: Option<&str>) -> Vec<CloudProvi
         dir_entries.sort_by_key(|a| a.0.to_lowercase());
 
         for (name, path) in dir_entries {
-            if let Some(account) = name.strip_prefix("GoogleDrive-") {
-                found_gdrive = true;
-                let root = resolve_google_drive_content_dir(&path);
-                let label = if account.is_empty() {
-                    "Google Drive".to_string()
-                } else {
-                    format!("Google Drive ({})", account)
-                };
-                providers.push(make_provider(
-                    format!("google_drive:{}", account),
-                    "google_drive",
-                    label,
-                    root,
-                    active_ref,
-                ));
-            } else if let Some(account) = name.strip_prefix("OneDrive-") {
-                found_onedrive = true;
-                let label = if account.is_empty() || account.eq_ignore_ascii_case("Personal") {
-                    "OneDrive".to_string()
-                } else {
-                    format!("OneDrive ({})", account)
-                };
-                providers.push(make_provider(
-                    format!("onedrive:{}", account),
-                    "onedrive",
-                    label,
-                    path,
-                    active_ref,
-                ));
-            } else if name == "Dropbox" || name.starts_with("Dropbox-") {
-                found_dropbox = true;
-                let label = if name == "Dropbox" {
-                    "Dropbox".to_string()
-                } else {
-                    name.replace('-', " ")
-                };
-                providers.push(make_provider(
-                    format!("dropbox:{}", name),
-                    "dropbox",
-                    label,
-                    path,
-                    active_ref,
-                ));
-            } else if name.starts_with("Box-") || name == "Box" {
-                found_box = true;
-                providers.push(make_provider(
-                    format!("box:{}", name),
-                    "box",
-                    "Box".to_string(),
-                    path,
-                    active_ref,
-                ));
-            } else if name.starts_with("ProtonDrive") {
-                found_proton = true;
-                providers.push(make_provider(
-                    format!("proton_drive:{}", name),
-                    "proton_drive",
-                    "Proton Drive".to_string(),
-                    path,
-                    active_ref,
-                ));
+            if let Some((id, kind, label, root)) = classify_cloud_storage_entry(&name, &path) {
+                found_kinds.insert(kind);
+                providers.push(make_provider(id, kind, label, root, active_ref));
             }
         }
     }
 
-    if !found_gdrive {
+    if !found_kinds.contains("google_drive") {
         let gdrive_legacy = home.join("Google Drive");
         providers.push(make_provider(
             "google_drive".to_string(),
@@ -237,60 +249,12 @@ pub fn detect_cloud_providers(active_vault_path: Option<&str>) -> Vec<CloudProvi
         ));
     }
 
-    if !found_onedrive {
-        providers.push(make_provider(
-            "onedrive".to_string(),
-            "onedrive",
-            "OneDrive".to_string(),
-            home.join("OneDrive"),
-            active_ref,
-        ));
-    }
-
-    if !found_dropbox {
-        providers.push(make_provider(
-            "dropbox".to_string(),
-            "dropbox",
-            "Dropbox".to_string(),
-            home.join("Dropbox"),
-            active_ref,
-        ));
-    }
-
-    if !found_box {
-        let box_path = home.join("Box");
-        if box_path.exists() {
-            providers.push(make_provider(
-                "box".to_string(),
-                "box",
-                "Box".to_string(),
-                box_path,
-                active_ref,
-            ));
+    for &(kind, label, folder_name, always_show) in LEGACY_CLOUD_PROVIDERS {
+        if found_kinds.contains(kind) {
+            continue;
         }
-    }
-
-    if !found_proton {
-        let proton_path = home.join("Proton Drive");
-        if proton_path.exists() {
-            providers.push(make_provider(
-                "proton_drive".to_string(),
-                "proton_drive",
-                "Proton Drive".to_string(),
-                proton_path,
-                active_ref,
-            ));
-        }
-    }
-
-    for (kind, label, folder_name) in [
-        ("pcloud", "pCloud Drive", "pCloud Drive"),
-        ("mega", "MEGA", "MEGA"),
-        ("nextcloud", "Nextcloud", "Nextcloud"),
-        ("syncthing", "Syncthing", "Sync"),
-    ] {
         let p = home.join(folder_name);
-        if p.exists() && p.is_dir() {
+        if always_show || (p.exists() && p.is_dir()) {
             providers.push(make_provider(
                 kind.to_string(),
                 kind,
@@ -306,56 +270,44 @@ pub fn detect_cloud_providers(active_vault_path: Option<&str>) -> Vec<CloudProvi
 
 fn match_active_cloud_provider(vp: &Path) -> Option<(String, String, PathBuf)> {
     let home = dirs::home_dir()?;
+    let canon_vp = fs::canonicalize(vp).unwrap_or_else(|_| vp.to_path_buf());
+    let matches_root = |root: &Path| {
+        if vp.starts_with(root) || canon_vp.starts_with(root) {
+            return true;
+        }
+        fs::canonicalize(root)
+            .map(|cr| canon_vp.starts_with(&cr))
+            .unwrap_or(false)
+    };
 
     let icloud_root = home
         .join("Library")
         .join("Mobile Documents")
         .join("com~apple~CloudDocs");
-    if vp.starts_with(&icloud_root) {
+    if matches_root(&icloud_root) {
         return Some(("icloud".to_string(), "iCloud Drive".to_string(), icloud_root));
     }
 
     let cloud_storage = home.join("Library").join("CloudStorage");
-    if let Ok(rel) = vp.strip_prefix(&cloud_storage) {
+    let canon_cloud_storage =
+        fs::canonicalize(&cloud_storage).unwrap_or_else(|_| cloud_storage.clone());
+    if let Ok(rel) = vp
+        .strip_prefix(&cloud_storage)
+        .or_else(|_| canon_vp.strip_prefix(&canon_cloud_storage))
+    {
         if let Some(first_comp) = rel.components().next() {
             let folder_name = first_comp.as_os_str().to_string_lossy();
             let folder_path = cloud_storage.join(first_comp.as_os_str());
-            if let Some(account) = folder_name.strip_prefix("GoogleDrive-") {
-                let root = resolve_google_drive_content_dir(&folder_path);
-                let label = if account.is_empty() {
-                    "Google Drive".to_string()
-                } else {
-                    format!("Google Drive ({})", account)
-                };
-                return Some(("google_drive".to_string(), label, root));
-            } else if let Some(account) = folder_name.strip_prefix("OneDrive-") {
-                let label = if account.is_empty() || account.eq_ignore_ascii_case("Personal") {
-                    "OneDrive".to_string()
-                } else {
-                    format!("OneDrive ({})", account)
-                };
-                return Some(("onedrive".to_string(), label, folder_path));
-            } else if folder_name == "Dropbox" || folder_name.starts_with("Dropbox-") {
-                let label = if folder_name == "Dropbox" {
-                    "Dropbox".to_string()
-                } else {
-                    folder_name.replace('-', " ")
-                };
-                return Some(("dropbox".to_string(), label, folder_path));
-            } else if folder_name == "Box" || folder_name.starts_with("Box-") {
-                return Some(("box".to_string(), "Box".to_string(), folder_path));
-            } else if folder_name.starts_with("ProtonDrive") {
-                return Some((
-                    "proton_drive".to_string(),
-                    "Proton Drive".to_string(),
-                    folder_path,
-                ));
+            if let Some((_, kind, label, root)) =
+                classify_cloud_storage_entry(&folder_name, &folder_path)
+            {
+                return Some((kind.to_string(), label, root));
             }
         }
     }
 
     let gdrive_legacy = resolve_google_drive_content_dir(&home.join("Google Drive"));
-    if vp.starts_with(&gdrive_legacy) {
+    if matches_root(&gdrive_legacy) {
         return Some((
             "google_drive".to_string(),
             "Google Drive".to_string(),
@@ -363,18 +315,9 @@ fn match_active_cloud_provider(vp: &Path) -> Option<(String, String, PathBuf)> {
         ));
     }
 
-    for (kind, label, folder_name) in [
-        ("onedrive", "OneDrive", "OneDrive"),
-        ("dropbox", "Dropbox", "Dropbox"),
-        ("box", "Box", "Box"),
-        ("proton_drive", "Proton Drive", "Proton Drive"),
-        ("pcloud", "pCloud Drive", "pCloud Drive"),
-        ("mega", "MEGA", "MEGA"),
-        ("nextcloud", "Nextcloud", "Nextcloud"),
-        ("syncthing", "Syncthing", "Sync"),
-    ] {
+    for &(kind, label, folder_name, _) in LEGACY_CLOUD_PROVIDERS {
         let root = home.join(folder_name);
-        if vp.starts_with(&root) {
+        if matches_root(&root) {
             return Some((kind.to_string(), label.to_string(), root));
         }
     }
@@ -489,7 +432,14 @@ pub fn migrate_vault_to_cloud(
         .into_iter()
         .filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
-            e.depth() == 0 || !name.starts_with('.')
+            if e.depth() == 0 {
+                return true;
+            }
+            if !name.starts_with('.') {
+                return true;
+            }
+            // Preserve MonoMD vault-local JSON data files (e.g. .monomd-flashcards.json)
+            e.depth() == 1 && name.starts_with(".monomd-") && name.ends_with(".json")
         })
         .filter_map(|e| e.ok())
     {
@@ -519,11 +469,77 @@ pub fn migrate_vault_to_cloud(
     Ok(dst.to_string_lossy().to_string())
 }
 
+fn ensure_not_protected_folder(canon_target: &Path, action: &str) -> Result<(), String> {
+    if canon_target.parent().is_none() {
+        return Err(format!("Refusing to {} filesystem root", action));
+    }
+    let system_protected = [
+        "/Applications",
+        "/Users",
+        "/System",
+        "/Library",
+        "/etc",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/var",
+        "/opt",
+        "/tmp",
+    ];
+    for p in system_protected {
+        let cp = fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+        if canon_target == cp {
+            return Err(format!("Refusing to {} a protected system folder", action));
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        let canon_home = fs::canonicalize(&home).unwrap_or(home);
+        let protected = [
+            canon_home.clone(),
+            canon_home.join("Documents"),
+            canon_home.join("Desktop"),
+            canon_home.join("Downloads"),
+            canon_home.join("Library"),
+            canon_home.join("Movies"),
+            canon_home.join("Music"),
+            canon_home.join("Pictures"),
+            canon_home.join(".ssh"),
+            canon_home.join(".gnupg"),
+            canon_home.join(".config"),
+            canon_home.join(".aws"),
+        ];
+        if protected.iter().any(|p| {
+            let cp = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+            canon_target == cp
+        }) {
+            return Err(format!("Refusing to {} a protected system folder", action));
+        }
+        if canon_target.parent() == Some(canon_home.as_path())
+            && canon_target
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.starts_with('.'))
+                .unwrap_or(false)
+        {
+            return Err(format!("Refusing to {} a hidden home directory", action));
+        }
+    }
+    if let Some((_, _, provider_root)) = match_active_cloud_provider(canon_target) {
+        let cp = fs::canonicalize(&provider_root).unwrap_or(provider_root);
+        if cp == canon_target {
+            return Err(format!("Refusing to {} a cloud provider root folder", action));
+        }
+    }
+    Ok(())
+}
+
 pub fn rename_vault_folder(vault_path: &str, new_name: &str) -> Result<String, String> {
     let src = PathBuf::from(vault_path);
     if !src.exists() || !src.is_dir() {
         return Err(format!("Vault folder does not exist: {}", vault_path));
     }
+    let canon_src = fs::canonicalize(&src).unwrap_or_else(|_| src.clone());
+    ensure_not_protected_folder(&canon_src, "rename")?;
     let clean_name = sanitize_vault_folder_name(new_name)?;
     let parent = src
         .parent()
@@ -554,62 +570,17 @@ pub fn delete_vault_folder(vault_path: &str) -> Result<(), String> {
         return Err(format!("Vault folder does not exist: {}", vault_path));
     }
     let canon_target = fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+    ensure_not_protected_folder(&canon_target, "delete")?;
 
-    if let Some(home) = dirs::home_dir() {
-        let canon_home = fs::canonicalize(&home).unwrap_or(home);
-        let protected = [
-            canon_home.clone(),
-            canon_home.join("Documents"),
-            canon_home.join("Desktop"),
-            canon_home.join("Downloads"),
-            canon_home.join("Library"),
-            canon_home.join(".ssh"),
-            canon_home.join(".gnupg"),
-            canon_home.join(".config"),
-            canon_home.join(".aws"),
-            PathBuf::from("/Applications"),
-            PathBuf::from("/Users"),
-        ];
-        if protected.iter().any(|p| {
-            let cp = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-            canon_target == cp
-        }) {
-            return Err("Refusing to delete a protected system folder".to_string());
-        }
-        if canon_target.parent() == Some(canon_home.as_path())
-            && canon_target
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(|s| s.starts_with('.'))
-                .unwrap_or(false)
-        {
-            return Err("Refusing to delete a hidden home directory".to_string());
-        }
+    trash::delete(&canon_target).map_err(|e| {
+        format!(
+            "Failed to move vault to Trash (permanent deletion aborted): {}",
+            e
+        )
+    })?;
+    if target.exists() {
+        return Err("Vault folder could not be moved to Trash".to_string());
     }
-    if canon_target.parent().is_none() {
-        return Err("Refusing to delete filesystem root".to_string());
-    }
-    if let Some((_, _, provider_root)) = match_active_cloud_provider(&canon_target) {
-        let cp = fs::canonicalize(&provider_root).unwrap_or(provider_root);
-        if cp == canon_target {
-            return Err("Refusing to delete a cloud provider root folder".to_string());
-        }
-    }
-
-    if trash::delete(&canon_target).is_ok() && !target.exists() {
-        return Ok(());
-    }
-
-    fs::remove_dir_all(&target).map_err(|e| format!("Failed to remove vault folder: {}", e))
-}
-
-fn spawn_and_reap(cmd: &mut std::process::Command, err_prefix: &str) -> Result<(), String> {
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("{}: {}", err_prefix, e))?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
     Ok(())
 }
 
@@ -620,7 +591,16 @@ pub fn reveal_in_file_manager(path: &str) -> Result<(), String> {
     }
     #[cfg(target_os = "macos")]
     {
-        let is_plain_dir = target.is_dir() && target.extension().is_none();
+        let ext_lower = target
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_bundle = matches!(
+            ext_lower.as_str(),
+            "app" | "bundle" | "framework" | "pkg" | "kext" | "plugin"
+        );
+        let is_plain_dir = target.is_dir() && !is_bundle;
         let mut cmd = std::process::Command::new("open");
         if !is_plain_dir {
             cmd.arg("-R");
@@ -704,6 +684,7 @@ mod tests {
         fs::create_dir_all(src.join("Notes")).unwrap();
         fs::create_dir_all(&cloud_root).unwrap();
         fs::write(src.join("Notes/Hello.md"), "# Hello").unwrap();
+        fs::write(src.join(".monomd-flashcards.json"), "{\"cards\":{}}").unwrap();
 
         let created = create_cloud_vault(
             cloud_root.to_str().unwrap(),
@@ -722,6 +703,10 @@ mod tests {
         assert_eq!(
             fs::read_to_string(Path::new(&migrated).join("Notes/Hello.md")).unwrap(),
             "# Hello"
+        );
+        assert_eq!(
+            fs::read_to_string(Path::new(&migrated).join(".monomd-flashcards.json")).unwrap(),
+            "{\"cards\":{}}"
         );
 
         assert!(create_cloud_vault(cloud_root.to_str().unwrap(), "../escape", Some("en")).is_err());

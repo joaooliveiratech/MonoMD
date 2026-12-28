@@ -37,8 +37,13 @@ describe.each(themes)("theme %s readability", (name) => {
     ["syn-comment", 4.5],
     ["accent", 4.5],
     ["tag-fg", 4.5],
+    ["h1-color", 7],
     ["h3-color", 4.5],
     ["h4-color", 4.5],
+    ["status-success", 4.5],
+    ["status-warn", 4.5],
+    ["status-info", 4.5],
+    ["status-purple", 4.5],
   ];
   for (const [token, min] of checks) {
     it(`${token} >= ${min}:1 on all surfaces`, () => {

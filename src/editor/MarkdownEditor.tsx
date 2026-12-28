@@ -13,7 +13,7 @@ import {
   moveLineUp,
 } from "@codemirror/commands";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
-import { languages } from "@codemirror/language-data";
+import { CURATED_CODE_LANGUAGES } from "./codeLanguages";
 import { autocompletion } from "@codemirror/autocomplete";
 import { searchKeymap, selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
 import {
@@ -54,6 +54,8 @@ import {
   exitCodeBlockModEnter,
   extractWikilinkAtPos,
   foldAllHeadings,
+  getMermaidSvgForElement,
+  hasQueryOrFrontmatterBlock,
   isLineInCachedCodeBlock,
   isTrailingBlockLine,
   mapFoldedLinesAcrossChanges,
@@ -67,7 +69,13 @@ import {
   unfoldAllHeadings,
   unfoldPosition,
 } from "./livePreview";
+import { buildNoteKeySet } from "../markdown/html";
 import { createFocusModeExtensions, setFocusModeEffect } from "./focusMode";
+import {
+  formatSmartUrlSelection,
+  isPositionInsideCodeOrFrontmatter,
+  resolveSmartPaste,
+} from "./smartPaste";
 import {
   loadKeymapModeExtension,
   type EditorKeymapMode,
@@ -112,6 +120,7 @@ export interface MarkdownEditorHandle {
   getCursorLine: () => { line: number; text: string } | null;
   getContent: () => string | null;
   flushContent: () => string | null;
+  discardPendingChanges: () => void;
   foldAll: () => void;
   unfoldAll: () => void;
   toggleFold: () => void;
@@ -128,12 +137,13 @@ interface MarkdownEditorProps {
   assets: Record<string, string>;
   foldedLines: number[];
   focusMode?: boolean;
+  smartPaste?: boolean;
   editorKeymap?: EditorKeymapMode;
   onVimModeChange?: (mode: VimModeLabel | null) => void;
   editorShortcuts: Record<EditorShortcutId, string>;
   customShortcuts: CustomShortcutAction[];
   autoFocus?: boolean;
-  onChange: (next: string) => void;
+  onChange: (next: string, sourceNotePath?: string) => void;
   onFoldedLinesChange: (lines: number[]) => void;
   onFollowLink: (target: string) => void;
   onClickTag: (tag: string) => void;
@@ -188,15 +198,6 @@ function addCursorVertically(view: EditorView, direction: -1 | 1): boolean {
     scrollIntoView: true,
   });
   return true;
-}
-
-function buildNoteKeySet(notes: NoteMeta[]): Set<string> {
-  const set = new Set<string>();
-  for (const n of notes) {
-    set.add(n.name.toLowerCase());
-    set.add(n.path.replace(/\.md$/i, "").toLowerCase());
-  }
-  return set;
 }
 
 function setsEqual(a: Set<string>, b: Set<string>): boolean {
@@ -500,6 +501,7 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
       assets,
       foldedLines,
       focusMode = false,
+      smartPaste = true,
       editorKeymap = "default",
       onVimModeChange,
       editorShortcuts,
@@ -529,6 +531,8 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
     const placeholderCompartment = useRef(new Compartment());
     const modeRef = useRef<EditorMode>(mode);
     const focusModeRef = useRef<boolean>(focusMode);
+    const smartPasteRef = useRef<boolean>(smartPaste);
+    const bypassSmartPasteRef = useRef<boolean>(false);
     const notesRef = useRef<NoteMeta[]>(notes);
     const tagsRef = useRef<string[]>(tags);
     const assetsRef = useRef<Record<string, string>>(assets);
@@ -598,12 +602,16 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
 
     modeRef.current = mode;
     focusModeRef.current = focusMode;
+    smartPasteRef.current = smartPaste;
     notesRef.current = notes;
     tagsRef.current = tags;
     assetsRef.current = assets;
     foldedLinesRef.current = foldedLines;
     shortcutsRef.current = editorShortcuts;
     customShortcutsRef.current = customShortcuts;
+    const onVimModeChangeRef = useRef(onVimModeChange);
+    onVimModeChangeRef.current = onVimModeChange;
+    const activeMountedNotePathRef = useRef(notePath);
     onChangeRef.current = onChange;
     onFoldedLinesChangeRef.current = onFoldedLinesChange;
     onFollowLinkRef.current = onFollowLink;
@@ -708,6 +716,31 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
           run: (view) => {
             const ln = view.state.doc.lineAt(view.state.selection.main.head).number;
             return toggleFoldAtLine(view, ln);
+          },
+        },
+        {
+          key: "Mod-Shift-v",
+          run: (view) => {
+            if (typeof navigator !== "undefined" && navigator.clipboard?.readText) {
+              void navigator.clipboard
+                .readText()
+                .then((plain) => {
+                  if (!plain || viewRef.current !== view) return;
+                  const normalized = plain.replace(/\r\n?/g, "\n");
+                  const spec = view.state.changeByRange((range) => ({
+                    changes: { from: range.from, to: range.to, insert: normalized },
+                    range: EditorSelection.cursor(range.from + normalized.length),
+                  }));
+                  view.dispatch(spec, {
+                    scrollIntoView: true,
+                    annotations: Transaction.userEvent.of("input.paste"),
+                  });
+                })
+                .catch(() => {});
+              return true;
+            }
+            bypassSmartPasteRef.current = true;
+            return false;
           },
         },
         {
@@ -932,9 +965,16 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
         if (hasUnemittedDocRef.current || text !== lastEmittedContentRef.current) {
           hasUnemittedDocRef.current = false;
           recordEmittedContent(text);
-          onChangeRef.current(text);
+          onChangeRef.current(text, activeMountedNotePathRef.current);
         }
         return text;
+      },
+      discardPendingChanges() {
+        if (pendingContentEmitRef.current !== null) {
+          window.clearTimeout(pendingContentEmitRef.current);
+          pendingContentEmitRef.current = null;
+        }
+        hasUnemittedDocRef.current = false;
       },
       foldAll() {
         const view = viewRef.current;
@@ -1011,14 +1051,26 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
           const { coords, containerRect, parsed: p } = measured;
           const topSpace = coords.top - containerRect.top;
           const y = topSpace < 44 ? Math.max(8, coords.bottom - containerRect.top + 8) : topSpace - 38;
-          setTableBar({
-            visible: true,
-            x: Math.max(16, Math.min(coords.left - containerRect.left, containerRect.width - 340)),
-            y: Math.max(8, y),
-            col: p.cursorCol,
-            colCount: p.headers.length,
-            align: p.alignments[p.cursorCol] || "left",
-          });
+          const nextX = Math.max(16, Math.min(coords.left - containerRect.left, containerRect.width - 340));
+          const nextY = Math.max(8, y);
+          const nextAlign = p.alignments[p.cursorCol] || "left";
+          setTableBar((prev) =>
+            prev.visible &&
+            prev.x === nextX &&
+            prev.y === nextY &&
+            prev.col === p.cursorCol &&
+            prev.colCount === p.headers.length &&
+            prev.align === nextAlign
+              ? prev
+              : {
+                  visible: true,
+                  x: nextX,
+                  y: nextY,
+                  col: p.cursorCol,
+                  colCount: p.headers.length,
+                  align: nextAlign,
+                }
+          );
         },
       });
     };
@@ -1059,14 +1111,16 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
             topSpace < 48
               ? Math.min(containerRect.height - 40, coords.bottom - containerRect.top + 8)
               : topSpace - 42;
-          setToolbar({
-            visible: true,
-            x: Math.max(
-              16,
-              Math.min(coords.left - containerRect.left, containerRect.width - 216)
-            ),
-            y: Math.max(8, y),
-          });
+          const nextX = Math.max(
+            16,
+            Math.min(coords.left - containerRect.left, containerRect.width - 216)
+          );
+          const nextY = Math.max(8, y);
+          setToolbar((prev) =>
+            prev.visible && prev.x === nextX && prev.y === nextY
+              ? prev
+              : { visible: true, x: nextX, y: nextY }
+          );
         },
       });
     };
@@ -1096,6 +1150,13 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
 
     useEffect(() => {
       if (!containerRef.current) return;
+      const mountedNotePath = notePath;
+      const mountedOnChange = onChangeRef.current;
+      activeMountedNotePathRef.current = mountedNotePath;
+      setToolbarFocused(false);
+      setToolbar((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+      setTableBar((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+      setIsDragOver(false);
 
       const startState = EditorState.create({
         doc: content,
@@ -1107,7 +1168,7 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
           highlightActiveLine(),
           EditorView.lineWrapping,
           placeholderCompartment.current.of(placeholder(t("editor.placeholder"))),
-          markdown({ base: markdownLanguage, codeLanguages: languages }),
+          markdown({ base: markdownLanguage, codeLanguages: CURATED_CODE_LANGUAGES }),
           autocompletion({
             override: [
               createVaultAutocomplete(
@@ -1142,16 +1203,14 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
           EditorView.domEventHandlers({
             mousedown: (event, view) => {
               const targetEl = event.target as HTMLElement | null;
-              const mermaidEl = targetEl?.closest?.("[data-mermaid-svg]") as HTMLElement | null;
-              if (mermaidEl && onOpenMermaidRef.current) {
-                const svg = mermaidEl.getAttribute("data-mermaid-svg");
+              const mermaidSvg = getMermaidSvgForElement(targetEl);
+              if (mermaidSvg && onOpenMermaidRef.current) {
+                const triggerEl = targetEl?.closest?.("[data-mermaid-trigger]") as HTMLElement | null;
                 const title =
-                  mermaidEl.getAttribute("data-mermaid-title") || t("editor.mermaidTitle");
-                if (svg) {
-                  event.preventDefault();
-                  onOpenMermaidRef.current(svg, title);
-                  return true;
-                }
+                  triggerEl?.getAttribute("data-mermaid-title") || t("editor.mermaidTitle");
+                event.preventDefault();
+                onOpenMermaidRef.current(mermaidSvg, title);
+                return true;
               }
               const openWikiEl = targetEl?.closest?.("[data-open-wikilink]") as HTMLElement | null;
               if (openWikiEl) {
@@ -1292,35 +1351,113 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
               return false;
             },
             paste: (event, view) => {
-              if (!onPasteImageFileRef.current) return false;
-              const items = event.clipboardData?.items;
-              if (!items) return false;
-              const imageFiles: File[] = [];
-              for (let i = 0; i < items.length; i++) {
-                const item = items[i];
-                if (item.kind === "file" && item.type.startsWith("image/")) {
-                  const file = item.getAsFile();
-                  if (file) imageFiles.push(file);
+              const clip = event.clipboardData;
+              if (!clip) return false;
+
+              // 1. Prioritize pasted image files
+              const items = clip.items;
+              if (onPasteImageFileRef.current && items) {
+                const imageFiles: File[] = [];
+                for (let i = 0; i < items.length; i++) {
+                  const item = items[i];
+                  if (item.kind === "file" && item.type.startsWith("image/")) {
+                    const file = item.getAsFile();
+                    if (file) imageFiles.push(file);
+                  }
+                }
+                if (imageFiles.length > 0) {
+                  event.preventDefault();
+                  void (async () => {
+                    try {
+                      const embeds: string[] = [];
+                      for (const f of imageFiles) {
+                        const fileName = await onPasteImageFileRef.current?.(f);
+                        if (fileName) embeds.push(`![[${fileName}]]`);
+                      }
+                      if (embeds.length > 0 && viewRef.current === view) {
+                        const insert = embeds.join("\n");
+                        const { from, to } = view.state.selection.main;
+                        view.dispatch({
+                          changes: { from, to, insert },
+                          selection: { anchor: from + insert.length },
+                          scrollIntoView: true,
+                        });
+                      }
+                    } catch (err) {
+                      console.error("Image paste failed:", err);
+                    }
+                  })();
+                  return true;
                 }
               }
-              if (imageFiles.length === 0) return false;
-              event.preventDefault();
-              void (async () => {
-                const embeds: string[] = [];
-                for (const f of imageFiles) {
-                  const fileName = await onPasteImageFileRef.current?.(f);
-                  if (fileName) embeds.push(`![[${fileName}]]`);
-                }
-                if (embeds.length > 0 && viewRef.current === view) {
-                  const insert = embeds.join("\n");
-                  const { from, to } = view.state.selection.main;
-                  view.dispatch({
-                    changes: { from, to, insert },
-                    selection: { anchor: from + insert.length },
+
+              // 2. Respect explicit plain-text paste bypass
+              if (bypassSmartPasteRef.current) {
+                bypassSmartPasteRef.current = false;
+                return false;
+              }
+              if (!smartPasteRef.current) return false;
+
+              const plainText = clip.getData("text/plain") || "";
+              const html = clip.getData("text/html") || "";
+              const docText = view.state.doc.toString();
+              const ranges = view.state.selection.ranges;
+
+              // 3. Multi-cursor URL wrap over multiple selections
+              if (ranges.length > 1 && plainText && ranges.some((r) => r.from !== r.to)) {
+                let anyWrapped = false;
+                const spec = view.state.changeByRange((range) => {
+                  if (
+                    range.from !== range.to &&
+                    !isPositionInsideCodeOrFrontmatter(docText, range.from, range.to)
+                  ) {
+                    const wrapped = formatSmartUrlSelection(
+                      docText.slice(range.from, range.to),
+                      plainText
+                    );
+                    if (wrapped !== null) {
+                      anyWrapped = true;
+                      return {
+                        changes: { from: range.from, to: range.to, insert: wrapped },
+                        range: EditorSelection.cursor(range.from + wrapped.length),
+                      };
+                    }
+                  }
+                  const fallback = plainText.replace(/\r\n?/g, "\n");
+                  return {
+                    changes: { from: range.from, to: range.to, insert: fallback },
+                    range: EditorSelection.cursor(range.from + fallback.length),
+                  };
+                });
+                if (anyWrapped) {
+                  event.preventDefault();
+                  view.dispatch(spec, {
                     scrollIntoView: true,
+                    annotations: Transaction.userEvent.of("input.paste"),
                   });
+                  return true;
                 }
-              })();
+              }
+
+              // 4. Single-cursor Smart Paste (URL wrap or HTML → Markdown)
+              const { from, to } = view.state.selection.main;
+              const smart = resolveSmartPaste({
+                docText,
+                from,
+                to,
+                plainText,
+                html,
+                enabled: smartPasteRef.current,
+              });
+              if (!smart) return false;
+
+              event.preventDefault();
+              view.dispatch({
+                changes: { from, to, insert: smart.text },
+                selection: { anchor: from + smart.text.length },
+                scrollIntoView: true,
+                annotations: Transaction.userEvent.of("input.paste"),
+              });
               return true;
             },
             dragover: (event) => {
@@ -1352,19 +1489,23 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
                 view.posAtCoords({ x: event.clientX, y: event.clientY }) ??
                 view.state.selection.main.head;
               void (async () => {
-                const embeds: string[] = [];
-                for (const f of imageFiles) {
-                  const fileName = await onPasteImageFileRef.current?.(f);
-                  if (fileName) embeds.push(`![[${fileName}]]`);
-                }
-                if (embeds.length > 0 && viewRef.current === view) {
-                  const insert = embeds.join("\n");
-                  const safePos = Math.min(dropPos, view.state.doc.length);
-                  view.dispatch({
-                    changes: { from: safePos, to: safePos, insert },
-                    selection: { anchor: safePos + insert.length },
-                    scrollIntoView: true,
-                  });
+                try {
+                  const embeds: string[] = [];
+                  for (const f of imageFiles) {
+                    const fileName = await onPasteImageFileRef.current?.(f);
+                    if (fileName) embeds.push(`![[${fileName}]]`);
+                  }
+                  if (embeds.length > 0 && viewRef.current === view) {
+                    const insert = embeds.join("\n");
+                    const safePos = Math.min(dropPos, view.state.doc.length);
+                    view.dispatch({
+                      changes: { from: safePos, to: safePos, insert },
+                      selection: { anchor: safePos + insert.length },
+                      scrollIntoView: true,
+                    });
+                  }
+                } catch (err) {
+                  console.error("Image drop failed:", err);
                 }
               })();
               return true;
@@ -1386,7 +1527,7 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
                 hasUnemittedDocRef.current = false;
                 const nextDoc = currentView.state.doc.toString();
                 recordEmittedContent(nextDoc);
-                onChangeRef.current(nextDoc);
+                mountedOnChange(nextDoc, mountedNotePath);
               }, 90);
 
               if (canonicalFoldedLinesRef.current.length > 0) {
@@ -1524,7 +1665,7 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
           hasUnemittedDocRef.current = false;
           const nextDoc = view.state.doc.toString();
           recordEmittedContent(nextDoc);
-          onChangeRef.current(nextDoc);
+          mountedOnChange(nextDoc, mountedNotePath);
         }
         isPointerSelectingRef.current = false;
         window.removeEventListener("mouseup", finishPointerSelection);
@@ -1585,16 +1726,21 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
       const view = viewRef.current;
       if (!view) return;
       let active = true;
-      void loadKeymapModeExtension(editorKeymap, onVimModeChange).then((ext) => {
+      void loadKeymapModeExtension(editorKeymap, (lbl) => {
+        if (active && viewRef.current === view) {
+          onVimModeChangeRef.current?.(lbl);
+        }
+      }).then(({ extension, initialVimMode }) => {
         if (!active || viewRef.current !== view) return;
+        onVimModeChangeRef.current?.(initialVimMode);
         view.dispatch({
-          effects: keymapModeCompartment.current.reconfigure(ext),
+          effects: keymapModeCompartment.current.reconfigure(extension),
         });
       });
       return () => {
         active = false;
       };
-    }, [editorKeymap, notePath, onVimModeChange]);
+    }, [editorKeymap, notePath]);
 
     const prevModeForEffectRef = useRef<EditorMode>(mode);
     useEffect(() => {
@@ -1616,7 +1762,10 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
       });
     }, [mode]);
 
+    const prevFocusForEffectRef = useRef<boolean>(focusMode);
     useEffect(() => {
+      if (prevFocusForEffectRef.current === focusMode) return;
+      prevFocusForEffectRef.current = focusMode;
       const view = viewRef.current;
       if (!view) return;
       view.dispatch({ effects: setFocusModeEffect.of(focusMode) });
@@ -1629,10 +1778,7 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
       const prevKeys = lastDispatchedNoteKeysRef.current;
       const keysChanged = !prevKeys || !setsEqual(prevKeys, nextKeys);
       lastDispatchedNoteKeysRef.current = nextKeys;
-      const doc = view.state.doc;
-      const hasFrontmatter = doc.lines > 0 && doc.line(1).text.trim() === "---";
-      const needsVaultNotes =
-        keysChanged || hasFrontmatter || doc.toString().includes("```query");
+      const needsVaultNotes = keysChanged || hasQueryOrFrontmatterBlock(view.state);
       if (!keysChanged && !needsVaultNotes) return;
       const effects = keysChanged
         ? [setExistingNotesEffect.of(nextKeys), setVaultNotesEffect.of(notes)]
@@ -1651,7 +1797,10 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
       view.dispatch({ effects: setVaultAssetsEffect.of({ assets, notePath }) });
     }, [assets, notePath]);
 
+    const prevLangForEffectRef = useRef(lang);
     useEffect(() => {
+      if (prevLangForEffectRef.current === lang) return;
+      prevLangForEffectRef.current = lang;
       const view = viewRef.current;
       if (!view) return;
       view.dispatch({
@@ -1659,7 +1808,15 @@ export const MarkdownEditor = memo(forwardRef<MarkdownEditorHandle, MarkdownEdit
       });
     }, [lang]);
 
+    const prevShortcutsRef = useRef({ editorShortcuts, customShortcuts });
     useEffect(() => {
+      if (
+        prevShortcutsRef.current.editorShortcuts === editorShortcuts &&
+        prevShortcutsRef.current.customShortcuts === customShortcuts
+      ) {
+        return;
+      }
+      prevShortcutsRef.current = { editorShortcuts, customShortcuts };
       const view = viewRef.current;
       if (!view) return;
       view.dispatch({

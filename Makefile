@@ -6,7 +6,7 @@ ifeq ($(strip $(CODESIGN_IDENTITY)),)
 	CODESIGN_IDENTITY := -
 endif
 
-.PHONY: dev test build install install-bundle uninstall
+.PHONY: dev test lint build install install-bundle uninstall
 
 dev:
 	npx tauri dev
@@ -14,6 +14,10 @@ dev:
 test:
 	npm test
 	cd src-tauri && cargo test
+
+lint:
+	npm run typecheck
+	cd src-tauri && cargo clippy --all-targets -- -D warnings
 
 build:
 	npx tauri build --bundles app

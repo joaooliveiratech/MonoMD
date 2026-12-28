@@ -230,6 +230,117 @@ export function computeCanvasBounds(
   return { minX, minY, maxX, maxY };
 }
 
+export const CANVAS_GRID_SIZE = 28;
+
+export function snapToGrid(value: number, gridSize = CANVAS_GRID_SIZE): number {
+  if (gridSize <= 1) return Math.round(value);
+  return Math.round(value / gridSize) * gridSize;
+}
+
+export function computeEdgeMidpoint(
+  p0: { x: number; y: number },
+  cp1: { x: number; y: number },
+  cp2: { x: number; y: number },
+  p3: { x: number; y: number }
+): { x: number; y: number } {
+  return {
+    x: 0.125 * p0.x + 0.375 * cp1.x + 0.375 * cp2.x + 0.125 * p3.x,
+    y: 0.125 * p0.y + 0.375 * cp1.y + 0.375 * cp2.y + 0.125 * p3.y,
+  };
+}
+
+export function nodesInSelectionRect(
+  nodes: CanvasNode[],
+  rect: { x1: number; y1: number; x2: number; y2: number }
+): string[] {
+  const minX = Math.min(rect.x1, rect.x2);
+  const maxX = Math.max(rect.x1, rect.x2);
+  const minY = Math.min(rect.y1, rect.y2);
+  const maxY = Math.max(rect.y1, rect.y2);
+  const hit: string[] = [];
+  for (const n of nodes) {
+    const intersects =
+      n.x <= maxX && n.x + n.width >= minX && n.y <= maxY && n.y + n.height >= minY;
+    if (intersects) hit.push(n.id);
+  }
+  return hit;
+}
+
+export type CanvasAlignMode =
+  | "left"
+  | "center-x"
+  | "right"
+  | "top"
+  | "center-y"
+  | "bottom"
+  | "distribute-x"
+  | "distribute-y";
+
+export function alignCanvasNodes(
+  nodes: CanvasNode[],
+  selectedIds: ReadonlySet<string>,
+  mode: CanvasAlignMode
+): CanvasNode[] {
+  const selected = nodes.filter((n) => selectedIds.has(n.id));
+  if (selected.length < 2) return nodes;
+
+  const updates = new Map<string, { x: number; y: number }>();
+
+  if (mode === "left") {
+    const targetX = Math.min(...selected.map((n) => n.x));
+    for (const n of selected) updates.set(n.id, { x: targetX, y: n.y });
+  } else if (mode === "right") {
+    const targetRight = Math.max(...selected.map((n) => n.x + n.width));
+    for (const n of selected) updates.set(n.id, { x: targetRight - n.width, y: n.y });
+  } else if (mode === "center-x") {
+    const minX = Math.min(...selected.map((n) => n.x));
+    const maxX = Math.max(...selected.map((n) => n.x + n.width));
+    const midX = (minX + maxX) / 2;
+    for (const n of selected) updates.set(n.id, { x: Math.round(midX - n.width / 2), y: n.y });
+  } else if (mode === "top") {
+    const targetY = Math.min(...selected.map((n) => n.y));
+    for (const n of selected) updates.set(n.id, { x: n.x, y: targetY });
+  } else if (mode === "bottom") {
+    const targetBottom = Math.max(...selected.map((n) => n.y + n.height));
+    for (const n of selected) updates.set(n.id, { x: n.x, y: targetBottom - n.height });
+  } else if (mode === "center-y") {
+    const minY = Math.min(...selected.map((n) => n.y));
+    const maxY = Math.max(...selected.map((n) => n.y + n.height));
+    const midY = (minY + maxY) / 2;
+    for (const n of selected) updates.set(n.id, { x: n.x, y: Math.round(midY - n.height / 2) });
+  } else if (mode === "distribute-x" && selected.length >= 3) {
+    const ordered = [...selected].sort((a, b) => a.x - b.x);
+    const first = ordered[0];
+    const last = ordered[ordered.length - 1];
+    const totalWidths = ordered.reduce((sum, n) => sum + n.width, 0);
+    const totalSpan = last.x + last.width - first.x;
+    const gap = (totalSpan - totalWidths) / (ordered.length - 1);
+    let cursor = first.x;
+    for (const n of ordered) {
+      updates.set(n.id, { x: Math.round(cursor), y: n.y });
+      cursor += n.width + gap;
+    }
+  } else if (mode === "distribute-y" && selected.length >= 3) {
+    const ordered = [...selected].sort((a, b) => a.y - b.y);
+    const first = ordered[0];
+    const last = ordered[ordered.length - 1];
+    const totalHeights = ordered.reduce((sum, n) => sum + n.height, 0);
+    const totalSpan = last.y + last.height - first.y;
+    const gap = (totalSpan - totalHeights) / (ordered.length - 1);
+    let cursor = first.y;
+    for (const n of ordered) {
+      updates.set(n.id, { x: n.x, y: Math.round(cursor) });
+      cursor += n.height + gap;
+    }
+  }
+
+  if (updates.size === 0) return nodes;
+  return nodes.map((n) => {
+    const u = updates.get(n.id);
+    return u ? { ...n, x: u.x, y: u.y } : n;
+  });
+}
+
 export function isCanvasPath(path: string | null | undefined): boolean {
   return Boolean(path && path.toLowerCase().endsWith(".canvas"));
 }

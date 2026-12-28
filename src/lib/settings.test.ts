@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_EDITOR_SHORTCUTS,
+  DEFAULT_SHORTCUTS,
   eventToShortcut,
   formatShortcut,
   matchesShortcut,
@@ -82,5 +84,55 @@ describe("settings & keybindings", () => {
     const parsed = parsePersistedBundle(raw);
     expect(parsed?.workspaces["/tmp/vault"]?.bookmarks).toEqual(["A.md", "B.md"]);
     expect(parsed?.workspaces["/tmp/vault"]?.recentNotes).toEqual(["A.md", "C.md"]);
+  });
+
+  it("has zero shortcut collisions across default app and editor shortcuts", () => {
+    const seen = new Map<string, string>();
+    const collisions: string[] = [];
+    for (const [id, combo] of Object.entries(DEFAULT_SHORTCUTS)) {
+      if (!combo) continue;
+      if (seen.has(combo)) collisions.push(`${combo}: ${seen.get(combo)} vs app.${id}`);
+      else seen.set(combo, `app.${id}`);
+    }
+    for (const [id, combo] of Object.entries(DEFAULT_EDITOR_SHORTCUTS)) {
+      if (!combo) continue;
+      if (seen.has(combo)) collisions.push(`${combo}: ${seen.get(combo)} vs editor.${id}`);
+      else seen.set(combo, `editor.${id}`);
+    }
+    expect(collisions).toEqual([]);
+  });
+
+  it("does not match Ctrl+key against Mod+key on macOS so Vim/Emacs bindings stay intact", () => {
+    expect(matchesShortcut(fakeKeyEvent({ key: "w", ctrlKey: true }), "Mod+W")).toBe(false);
+    expect(matchesShortcut(fakeKeyEvent({ key: "e", ctrlKey: true }), "Mod+E")).toBe(false);
+    expect(matchesShortcut(fakeKeyEvent({ key: "w", metaKey: true }), "Mod+W")).toBe(true);
+  });
+
+  it("preserves bookmarkGroups and bookmarkItems in parsePersistedBundle", () => {
+    const raw = JSON.stringify({
+      version: 1,
+      lastVaultPath: "/tmp/vault",
+      settings: {},
+      workspaces: {
+        "/tmp/vault": {
+          openTabs: ["A.md"],
+          pinnedTabs: [],
+          activePath: "A.md",
+          expandedDirs: [],
+          bookmarks: ["A.md"],
+          bookmarkGroups: [{ id: "g1", name: "Pinned", collapsed: false }],
+          bookmarkItems: [
+            { id: "b1", kind: "search", title: "TODOs", query: "TODO", groupId: "g1", createdAt: 1 },
+          ],
+          recentNotes: ["A.md"],
+        },
+      },
+    });
+    const parsed = parsePersistedBundle(raw);
+    expect(parsed?.workspaces["/tmp/vault"]?.bookmarkGroups).toEqual([
+      { id: "g1", name: "Pinned", collapsed: false },
+    ]);
+    expect(parsed?.workspaces["/tmp/vault"]?.bookmarkItems).toHaveLength(1);
+    expect(parsed?.workspaces["/tmp/vault"]?.bookmarkItems?.[0]?.query).toBe("TODO");
   });
 });

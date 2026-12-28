@@ -10,6 +10,8 @@ import {
 } from "lucide-react";
 import { gitNoteContentAt, gitNoteDiff, gitNoteHistory } from "../lib/vaultApi";
 import { applyHunkRestore, computeSideBySideDiff, type DiffHunk } from "../lib/diff";
+import { getNoteDisplayName } from "../lib/paths";
+import { ModalShell } from "./ui/ModalShell";
 import type { NoteVersionEntry } from "../types";
 import { t, useLanguage } from "../i18n";
 
@@ -38,7 +40,7 @@ export function NoteHistoryModal({
   const [error, setError] = useState<string | null>(null);
   const [selectedHash, setSelectedHash] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<"side-by-side" | "unified">("side-by-side");
-  const [oldContent, setOldContent] = useState<string>("");
+  const [oldContent, setOldContent] = useState<string | null>(null);
   const [diffText, setDiffText] = useState<string>("");
   const [diffLoading, setDiffLoading] = useState(false);
   const [confirmingRestore, setConfirmingRestore] = useState(false);
@@ -71,11 +73,12 @@ export function NoteHistoryModal({
   useEffect(() => {
     if (!open || !vaultPath || !notePath || !selectedHash) {
       setDiffText("");
-      setOldContent("");
+      setOldContent(null);
       return;
     }
     let active = true;
     setDiffLoading(true);
+    setOldContent(null);
     setConfirmingRestore(false);
     Promise.all([
       gitNoteContentAt(vaultPath, notePath, selectedHash),
@@ -91,7 +94,7 @@ export function NoteHistoryModal({
       .catch((err) => {
         if (active) {
           setDiffText(String(err));
-          setOldContent("");
+          setOldContent(null);
           setDiffLoading(false);
         }
       });
@@ -100,20 +103,26 @@ export function NoteHistoryModal({
     };
   }, [open, vaultPath, notePath, selectedHash]);
 
-  const sideBySide = useMemo(
-    () => computeSideBySideDiff(oldContent, currentContent),
-    [oldContent, currentContent]
-  );
+  const sideBySide = useMemo(() => {
+    if (!open || viewMode !== "side-by-side" || !selectedHash || oldContent === null) {
+      return { rows: [], hunks: [] };
+    }
+    return computeSideBySideDiff(oldContent, currentContent);
+  }, [open, viewMode, selectedHash, oldContent, currentContent]);
 
   if (!open) return null;
 
   const selectedEntry = entries.find((e) => e.full_hash === selectedHash) || null;
-  const noteName = notePath.split("/").pop()?.replace(/\.md$/i, "") || notePath;
+  const noteName = getNoteDisplayName(notePath);
+  const canRestore = Boolean(selectedEntry && !diffLoading && oldContent !== null);
 
   const handleConfirmRestore = async () => {
-    if (!selectedEntry) return;
+    if (!selectedEntry || diffLoading) return;
     try {
-      const restored = oldContent || (await gitNoteContentAt(vaultPath, notePath, selectedEntry.full_hash));
+      const restored =
+        oldContent !== null
+          ? oldContent
+          : await gitNoteContentAt(vaultPath, notePath, selectedEntry.full_hash);
       onRestoreContent(restored, selectedEntry.short_hash);
       onClose();
     } catch (err) {
@@ -139,20 +148,12 @@ export function NoteHistoryModal({
   const seenHunks = new Set<number>();
 
   return (
-    <div className="modal-backdrop" onMouseDown={onClose}>
-      <div
-        className="modal-card dataview-modal history-modal history-modal-wide"
-        role="dialog"
-        aria-modal="true"
-        aria-label={t("history.modalTitle", { name: noteName })}
-        onMouseDown={(e) => e.stopPropagation()}
-        onKeyDown={(e) => {
-          if (e.key === "Escape") {
-            e.preventDefault();
-            onClose();
-          }
-        }}
-      >
+    <ModalShell
+      open={open}
+      onClose={onClose}
+      ariaLabel={t("history.modalTitle", { name: noteName })}
+      cardClassName="modal-card dataview-modal history-modal history-modal-wide"
+    >
         <div className="dataview-modal-header">
           <div className="dataview-modal-title">
             <History size={16} />
@@ -186,6 +187,7 @@ export function NoteHistoryModal({
               <button
                 type="button"
                 className="dataview-copy-btn"
+                disabled={!canRestore}
                 onClick={() => setConfirmingRestore(true)}
               >
                 <RotateCcw size={13} />
@@ -200,6 +202,7 @@ export function NoteHistoryModal({
                 <button
                   type="button"
                   className="btn-primary history-confirm-btn"
+                  disabled={!canRestore}
                   onClick={() => void handleConfirmRestore()}
                 >
                   {t("history.restoreConfirmYes")}
@@ -368,7 +371,6 @@ export function NoteHistoryModal({
             </>
           )}
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -14,6 +14,7 @@ import {
 import { t, useLanguage } from "../i18n";
 import { expandCommitMessage } from "../lib/gitSchedule";
 import { getGitStatus, gitCommitAndPush, gitPull } from "../lib/vaultApi";
+import { ModalShell } from "./ui/ModalShell";
 import type { GitStatus, GitSyncConfig, GitSyncLogEntry } from "../types";
 
 interface GitCommitModalProps {
@@ -41,11 +42,22 @@ export function GitCommitModal({
   const [working, setWorking] = useState(false);
   const [message, setMessage] = useState("");
   const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const requestIdRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const refreshStatus = useCallback(async () => {
+    const reqId = ++requestIdRef.current;
     setLoading(true);
     try {
       const st = await getGitStatus(vaultPath);
+      if (!mountedRef.current || reqId !== requestIdRef.current) return;
       setStatus(st);
       setMessage((prev) =>
         prev.trim()
@@ -53,26 +65,18 @@ export function GitCommitModal({
           : expandCommitMessage(gitConfig.commitTemplate, st.changed_files.length)
       );
     } catch (err) {
+      if (!mountedRef.current || reqId !== requestIdRef.current) return;
       setFeedback({ kind: "err", text: t("git.msg.error", { error: String(err) }) });
     } finally {
-      setLoading(false);
+      if (mountedRef.current && reqId === requestIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [vaultPath, gitConfig.commitTemplate]);
 
   useEffect(() => {
     void refreshStatus();
   }, [refreshStatus]);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
 
   const handleRun = async (push: boolean) => {
     if (!status?.is_repo || working) return;
@@ -151,14 +155,12 @@ export function GitCommitModal({
   const canPush = Boolean(status?.is_repo && status?.has_remote && (hasChanges || hasAhead) && !working);
 
   return (
-    <div
-      className="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label={t("gitModal.title")}
-      onMouseDown={onClose}
+    <ModalShell
+      open={true}
+      onClose={onClose}
+      ariaLabel={t("gitModal.title")}
+      cardClassName="git-commit-modal"
     >
-      <div className="git-commit-modal" onMouseDown={(e) => e.stopPropagation()}>
         <div className="git-modal-header">
           <div className="git-modal-title-wrap">
             <GitBranch size={15} />
@@ -275,6 +277,11 @@ export function GitCommitModal({
                         <span className="truncate">{f.path}</span>
                       </div>
                     ))}
+                    {status.changed_files.length > 40 && (
+                      <div className="git-change-row" style={{ opacity: 0.7 }}>
+                        +{status.changed_files.length - 40}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -290,7 +297,11 @@ export function GitCommitModal({
                   onChange={(e) => setMessage(e.target.value)}
                   placeholder={t("gitModal.messagePh")}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter" && (e.metaKey || e.ctrlKey || !e.shiftKey)) {
+                    if (
+                      e.key === "Enter" &&
+                      (e.metaKey || e.ctrlKey) &&
+                      !e.nativeEvent.isComposing
+                    ) {
                       e.preventDefault();
                       if (canPush) void handleRun(true);
                       else if (canCommit) void handleRun(false);
@@ -340,7 +351,6 @@ export function GitCommitModal({
             </>
           )}
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }

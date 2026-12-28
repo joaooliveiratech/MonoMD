@@ -53,14 +53,14 @@ export function HoverTooltip() {
   const [visible, setVisible] = useState(false);
   const [coords, setCoords] = useState<TooltipCoords | null>(null);
   const tooltipRef = useRef<HTMLDivElement | null>(null);
-  const activeElRef = useRef<HTMLElement | null>(null);
+  const activeElRef = useRef<Element | null>(null);
   const showTimerRef = useRef<number | null>(null);
   const hideTimerRef = useRef<number | null>(null);
   const isShownRef = useRef(false);
   const lastHideAtRef = useRef<number>(0);
 
   useEffect(() => {
-    const restoreNativeTitle = (el: HTMLElement | null) => {
+    const restoreNativeTitle = (el: Element | null) => {
       if (!el) return;
       const saved = el.getAttribute("data-tooltip-native");
       if (saved !== null) {
@@ -109,8 +109,13 @@ export function HoverTooltip() {
       }
     };
 
-    const findTooltipTarget = (start: EventTarget | null): HTMLElement | null => {
-      let cur = start instanceof HTMLElement ? start : null;
+    const findTooltipTarget = (start: EventTarget | null): Element | null => {
+      let cur: Element | null =
+        start instanceof Element
+          ? start
+          : start instanceof Node
+            ? start.parentElement
+            : null;
       while (cur) {
         if (
           cur.hasAttribute("data-tooltip") ||

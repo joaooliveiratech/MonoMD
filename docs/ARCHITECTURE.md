@@ -18,7 +18,13 @@ MonoMD/
 │   │   ├── modals.css             # QuickModal, PropertiesTable, Tasks, NoteHistory, Orphans, Calendar, Graph
 │   │   └── sync.css               # Cloud/Git Sync UI, motion, contrast & accessible focus rings
 │   ├── types.ts                   # TypeScript interfaces mirroring Rust IPC structs
+│   ├── markdown/
+│   │   ├── html.ts                # Shared HTML escaping, URL trimming & note-key normalization
+│   │   └── structure.ts           # Shared fence, frontmatter, GFM table & heading parsers
+│   ├── hooks/
+│   │   └── useDismissiblePopover.ts # Reusable outside-click + Escape dismissal hook
 │   ├── components/
+│   │   ├── ui/ModalShell.tsx      # Accessible modal backdrop/dialog with Escape & focus restoration
 │   │   ├── DockPanel.tsx          # Configurable docks, Quick Vault Switcher, DnD tree, Bookmarks, Unlinked Mentions
 │   │   ├── GraphView.tsx          # Spatial-hashed O(N) Canvas graph with ambient motion, magnetism & edge pulses
 │   │   ├── QuickModal.tsx         # Quick Switcher (Bookmarks/Recents), Command Palette, Regex Search & Replace
@@ -35,13 +41,19 @@ MonoMD/
 │   │   ├── MarkdownEditor.tsx     # CodeMirror 6 wrapper, dynamic Vim/Emacs compartment, scroll sync, multi-cursor
 │   │   ├── MarkdownPreview.tsx    # Memoized read-only view (KaTeX, Mermaid, Transclusion, Query, Footnotes)
 │   │   ├── livePreview.ts         # Single-pass block & inline Live Preview, interactive frontmatter & tables
+│   │   ├── codeLanguages.ts       # Curated lazy CodeMirror syntax modes for fenced code blocks
 │   │   ├── keybindingModes.ts     # Lazy-loaded Vim (@replit/codemirror-vim) & native Emacs keymaps
 │   │   ├── mathRenderer.ts        # 100% offline cached KaTeX renderer
 │   │   ├── focusMode.ts           # Focus / Typewriter centering, paragraph dimming, reading time
 │   │   ├── codeUtils.ts           # Offline syntax highlighting & code formatting helpers
 │   │   ├── mermaidRenderer.ts     # Lazy-loaded offline Mermaid diagram-to-SVG renderer
-│   │   └── previewCopy.ts         # Clean rich-text & plain-text copy helpers
+│   │   ├── previewCopy.ts         # Clean rich-text & plain-text copy helpers
+│   │   └── smartPaste.ts          # Offline Smart Paste (URL-over-selection wrap & HTML → Markdown)
 │   ├── lib/
+│   │   ├── paths.ts               # Path normalization, display names, folder sorting & O(1) note lookup
+│   │   ├── dates.ts               # Local YYYY-MM-DD / HH:MM, bytes & locale date-time formatters
+│   │   ├── ids.ts                 # Collision-resistant IDs & FNV-1a 32-bit hashing
+│   │   ├── storageKeys.ts         # Centralized localStorage key registry
 │   │   ├── frontmatter.ts         # Typed YAML frontmatter inference & safe serializer
 │   │   ├── dataview.ts            # Query block parser & VaultIndex filter/sort execution engine
 │   │   ├── transclusion.ts        # Note, heading (#Heading) & block (#^id) extraction & rendering
@@ -56,11 +68,19 @@ MonoMD/
 │
 └── src-tauri/                     # Rust + Tauri 2 backend (release LTO + strip)
     └── src/
-        ├── lib.rs                 # Tauri IPC commands, VaultIndexState (RwLock), async ETag vault-asset://
+        ├── lib.rs                 # Tauri IPC command wiring & lifecycle setup
+        ├── state.rs               # ActiveVault confinement, VaultIndexState (epoch-guarded RwLock), watcher/self-write state
+        ├── menu.rs                # Localized native macOS/desktop application menus (EN / PT-BR)
+        ├── protocol.rs            # Async ETag-validated vault-asset:// URI protocol handler
+        ├── watcher.rs             # Debounced filesystem watcher with incremental batch index updates
+        ├── util.rs                # Shared image allow-list, MIME types, percent-decoding & PATH helpers
         ├── vault.rs               # Sandboxed filesystem I/O, safe_resolve, atomic writes, OS Trash deletion
-        ├── indexer.rs             # In-RAM VaultCache, incremental upsert/remove, RAM search/replace, tasks, mentions, orphans
-        ├── cloud.rs               # Fast active cloud root matcher & safe cloud vault migration
-        └── git_sync.rs            # Porcelain-v2 Git status, local config batching, per-note history/diff/restore
+        ├── indexer.rs             # In-RAM VaultCache (Arc<VaultIndex>), incremental upsert/remove, RAM search/replace, tasks, mentions, orphans
+        ├── related.rs             # 100% offline BM25 + tag IDF + graph co-citation related-notes engine
+        ├── search_query.rs        # Structured query operator parser & evaluator (tag:, folder:, prop:, has:, is:orphan, -exclude)
+        ├── cloud.rs               # Unified CloudStorage/legacy provider detection & safe cloud vault migration
+        ├── git_sync.rs            # Porcelain-v2 Git status, parallel auth detection, per-note history/diff/restore
+        └── quick_capture.rs       # macOS Carbon global hotkey registration for Quick Capture floating window
 ```
 
 ---
@@ -71,6 +91,6 @@ MonoMD/
 2. **In-RAM `VaultCache` (`RwLock<Option<VaultCache>>`):** Note saves, creations, deletions, task toggles, and mention linkings update the cached index incrementally in RAM without full-disk re-walks. Global search, regex search, unlinked mentions, task aggregation, and orphan detection run directly in RAM (`< 1 ms`).
 3. **Vault Sandboxing (`vault::safe_resolve`):** Every vault-relative path passed from the frontend is canonicalized and verified to remain strictly inside the active vault root, rejecting `..` traversal, absolute paths, and symlink escapes.
 4. **Async `vault-asset://` Protocol with ETag Validation:** Local vault images are served asynchronously via `register_asynchronous_uri_scheme_protocol` + `spawn_blocking` with strict image extension allow-listing and `ETag` / `304 Not Modified` validation so overwritten images never serve stale cache.
-5. **Safe Deletion & Atomic Persistence:** Notes and application state (`state.json.tmp` → `state.json`) use atomic write-and-rename semantics. Deleting notes, folders, or orphan attachments moves them to macOS Trash via Finder (`osascript`) with safe fallback.
+5. **Safe Deletion & Atomic Persistence:** Notes and application state (`state.json.tmp` → `state.json`) use atomic write-and-rename semantics. Deleting notes, folders, or orphan attachments moves them safely to OS Trash via the native `trash` crate and fails explicitly rather than silently falling back to permanent deletion.
 6. **CodeMirror 6 & React Performance:** Single-pass document structure & block parsing in `livePreview.ts`, `eq()` on all widgets, ref-stabilized IPC callbacks, `React.memo` on preview blocks, `React.lazy` on heavy modals/views, and Vite `manualChunks`.
 7. **Bilingual Parity & Theme Contrast:** Automated Vitest suites enforce 100% EN/PT-BR key parity (`src/i18n/index.test.ts`) and WCAG contrast ratios across all 8 themes (`src/lib/themeContrast.test.ts`).

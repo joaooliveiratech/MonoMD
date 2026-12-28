@@ -1,8 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Clock, Command, FileCode2, FilePlus, FileText, Replace, Search, Star } from "lucide-react";
+import { BookmarkPlus, Clock, Command, FileCode2, FilePlus, FileText, Replace, Search, Star } from "lucide-react";
 import { fuzzyFilter } from "../lib/fuzzy";
+import { extractSortedFolders } from "../lib/paths";
+import { ModalShell } from "./ui/ModalShell";
 import { t, useLanguage } from "../i18n";
 import type { NoteMeta, ReplaceResult, SearchMatch, SearchOptions } from "../types";
+
+const MAX_SWITCHER_ITEMS = 120;
+const SEARCH_OPERATOR_CHIPS = [
+  "tag:#",
+  "folder:",
+  "status:",
+  "has:open-task",
+  "is:orphan",
+  "title:",
+  "-",
+] as const;
 
 export interface PaletteCommand {
   id: string;
@@ -21,6 +34,7 @@ export type ModalKind =
 
 interface QuickModalProps {
   kind: ModalKind;
+  initialQuery?: string;
   notes: NoteMeta[];
   allTags?: string[];
   bookmarks?: string[];
@@ -30,6 +44,7 @@ interface QuickModalProps {
   commands: PaletteCommand[];
   onSearchVault: (options: SearchOptions) => Promise<SearchMatch[]>;
   onReplaceInVault?: (options: SearchOptions, replacement: string) => Promise<ReplaceResult>;
+  onSaveSearch?: (query: string) => void;
   onSelectNote: (relPath: string, line?: number) => void;
   onCreateNoteByName: (name: string) => void;
   onSelectTemplate?: (templateNote: NoteMeta, mode: "insert" | "new") => void;
@@ -38,6 +53,7 @@ interface QuickModalProps {
 
 export function QuickModal({
   kind,
+  initialQuery = "",
   notes,
   allTags = [],
   bookmarks = [],
@@ -47,13 +63,14 @@ export function QuickModal({
   commands,
   onSearchVault,
   onReplaceInVault,
+  onSaveSearch,
   onSelectNote,
   onCreateNoteByName,
   onSelectTemplate,
   onClose,
 }: QuickModalProps) {
   useLanguage();
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(initialQuery);
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [searchResults, setSearchResults] = useState<SearchMatch[]>([]);
   const [searchError, setSearchError] = useState<string | null>(null);
@@ -67,18 +84,26 @@ export function QuickModal({
   const [confirmReplace, setConfirmReplace] = useState(false);
   const [isReplacing, setIsReplacing] = useState(false);
   const [replaceStatus, setReplaceStatus] = useState<string | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
   const resultsRef = useRef<HTMLDivElement | null>(null);
-
-  const folders = useMemo(() => {
-    const set = new Set<string>();
-    for (const n of notes) {
-      if (n.folder) set.add(n.folder);
-    }
-    return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [notes]);
+  const mountedRef = useRef(true);
+  const replaceVersionRef = useRef(0);
 
   useEffect(() => {
-    setQuery("");
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const folders = useMemo(
+    () => (kind === "search" ? extractSortedFolders(notes) : []),
+    [kind, notes]
+  );
+
+  useEffect(() => {
+    replaceVersionRef.current += 1;
+    setQuery(initialQuery);
     setSelectedIdx(0);
     setSearchResults([]);
     setSearchError(null);
@@ -86,7 +111,7 @@ export function QuickModal({
     setConfirmReplace(false);
     setIsReplacing(false);
     setReplaceStatus(null);
-  }, [kind]);
+  }, [kind, initialQuery]);
 
   useEffect(() => {
     if (!kind) return;
@@ -165,9 +190,10 @@ export function QuickModal({
         }
       }
       for (const n of notes) {
+        if (ordered.length >= MAX_SWITCHER_ITEMS) break;
         if (!seen.has(n.path)) ordered.push(n);
       }
-      return ordered;
+      return ordered.slice(0, MAX_SWITCHER_ITEMS);
     }
     return fuzzyFilter(notes, query, (n) => {
       const aliases = [
@@ -177,7 +203,9 @@ export function QuickModal({
       return aliases.length > 0
         ? `${n.name} ${aliases.join(" ")} ${n.folder}`
         : `${n.name} ${n.folder}`;
-    }).map((r) => r.item);
+    })
+      .slice(0, MAX_SWITCHER_ITEMS)
+      .map((r) => r.item);
   }, [kind, notes, query, bookmarks, recentNotes]);
 
   const commandItems = useMemo(() => {
@@ -240,16 +268,14 @@ export function QuickModal({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      onClose();
-    } else if (e.key === "ArrowDown" || (e.ctrlKey && e.key === "n")) {
+    if (e.key === "ArrowDown" || (e.ctrlKey && e.key === "n")) {
       e.preventDefault();
       setSelectedIdx((i) => (totalCount === 0 ? 0 : (i + 1) % totalCount));
     } else if (e.key === "ArrowUp" || (e.ctrlKey && e.key === "p")) {
       e.preventDefault();
       setSelectedIdx((i) => (totalCount === 0 ? 0 : (i - 1 + totalCount) % totalCount));
     } else if (e.key === "Enter") {
+      if (kind === "search" && isSearching) return;
       e.preventDefault();
       executeIndex(selectedIdx);
     }
@@ -267,8 +293,12 @@ export function QuickModal({
             : t("quick.placeholderSearch");
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" onMouseDown={onClose}>
-      <div className="quick-modal" onMouseDown={(e) => e.stopPropagation()}>
+    <ModalShell
+      open={Boolean(kind)}
+      onClose={onClose}
+      ariaLabel={placeholderText}
+      cardClassName="quick-modal"
+    >
         <div className="quick-input-row">
           {kind === "commands" ? (
             <Command size={15} />
@@ -278,6 +308,7 @@ export function QuickModal({
             <Search size={15} />
           )}
           <input
+            ref={inputRef}
             autoFocus
             className="quick-input"
             value={query}
@@ -306,6 +337,17 @@ export function QuickModal({
               >
                 .*
               </button>
+              {onSaveSearch && trimmedQuery && (
+                <button
+                  type="button"
+                  className="quick-toggle-btn"
+                  onClick={() => onSaveSearch(trimmedQuery)}
+                  title={t("quick.saveSearch")}
+                  aria-label={t("quick.saveSearch")}
+                >
+                  <BookmarkPlus size={12} />
+                </button>
+              )}
               {onReplaceInVault && (
                 <button
                   type="button"
@@ -357,6 +399,28 @@ export function QuickModal({
           </div>
         )}
 
+        {kind === "search" && !useRegex && (
+          <div className="quick-operators-bar">
+            <span className="quick-op-label">{t("quick.operatorHint")}</span>
+            {SEARCH_OPERATOR_CHIPS.map((op) => (
+              <button
+                key={op}
+                type="button"
+                className="quick-op-chip"
+                onClick={() => {
+                  const sep = query.length > 0 && !/\s$/.test(query) ? " " : "";
+                  const trailing = op === "has:open-task" || op === "is:orphan" ? " " : "";
+                  setQuery(`${query}${sep}${op}${trailing}`);
+                  setSelectedIdx(0);
+                  inputRef.current?.focus();
+                }}
+              >
+                {op}
+              </button>
+            ))}
+          </div>
+        )}
+
         {kind === "search" && showReplace && onReplaceInVault && (
           <div className="quick-replace-row">
             <input
@@ -386,6 +450,7 @@ export function QuickModal({
                   disabled={isReplacing}
                   onClick={async () => {
                     if (isReplacing) return;
+                    const reqVersion = ++replaceVersionRef.current;
                     setIsReplacing(true);
                     try {
                       const res = await onReplaceInVault(
@@ -398,6 +463,7 @@ export function QuickModal({
                         },
                         replaceText
                       );
+                      if (!mountedRef.current || reqVersion !== replaceVersionRef.current) return;
                       setConfirmReplace(false);
                       setReplaceStatus(
                         t("search.replacedSummary", {
@@ -412,11 +478,15 @@ export function QuickModal({
                         folder: folderFilter || null,
                         tag: tagFilter || null,
                       });
+                      if (!mountedRef.current || reqVersion !== replaceVersionRef.current) return;
                       setSearchResults(refreshed);
                     } catch (err) {
+                      if (!mountedRef.current || reqVersion !== replaceVersionRef.current) return;
                       setSearchError(String(err));
                     } finally {
-                      setIsReplacing(false);
+                      if (mountedRef.current && reqVersion === replaceVersionRef.current) {
+                        setIsReplacing(false);
+                      }
                     }
                   }}
                 >
@@ -545,7 +615,6 @@ export function QuickModal({
             </>
           )}
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }

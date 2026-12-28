@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import { BarChart3, Flame, Target, Trophy, X } from "lucide-react";
-import { t, useLanguage } from "../i18n";
+import { dateLocale, t, useLanguage } from "../i18n";
 import { getWritingActivity } from "../lib/vaultApi";
 import {
   buildHeatmapDays,
   computeGoalProgress,
   computeWritingSummary,
 } from "../lib/writingStats";
+import { ModalShell } from "./ui/ModalShell";
 import type { WritingDayActivity } from "../types";
 
 interface WritingStatsModalProps {
@@ -57,29 +58,23 @@ export function WritingStatsModal({
     };
   }, [open, vaultPath]);
 
-  const heatmap = useMemo(() => buildHeatmapDays(activity, 91), [activity]);
+  const heatmap = useMemo(() => (open ? buildHeatmapDays(activity, 91) : []), [open, activity]);
   const summary = useMemo(() => computeWritingSummary(heatmap), [heatmap]);
 
   if (!open) return null;
 
+  const locale = dateLocale();
   const dailyProg = computeGoalProgress(summary.todayWords, dailyWordGoal);
   const noteProg = computeGoalProgress(activeNoteWords, noteWordGoal);
+  const clampGoal = (raw: string) => Math.min(50000, Math.max(0, Math.round(Number(raw) || 0)));
 
   return (
-    <div className="modal-backdrop" onMouseDown={onClose}>
-      <div
-        className="modal-card stats-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-label={t("stats.title")}
-        onMouseDown={(e) => e.stopPropagation()}
-        onKeyDown={(e) => {
-          if (e.key === "Escape") {
-            e.preventDefault();
-            onClose();
-          }
-        }}
-      >
+    <ModalShell
+      open={open}
+      onClose={onClose}
+      ariaLabel={t("stats.title")}
+      cardClassName="modal-card stats-modal"
+    >
         <div className="dataview-modal-header">
           <div className="dataview-modal-title">
             <BarChart3 size={16} />
@@ -103,9 +98,9 @@ export function WritingStatsModal({
                 <span>{t("stats.todayWords")}</span>
               </div>
               <div className="stats-kpi-value">
-                {summary.todayWords.toLocaleString()}
+                {summary.todayWords.toLocaleString(locale)}
                 {dailyWordGoal > 0 && (
-                  <span className="stats-kpi-goal"> / {dailyWordGoal.toLocaleString()}</span>
+                  <span className="stats-kpi-goal"> / {dailyWordGoal.toLocaleString(locale)}</span>
                 )}
               </div>
               {dailyWordGoal > 0 && (
@@ -140,7 +135,7 @@ export function WritingStatsModal({
                 {t("stats.daysCount", { count: summary.longestStreak })}
               </div>
               <div className="stats-kpi-sub">
-                {t("stats.totalWords90", { count: summary.totalWordsWindow.toLocaleString() })}
+                {t("stats.totalWords90", { count: summary.totalWordsWindow.toLocaleString(locale) })}
               </div>
             </div>
           </div>
@@ -188,7 +183,7 @@ export function WritingStatsModal({
                   step={50}
                   value={dailyWordGoal}
                   onChange={(e) =>
-                    onUpdateGoals({ dailyWordGoal: Math.max(0, Number(e.target.value) || 0) })
+                    onUpdateGoals({ dailyWordGoal: clampGoal(e.target.value) })
                   }
                 />
               </label>
@@ -201,7 +196,7 @@ export function WritingStatsModal({
                   step={50}
                   value={noteWordGoal}
                   onChange={(e) =>
-                    onUpdateGoals({ noteWordGoal: Math.max(0, Number(e.target.value) || 0) })
+                    onUpdateGoals({ noteWordGoal: clampGoal(e.target.value) })
                   }
                 />
               </label>
@@ -235,7 +230,6 @@ export function WritingStatsModal({
             </label>
           </div>
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }

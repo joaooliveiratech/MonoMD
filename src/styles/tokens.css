@@ -12,9 +12,14 @@
   --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.18);
   --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.28);
   --shadow-lg: 0 18px 48px rgba(0, 0, 0, 0.42);
+  --z-sticky: 10;
+  --z-floating: 30;
   --z-popover: 60;
-  --z-modal: 90;
-  --z-toast: 120;
+  --z-modal: 100;
+  --z-lightbox: 120;
+  --z-toast: 140;
+  --z-tooltip: 160;
+  --z-drag: 180;
 }
 
 :root,
@@ -38,6 +43,10 @@
   --code-bg: #141822;
   --code-header-bg: #1a1f2c;
   --danger: #f7768e;
+  --status-success: #9ece6a;
+  --status-warn: #e0af68;
+  --status-info: #7dcfff;
+  --status-purple: #bb9af7;
   --syn-keyword: #bb9af7;
   --syn-string: #9ece6a;
   --syn-number: #ff9e64;
@@ -76,6 +85,10 @@
   --code-bg: #0c0e14;
   --code-header-bg: #131722;
   --danger: #ff7b93;
+  --status-success: #a7dc76;
+  --status-warn: #f0be74;
+  --status-info: #89d8ff;
+  --status-purple: #c8a8ff;
   --syn-keyword: #c8a8ff;
   --syn-string: #a7dc76;
   --syn-number: #ffad75;
@@ -109,6 +122,10 @@
   --code-bg: #1f242d;
   --code-header-bg: #29303c;
   --danger: #bf616a;
+  --status-success: #a3be8c;
+  --status-warn: #ebcb8b;
+  --status-info: #88c0d0;
+  --status-purple: #c5a3d8;
   --syn-keyword: #81a1c1;
   --syn-string: #a3be8c;
   --syn-number: #b48ead;
@@ -142,6 +159,10 @@
   --code-bg: #161622;
   --code-header-bg: #1f1f30;
   --danger: #f38ba8;
+  --status-success: #a6e3a1;
+  --status-warn: #f9e2af;
+  --status-info: #89dceb;
+  --status-purple: #cba6f7;
   --syn-keyword: #cba6f7;
   --syn-string: #a6e3a1;
   --syn-number: #fab387;
@@ -175,6 +196,10 @@
   --code-bg: #181924;
   --code-header-bg: #222434;
   --danger: #ff5555;
+  --status-success: #50fa7b;
+  --status-warn: #ffb86c;
+  --status-info: #8be9fd;
+  --status-purple: #bd93f9;
   --syn-keyword: #ff79c6;
   --syn-string: #f1fa8c;
   --syn-number: #bd93f9;
@@ -208,6 +233,10 @@
   --code-bg: #00232c;
   --code-header-bg: #063440;
   --danger: #dc322f;
+  --status-success: #a3b82b;
+  --status-warn: #e5b540;
+  --status-info: #50b2ab;
+  --status-purple: #b59ef5;
   --syn-keyword: #859900;
   --syn-string: #2aa198;
   --syn-number: #d33682;
@@ -243,6 +272,10 @@
   --code-bg: #f6f8fa;
   --code-header-bg: #eef1f5;
   --danger: #dc2626;
+  --status-success: #166534;
+  --status-warn: #9a4a06;
+  --status-info: #0369a1;
+  --status-purple: #6d28d9;
   --syn-keyword: #8250df;
   --syn-string: #0a6e31;
   --syn-number: #b35900;
@@ -278,6 +311,10 @@
   --code-bg: #f1eadb;
   --code-header-bg: #e7decb;
   --danger: #b83b3b;
+  --status-success: #2f5e2a;
+  --status-warn: #8c4a0d;
+  --status-info: #1d5b82;
+  --status-purple: #6d3178;
   --syn-keyword: #7c3f7c;
   --syn-string: #3f6b38;
   --syn-number: #a15c27;

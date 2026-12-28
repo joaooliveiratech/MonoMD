@@ -104,4 +104,23 @@ describe("exportNote", () => {
     expect(html).toContain('<div class="callout-title">Custom Heading</div>');
     expect(html).toContain("a | b");
   });
+
+  it("handles empty headings, unclosed math fences, aliases with #, and non-image inline embeds without hanging", async () => {
+    const clean = await buildCleanMarkdown(
+      "Jump to [[#Overview]], read [[Issue|Issue #42]], and keep ![[NonImageNote]]."
+    );
+    expect(clean).toContain("Jump to Overview");
+    expect(clean).toContain("read Issue #42");
+    expect(clean).not.toContain("!NonImageNote");
+
+    const html = await buildStandaloneHtml({
+      title: "Edge Cases",
+      markdown: ["# ", "Paragraph after empty heading", "$$", "x + y"].join("\n"),
+      theme: "dark",
+      notes: [],
+      assets: {},
+      notePath: "Edge.md",
+    });
+    expect(html).toContain("Paragraph after empty heading");
+  });
 });

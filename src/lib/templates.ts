@@ -1,5 +1,6 @@
 import type { NoteMeta } from "../types";
 import { t } from "../i18n";
+import { detectFenceOpen, findFrontmatterEnd, isFenceClose } from "../markdown/structure";
 
 function weekdayName(day: number): string {
   return t(`lib.weekday.${day}`);
@@ -187,18 +188,20 @@ tags:
 }
 
 export function extractUnfinishedTasks(markdown: string): string[] {
+  const lines = markdown.split(/\r?\n/);
+  const fmEnd = findFrontmatterEnd(lines);
   const tasks: string[] = [];
-  let activeFence: { char: string; len: number } | null = null;
-  for (const rawLine of markdown.split(/\r?\n/)) {
-    const trimmed = rawLine.trim();
+  let activeFence: { char: "`" | "~"; len: number } | null = null;
+  for (let i = 0; i < lines.length; i++) {
+    if (fmEnd !== null && i <= fmEnd) continue;
+    const rawLine = lines[i];
     if (activeFence) {
-      const closeRe = new RegExp(`^${activeFence.char}{${activeFence.len},}\\s*$`);
-      if (closeRe.test(trimmed)) activeFence = null;
+      if (isFenceClose(rawLine, activeFence.char, activeFence.len)) activeFence = null;
       continue;
     }
-    const openMatch = /^(`{3,}|~{3,})/.exec(trimmed);
-    if (openMatch) {
-      activeFence = { char: openMatch[1][0], len: openMatch[1].length };
+    const opened = detectFenceOpen(rawLine);
+    if (opened) {
+      activeFence = opened;
       continue;
     }
     const taskMatch = /^\s*[-*+]\s+\[\s\]\s+(.+)$/.exec(rawLine);

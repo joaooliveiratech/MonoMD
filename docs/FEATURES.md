@@ -12,6 +12,7 @@ This guide covers MonoMD's core Second Brain workflows and power-user features i
   - Editable chips with `+ tag` / `×` removal for `tags` and list fields (`aliases`, etc.)
   - Inline text inputs, per-row remove buttons, `+ Add property` with vault-wide key autocomplete, and a `YAML` button to edit raw YAML at any time.
 - **Inline-Editable Markdown Tables:** Click any header or body cell in Live Preview to edit its content inline without collapsing the table into raw Markdown pipes. Hovering the table reveals `+ Row`, `+ Col`, and `MD` (raw Markdown) controls.
+- **Smart Paste (URL Auto-Link & HTML → Markdown):** Pasting a URL over selected text automatically wraps it as `[selection](url)` (or updates the URL if a Markdown link is selected, supporting multi-cursor). Pasting rich HTML from browsers, Google Docs, Notion, or Slack converts headings, formatting, links, nested lists/checklists, code blocks, quotes, and GFM tables cleanly offline — while automatically bypassing code blocks, inline code, YAML frontmatter, and IDE snippets. Press `⌘⇧V` anytime to paste plain text (configurable under **Settings → Editor**).
 - **Subtle Heading Syntax:** Heading `#` prefixes remain hidden while editing the heading text and only appear subtly when the caret touches the start of the line.
 - **Footnotes (`[^1]`):** Inline footnote references (`[^1]`) and definitions (`[^1]: note text`) are styled in Live Preview and rendered in a dedicated footnote section at the bottom of Preview Mode.
 
@@ -54,7 +55,7 @@ Standard image embeds (`![[diagram.png]]` or `![[photo.webp|480]]`) render image
 
 ## 4. Unlinked Mentions, Bookmarks, Recent Notes & Quick Vault Switcher
 
-- **Unlinked Mentions:** The Backlinks dock automatically scans your in-RAM vault cache for unlinked mentions of the active note's title or frontmatter `aliases` (ignoring frontmatter, code blocks, inline code, and existing `[[wikilinks]]`), with a 1-click **Link** button to convert any mention into `[[Note]]` or `[[Note|Alias]]`.
+- **Unlinked Mentions & Related Notes (Offline BM25):** The Backlinks dock automatically scans your in-RAM vault cache for unlinked mentions of the active note's title or frontmatter `aliases` (with 1-click **Link**) and discovers **Related Notes** in `< 2 ms` via offline BM25 textual similarity, shared tags, and graph co-citation — highlighting shared terms/tags with 1-click `[[Note]]` insertion.
 - **Bookmarks & Recent Notes:** Star notes from the breadcrumb or file tree to pin them in the collapsible **Bookmarks** section. The Quick Switcher (`⌘P`) prioritizes Bookmarks and Recent Notes in its empty state, and the Empty Workspace screen shows vault stats, Daily Note shortcut, Bookmarks, and Recent Notes.
 - **Drag-and-Drop File Tree & Tabs:** Drag notes or folders onto any folder (or the root) to move them while automatically rewriting `[[wikilinks]]` across the vault. Drag open tabs to reorder them, or use the tabs dropdown menu when many tabs are open.
 - **Quick Vault Switcher:** Click the vault name in the sidebar to switch between recent local and cloud vaults in 1 click, open another folder, or jump to Cloud Vault settings.
@@ -63,7 +64,7 @@ Standard image embeds (`![[diagram.png]]` or `![[photo.webp|480]]`) render image
 
 ## 5. Vault Tasks Aggregator & Daily Notes Mini-Calendar
 
-- **Vault Tasks Aggregator:** Open from the **Command Palette (`⌘K`)** or the topbar **More (`···`)** menu. Aggregates every `- [ ]` / `- [x]` checklist item across the vault in RAM, extracts inline `#tags` and due dates (`📅 YYYY-MM-DD`, `due:YYYY-MM-DD`), filters by status/folder/tag/search, and toggles checkboxes directly without opening the source note.
+- **Vault Tasks Aggregator (Agenda & Recurrence):** Open from the **Command Palette (`⌘K`)**, `⌘⇧A`, or the topbar **More (`···`)** menu. Aggregates every `- [ ]` / `- [x]` checklist item across the vault in RAM, extracts inline `#tags`, due dates (`📅 YYYY-MM-DD`, `due:YYYY-MM-DD`, `@due(YYYY-MM-DD)`), and recurrence rules (`🔁 every day/week/N weeks/month/year`, PT-BR `🔁 todo dia/toda semana/todo mês/a cada N dias`, or `repeat:daily|weekly|monthly|yearly`). Filter by **Agenda buckets** with live counts (**All dates**, **Overdue**, **Today**, **Next 7 days**, **No date**), status, folder, tag, or search text — with smart due-date sorting and semantic status colors. Completing a recurring task automatically inserts the next `[ ]` occurrence with its rolled-forward due date directly in the `.md` file!
 - **Daily Notes Mini-Calendar:** Click the calendar button in the top bar to browse months, see dots on every day that already has a daily note, and click any date to open or create its daily note. Press `⌘⇧D` to jump straight to today's note.
 
 ---
@@ -99,7 +100,7 @@ Supported directives: `tag:` / `tags:`, `folder:` / `from:`, `search:`, `<field>
 
 ## 7. Advanced Search & Replace, Orphan Attachments & Git Version History
 
-- **Advanced Global Search & Replace (`⌘⇧F`):** Sub-millisecond in-RAM search supporting **Case-Sensitive (`Aa`)**, **Regular Expressions (`.*`)**, folder/tag filters, and vault-wide **Replace All** guarded by explicit confirmation.
+- **Advanced Global Search & Replace (`⌘⇧F`):** Sub-millisecond in-RAM search supporting **Structured Operators** (`tag:#work`, `folder:Projects`, `title:`, `heading:`, `status:active`, `has:open-task`, `is:orphan`, `"exact phrase"`, `-exclude`) with clickable operator chips and 1-click **Save Search to Bookmarks**, plus **Case-Sensitive (`Aa`)**, **Regular Expressions (`.*`)**, folder/tag filters, and vault-wide **Replace All** guarded by explicit confirmation.
 - **Orphan Attachments Manager:** Open from the **Command Palette** or topbar **More** menu to inspect unreferenced images/attachments with thumbnails and file sizes, and move them individually or in bulk to macOS Trash.
 - **Per-Note Git Version History:** In any Git-tracked vault, click the **History** icon in the breadcrumb (or run *Open Note Version History* from the Command Palette) to browse commits (`git log --follow`), inspect color-coded diffs, and restore any prior version in 1 click.
 
@@ -135,7 +136,7 @@ Supported directives: `tag:` / `tags:`, `folder:` / `from:`, `search:`, `<field>
 ## 10. Quick Capture, Local Canvas, Visual Table Editor, Flashcards, Grouped Bookmarks, Side-by-Side Diff & Writing Stats
 
 - **Global Quick Capture (`⌘⇧Space`):** Native macOS global hotkey that opens a lightweight always-on-top floating capture window without focusing the main MonoMD window. Append bullets, tasks (`- [ ]`), or plain notes with optional timestamps directly to Today's Daily Note or `Inbox.md`.
-- **Local JSON Canvas Spatial Board (`.canvas`):** Infinite 2D spatial canvas with pan, zoom, dot grid, text cards, linked `.md` note cards with live excerpts, vault image cards, group containers, color coding, and Bezier arrow connections — stored in open JSON Canvas 1.0 format.
+- **Local JSON Canvas Spatial Board (`.canvas`):** Infinite 2D spatial canvas with pan, zoom, dot grid, **Snap-to-Grid**, **Multi-Selection** (`Shift+Click`, marquee box drag via `Shift+Drag` or Select Mode, `⌘A` select all), batch move/color/delete, **Align & Distribute** toolbar (`Left`, `Center`, `Top`, `Distribute X`), text cards, linked `.md` note cards with live excerpts, vault image cards, group containers, color coding, and Bezier arrow connections with **inline editable arrow labels** (double-click any arrow or click the toolbar label button) — stored in open JSON Canvas 1.0 format.
 - **Visual Markdown Table Editor & Sorting:** `Tab` / `Shift+Tab` cell navigation (auto-adding rows at the end), quick row/column shortcuts (`⌥⇧↓`, `⌥⇧↑`, `⌥⇧→`, `⌥⇧←`, `⌥⇧⌫`), plus a floating Table Toolbar with 1-click alignment (left/center/right), numeric-aware column sorting (A→Z / Z→A), and pipe formatting.
 - **100% Offline Spaced Repetition / Flashcards (`⌘⇧L`):** Automatically scans vault notes for `Question :: Answer`, bidirectional `Term ::: Definition`, and `#flashcard` blocks, running an interactive SM-2 review modal (`Space` to reveal, `1–4` to rate) persisted locally in `.monomd-flashcards.json`.
 - **Grouped Bookmarks & Snippets Dock:** Dedicated keyboard-navigable **Bookmarks** dock module supporting custom groups for notes, specific headings (`[[Note#Section]]`), saved searches, and reusable text snippets/quotes.

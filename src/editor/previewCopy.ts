@@ -7,8 +7,9 @@ export const PREVIEW_UI_SELECTOR = [
   ".cm-md-heading-fold",
   ".cm-md-fold-placeholder",
   ".cm-md-fm-header",
+  ".cm-md-query-header",
+  ".cm-md-transclusion-header",
   "select",
-  "button",
 ].join(", ");
 
 const DOUBLE_BREAK_TAGS = new Set([
@@ -35,6 +36,8 @@ export interface PlainTextNodeLike {
   nodeValue?: string | null;
   textContent?: string | null;
   childNodes: ArrayLike<PlainTextNodeLike>;
+  type?: string;
+  checked?: boolean;
 }
 
 export function serializeNodeToPlainText(root: PlainTextNodeLike): string {
@@ -67,6 +70,11 @@ export function serializeNodeToPlainText(root: PlainTextNodeLike): string {
     }
 
     const tag = node.nodeName.toUpperCase();
+
+    if (tag === "INPUT" && node.type === "checkbox") {
+      emit(node.checked ? "[x] " : "[ ] ");
+      return;
+    }
 
     if (tag === "BR") {
       if (result.length > 0 && pendingBreaks > 0) {

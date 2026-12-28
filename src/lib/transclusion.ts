@@ -1,4 +1,6 @@
 import { highlightCodeToHtml } from "../editor/codeUtils";
+import { escapeHtml, normalizeNoteKey, trimBareUrl, unescapeHtml } from "../markdown/html";
+import { detectFenceOpen, findFrontmatterEnd, isFenceClose } from "../markdown/structure";
 import { isImageTarget, parseImageEmbedMeta, resolveImageSrc } from "./vaultAssets";
 import type { NoteMeta } from "../types";
 
@@ -33,46 +35,22 @@ export function parseTransclusionTarget(
 }
 
 export function resolveNoteByTarget(noteName: string, notes: NoteMeta[]): NoteMeta | null {
-  const key = noteName.trim().replace(/\.md$/i, "").toLowerCase();
+  const key = normalizeNoteKey(noteName);
   if (!key) return null;
   return (
-    notes.find(
-      (n) =>
-        n.path.replace(/\.md$/i, "").toLowerCase() === key ||
-        n.name.toLowerCase() === key
-    ) ?? null
+    notes.find((n) => {
+      if (normalizeNoteKey(n.path) === key || normalizeNoteKey(n.name) === key) return true;
+      const aliases = n.frontmatter?.aliases || n.frontmatter?.alias;
+      return Boolean(aliases?.some((a) => normalizeNoteKey(a) === key));
+    }) ?? null
   );
-}
-
-function detectFence(line: string): { char: string; len: number; lang: string } | null {
-  const m = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
-  if (!m) return null;
-  const fence = m[1];
-  const info = m[2].trim();
-  if (fence[0] === "`" && info.includes("`")) return null;
-  return { char: fence[0], len: fence.length, lang: info.split(/\s+/)[0] || "" };
-}
-
-function isCloseFence(line: string, char: string, minLen: number): boolean {
-  const trimmed = line.trim();
-  if (trimmed.length < minLen) return false;
-  for (let i = 0; i < trimmed.length; i++) {
-    if (trimmed[i] !== char) return false;
-  }
-  return true;
 }
 
 export function stripFrontmatter(markdown: string): string {
   const lines = markdown.split(/\r?\n/);
-  if (lines.length < 3 || lines[0].trim() !== "---") return markdown;
-  const maxScan = Math.min(lines.length, 120);
-  for (let i = 1; i < maxScan; i++) {
-    const t = lines[i].trim();
-    if (t === "---" || t === "...") {
-      return lines.slice(i + 1).join("\n").replace(/^\n+/, "");
-    }
-  }
-  return markdown;
+  const fmEnd = findFrontmatterEnd(lines);
+  if (fmEnd === null) return markdown;
+  return lines.slice(fmEnd + 1).join("\n").replace(/^\n+/, "");
 }
 
 function normalizeHeading(text: string): string {
@@ -87,25 +65,17 @@ export function findBlockIdLine(markdown: string, rawBlockId: string): number | 
   const cleanId = rawBlockId.trim().replace(/^\^/, "").toLowerCase();
   if (!cleanId) return null;
   const lines = markdown.split(/\r?\n/);
-  let i = 0;
-  if (lines.length >= 3 && lines[0].trim() === "---") {
-    for (let k = 1; k < Math.min(lines.length, 120); k++) {
-      const t = lines[k].trim();
-      if (t === "---" || t === "...") {
-        i = k + 1;
-        break;
-      }
-    }
-  }
-  let fence: { char: string; len: number } | null = null;
+  const fmEnd = findFrontmatterEnd(lines);
+  let i = fmEnd !== null ? fmEnd + 1 : 0;
+  let fence: { char: "`" | "~"; len: number } | null = null;
   const idRe = /(?:^|\s)\^([A-Za-z0-9_-]+)\s*$/;
   for (; i < lines.length; i++) {
     const line = lines[i];
     if (fence) {
-      if (isCloseFence(line, fence.char, fence.len)) fence = null;
+      if (isFenceClose(line, fence.char, fence.len)) fence = null;
       continue;
     }
-    const open = detectFence(line);
+    const open = detectFenceOpen(line);
     if (open) {
       fence = { char: open.char, len: open.len };
       continue;
@@ -132,14 +102,14 @@ export function extractMarkdownSection(
     const targetId = trimmedRef.slice(1).trim().toLowerCase();
     if (!targetId) return null;
     const idRe = /(?:^|\s)\^([A-Za-z0-9_-]+)\s*$/;
-    let fence: { char: string; len: number } | null = null;
+    let fence: { char: "`" | "~"; len: number } | null = null;
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
       if (fence) {
-        if (isCloseFence(line, fence.char, fence.len)) fence = null;
+        if (isFenceClose(line, fence.char, fence.len)) fence = null;
         continue;
       }
-      const open = detectFence(line);
+      const open = detectFenceOpen(line);
       if (open) {
         fence = { char: open.char, len: open.len };
         continue;
@@ -173,7 +143,7 @@ export function extractMarkdownSection(
   const target = normalizeHeading(trimmedRef);
   if (!target) return null;
 
-  let fence: { char: string; len: number } | null = null;
+  let fence: { char: "`" | "~"; len: number } | null = null;
   let startIdx = -1;
   let matchedLevel = 0;
   let endIdx = lines.length;
@@ -181,10 +151,10 @@ export function extractMarkdownSection(
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (fence) {
-      if (isCloseFence(line, fence.char, fence.len)) fence = null;
+      if (isFenceClose(line, fence.char, fence.len)) fence = null;
       continue;
     }
-    const open = detectFence(line);
+    const open = detectFenceOpen(line);
     if (open) {
       fence = { char: open.char, len: open.len };
       continue;
@@ -207,22 +177,6 @@ export function extractMarkdownSection(
 
   if (startIdx === -1) return null;
   return lines.slice(startIdx, endIdx).join("\n").trim();
-}
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
-function unescapeHtml(text: string): string {
-  return text
-    .replace(/&quot;/g, '"')
-    .replace(/&gt;/g, ">")
-    .replace(/&lt;/g, "<")
-    .replace(/&amp;/g, "&");
 }
 
 function renderInlineSnippet(
@@ -292,9 +246,8 @@ function renderInlineSnippet(
       /https?:\/\/(?:(?!&(?:lt|gt|quot);)[^\s<>"'`])+/gi,
       (match) => {
         const decoded = unescapeHtml(match);
-        const trimmed = decoded.replace(/[.,;:!?'"`]+$/, "");
+        const { url: trimmed, trailing: suffix } = trimBareUrl(decoded);
         if (!trimmed || trimmed === "http://" || trimmed === "https://") return match;
-        const suffix = decoded.slice(trimmed.length);
         const escapedUrl = escapeHtml(trimmed);
         return `${stash(
           `<a class="cm-md-link" href="${escapedUrl}" data-external-url="${escapedUrl}" title="${escapedUrl}">${escapedUrl}</a>`
@@ -313,7 +266,10 @@ function renderInlineSnippet(
   );
   text = text.replace(/\*\*([^*\n]+)\*\*/g, `<strong class="cm-md-bold">$1</strong>`);
   text = text.replace(/(?<!\w)__([^_\n]+)__(?!\w)/g, `<strong class="cm-md-bold">$1</strong>`);
-  text = text.replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, `<em class="cm-md-italic">$1</em>`);
+  text = text.replace(
+    /(?<!\*)\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)/g,
+    `<em class="cm-md-italic">$1</em>`
+  );
   text = text.replace(/(?<!\w)_([^_\n]+)_(?!\w)/g, `<em class="cm-md-italic">$1</em>`);
   text = text.replace(/~~([^~\n]+)~~/g, `<del class="cm-md-strike">$1</del>`);
   text = text.replace(/==([^=\n]+)==/g, `<mark class="cm-md-highlight">$1</mark>`);
@@ -349,11 +305,11 @@ export function renderTranscludedMarkdownToHtml(
       continue;
     }
 
-    const fenceOpen = detectFence(line);
+    const fenceOpen = detectFenceOpen(line);
     if (fenceOpen) {
       const body: string[] = [];
       i++;
-      while (i < lines.length && !isCloseFence(lines[i], fenceOpen.char, fenceOpen.len)) {
+      while (i < lines.length && !isFenceClose(lines[i], fenceOpen.char, fenceOpen.len)) {
         body.push(lines[i]);
         i++;
       }
@@ -369,12 +325,12 @@ export function renderTranscludedMarkdownToHtml(
       continue;
     }
 
-    const hMatch = /^(#{1,6})\s+(.+?)\s*$/.exec(line);
+    const hMatch = /^(#{1,6})\s+(.*)$/.exec(line);
     if (hMatch) {
       const lvl = Math.min(6, Math.max(1, hMatch[1].length));
       parts.push(
         `<h${lvl} class="transclusion-h transclusion-h${lvl}">${renderInlineSnippet(
-          hMatch[2],
+          hMatch[2].trim(),
           existingKeys,
           assets,
           notePath
@@ -434,12 +390,17 @@ export function renderTranscludedMarkdownToHtml(
     while (
       i < lines.length &&
       lines[i].trim() !== "" &&
-      !detectFence(lines[i]) &&
+      !detectFenceOpen(lines[i]) &&
       !/^(#{1,6})\s+/.test(lines[i]) &&
+      !/^(\s*[-*_]\s*){3,}$/.test(lines[i]) &&
       !lines[i].trim().startsWith(">") &&
       !/^\s*[-*+]\s+/.test(lines[i]) &&
       !/^\s*\d+\.\s+/.test(lines[i])
     ) {
+      pLines.push(lines[i]);
+      i++;
+    }
+    if (pLines.length === 0) {
       pLines.push(lines[i]);
       i++;
     }

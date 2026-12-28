@@ -34,7 +34,9 @@ export function estimateReadingTimeMinutes(wordCount: number, wpm = 200): number
 
 export function computeActiveParagraphLines(
   doc: Text,
-  headPos: number
+  headPos: number,
+  minLine = 1,
+  maxLine = doc.lines
 ): { startLine: number; endLine: number } {
   const clamped = Math.max(0, Math.min(headPos, doc.length));
   const curLine = doc.lineAt(clamped);
@@ -42,13 +44,16 @@ export function computeActiveParagraphLines(
     return { startLine: curLine.number, endLine: curLine.number };
   }
 
+  const lowerBound = Math.max(1, minLine);
+  const upperBound = Math.min(doc.lines, maxLine);
+
   let startLine = curLine.number;
-  while (startLine > 1 && doc.line(startLine - 1).text.trim() !== "") {
+  while (startLine > lowerBound && doc.line(startLine - 1).text.trim() !== "") {
     startLine--;
   }
 
   let endLine = curLine.number;
-  while (endLine < doc.lines && doc.line(endLine + 1).text.trim() !== "") {
+  while (endLine < upperBound && doc.line(endLine + 1).text.trim() !== "") {
     endLine++;
   }
 
@@ -63,9 +68,17 @@ function buildFocusDecorations(view: EditorView): DecorationSet {
     return Decoration.none;
   }
   const doc = state.doc;
+  let visMin = doc.lines;
+  let visMax = 1;
+  for (const { from, to } of view.visibleRanges) {
+    visMin = Math.min(visMin, doc.lineAt(from).number);
+    visMax = Math.max(visMax, doc.lineAt(to).number);
+  }
   const { startLine, endLine } = computeActiveParagraphLines(
     doc,
-    state.selection.main.head
+    state.selection.main.head,
+    visMin,
+    visMax
   );
   const decos: Range<Decoration>[] = [];
   const seenLines = new Set<number>();
@@ -85,10 +98,10 @@ function buildFocusDecorations(view: EditorView): DecorationSet {
 }
 
 function centerActiveLine(view: EditorView, smooth: boolean): void {
-  const head = view.state.selection.main.head;
   view.requestMeasure({
     key: "monomd-typewriter-center",
     read(v) {
+      const head = Math.max(0, Math.min(v.state.selection.main.head, v.state.doc.length));
       const coords = v.coordsAtPos(head);
       if (!coords) return null;
       const scroller = v.scrollDOM;

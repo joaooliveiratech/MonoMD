@@ -1,3 +1,4 @@
+import { STORAGE_KEYS } from "./storageKeys";
 import type {
   BookmarkGroup,
   BookmarkItem,
@@ -281,8 +282,8 @@ export const DEFAULT_SHORTCUTS: Record<ShortcutActionId, string> = {
   gitCommit: "Mod+Shift+G",
   quickCapture: "Mod+Shift+Space",
   newCanvas: "Mod+Alt+N",
-  openFlashcards: "Mod+Shift+L",
-  extractSelection: "Mod+Shift+X",
+  openFlashcards: "Mod+Alt+F",
+  extractSelection: "Mod+Alt+X",
   openWritingStats: "Mod+Alt+S",
 };
 
@@ -461,6 +462,7 @@ export const NATIVE_SELECTION_TIPS: { label: string; combo: string }[] = [
   { get label() { return t("lib.nativeTip.3"); }, combo: "⌘⌫" },
   { get label() { return t("lib.nativeTip.4"); }, combo: "⌘ + Clique" },
   { get label() { return t("lib.nativeTip.5"); }, combo: "Esc" },
+  { get label() { return t("lib.nativeTip.pastePlain"); }, combo: "⌘⇧V" },
 ];
 
 export interface AppSettings {
@@ -476,6 +478,7 @@ export interface AppSettings {
   highlightActiveLine: boolean;
   focusMode: boolean;
   codeWordWrap: boolean;
+  smartPaste: boolean;
   showStatusBar: boolean;
   autoSaveMs: number;
   attachmentsFolder: string;
@@ -531,6 +534,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   highlightActiveLine: true,
   focusMode: false,
   codeWordWrap: true,
+  smartPaste: true,
   showStatusBar: true,
   autoSaveMs: 320,
   attachmentsFolder: "assets",
@@ -665,68 +669,123 @@ export interface VaultWorkspaceState {
   savedAt?: number;
 }
 
-const WORKSPACE_STORAGE_PREFIX = "monomd-workspace-v1:";
+const WORKSPACE_STORAGE_PREFIX = STORAGE_KEYS.workspacePrefix;
+
+function sanitizeBookmarkGroups(raw: unknown): BookmarkGroup[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const groups: BookmarkGroup[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const g = item as Partial<BookmarkGroup>;
+    if (typeof g.id === "string" && typeof g.name === "string" && g.id.trim()) {
+      groups.push({
+        id: g.id,
+        name: g.name,
+        collapsed: Boolean(g.collapsed),
+      });
+    }
+  }
+  return groups.length > 0 ? groups : undefined;
+}
+
+function sanitizeBookmarkItems(raw: unknown): BookmarkItem[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const validKinds = new Set(["note", "heading", "search", "snippet"]);
+  const items: BookmarkItem[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const b = entry as Partial<BookmarkItem>;
+    if (
+      typeof b.id === "string" &&
+      typeof b.kind === "string" &&
+      validKinds.has(b.kind) &&
+      typeof b.title === "string" &&
+      typeof b.groupId === "string"
+    ) {
+      items.push({
+        id: b.id,
+        kind: b.kind as BookmarkItem["kind"],
+        title: b.title,
+        groupId: b.groupId,
+        path: typeof b.path === "string" ? b.path : undefined,
+        heading: typeof b.heading === "string" ? b.heading : undefined,
+        line: typeof b.line === "number" ? b.line : undefined,
+        query: typeof b.query === "string" ? b.query : undefined,
+        snippet: typeof b.snippet === "string" ? b.snippet : undefined,
+        createdAt: typeof b.createdAt === "number" ? b.createdAt : Date.now(),
+      });
+    }
+  }
+  return items;
+}
+
+function sanitizeWorkspaceState(raw: unknown): VaultWorkspaceState | null {
+  if (!raw || typeof raw !== "object") return null;
+  const parsed = raw as Partial<VaultWorkspaceState>;
+  const validMode =
+    parsed.editorMode === "live" ||
+    parsed.editorMode === "raw" ||
+    parsed.editorMode === "preview"
+      ? parsed.editorMode
+      : undefined;
+  const foldedHeadings: Record<string, number[]> = {};
+  if (parsed.foldedHeadings && typeof parsed.foldedHeadings === "object") {
+    for (const [k, v] of Object.entries(parsed.foldedHeadings)) {
+      if (Array.isArray(v)) {
+        foldedHeadings[k] = v.filter((n): n is number => typeof n === "number");
+      }
+    }
+  }
+  return {
+    openTabs: Array.isArray(parsed.openTabs)
+      ? parsed.openTabs.filter((p): p is string => typeof p === "string")
+      : [],
+    pinnedTabs: Array.isArray(parsed.pinnedTabs)
+      ? parsed.pinnedTabs.filter((p): p is string => typeof p === "string")
+      : [],
+    bookmarks: Array.isArray(parsed.bookmarks)
+      ? parsed.bookmarks.filter((p): p is string => typeof p === "string")
+      : [],
+    bookmarkGroups: sanitizeBookmarkGroups(parsed.bookmarkGroups),
+    bookmarkItems: sanitizeBookmarkItems(parsed.bookmarkItems),
+    recentNotes: Array.isArray(parsed.recentNotes)
+      ? parsed.recentNotes.filter((p): p is string => typeof p === "string").slice(0, 20)
+      : [],
+    activePath: typeof parsed.activePath === "string" ? parsed.activePath : null,
+    expandedDirs: Array.isArray(parsed.expandedDirs)
+      ? parsed.expandedDirs.filter((p): p is string => typeof p === "string")
+      : [],
+    editorMode: validMode,
+    foldedHeadings,
+    splitOpen: typeof parsed.splitOpen === "boolean" ? parsed.splitOpen : false,
+    splitPath: typeof parsed.splitPath === "string" ? parsed.splitPath : null,
+    splitMode:
+      parsed.splitMode === "live" ||
+      parsed.splitMode === "raw" ||
+      parsed.splitMode === "preview"
+        ? parsed.splitMode
+        : undefined,
+    splitRatio:
+      typeof parsed.splitRatio === "number" &&
+      parsed.splitRatio >= 0.2 &&
+      parsed.splitRatio <= 0.8
+        ? parsed.splitRatio
+        : 0.5,
+    lastGitSyncAt:
+      typeof parsed.lastGitSyncAt === "string" ? parsed.lastGitSyncAt : null,
+    gitSyncHistory: Array.isArray(parsed.gitSyncHistory)
+      ? parsed.gitSyncHistory.slice(0, 15)
+      : [],
+    savedAt: typeof parsed.savedAt === "number" ? parsed.savedAt : undefined,
+  };
+}
 
 export function loadWorkspaceState(vaultPath: string): VaultWorkspaceState | null {
   if (!vaultPath) return null;
   try {
     const raw = localStorage.getItem(WORKSPACE_STORAGE_PREFIX + vaultPath);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<VaultWorkspaceState>;
-    const validMode =
-      parsed.editorMode === "live" ||
-      parsed.editorMode === "raw" ||
-      parsed.editorMode === "preview"
-        ? parsed.editorMode
-        : undefined;
-    const foldedHeadings: Record<string, number[]> = {};
-    if (parsed.foldedHeadings && typeof parsed.foldedHeadings === "object") {
-      for (const [k, v] of Object.entries(parsed.foldedHeadings)) {
-        if (Array.isArray(v)) {
-          foldedHeadings[k] = v.filter((n): n is number => typeof n === "number");
-        }
-      }
-    }
-    return {
-      openTabs: Array.isArray(parsed.openTabs)
-        ? parsed.openTabs.filter((p): p is string => typeof p === "string")
-        : [],
-      pinnedTabs: Array.isArray(parsed.pinnedTabs)
-        ? parsed.pinnedTabs.filter((p): p is string => typeof p === "string")
-        : [],
-      bookmarks: Array.isArray(parsed.bookmarks)
-        ? parsed.bookmarks.filter((p): p is string => typeof p === "string")
-        : [],
-      recentNotes: Array.isArray(parsed.recentNotes)
-        ? parsed.recentNotes.filter((p): p is string => typeof p === "string").slice(0, 20)
-        : [],
-      activePath: typeof parsed.activePath === "string" ? parsed.activePath : null,
-      expandedDirs: Array.isArray(parsed.expandedDirs)
-        ? parsed.expandedDirs.filter((p): p is string => typeof p === "string")
-        : [],
-      editorMode: validMode,
-      foldedHeadings,
-      splitOpen: typeof parsed.splitOpen === "boolean" ? parsed.splitOpen : false,
-      splitPath: typeof parsed.splitPath === "string" ? parsed.splitPath : null,
-      splitMode:
-        parsed.splitMode === "live" ||
-        parsed.splitMode === "raw" ||
-        parsed.splitMode === "preview"
-          ? parsed.splitMode
-          : undefined,
-      splitRatio:
-        typeof parsed.splitRatio === "number" &&
-        parsed.splitRatio >= 0.2 &&
-        parsed.splitRatio <= 0.8
-          ? parsed.splitRatio
-          : 0.5,
-      lastGitSyncAt:
-        typeof parsed.lastGitSyncAt === "string" ? parsed.lastGitSyncAt : null,
-      gitSyncHistory: Array.isArray(parsed.gitSyncHistory)
-        ? parsed.gitSyncHistory.slice(0, 15)
-        : [],
-      savedAt: typeof parsed.savedAt === "number" ? parsed.savedAt : undefined,
-    };
+    return sanitizeWorkspaceState(JSON.parse(raw));
   } catch {
     return null;
   }
@@ -746,61 +805,8 @@ export function parsePersistedBundle(raw: string | null): PersistedAppBundle | n
     const workspaces: Record<string, VaultWorkspaceState> = {};
     if (parsed.workspaces && typeof parsed.workspaces === "object") {
       for (const [k, ws] of Object.entries(parsed.workspaces)) {
-        if (!ws || typeof ws !== "object") continue;
-        const validMode =
-          ws.editorMode === "live" ||
-          ws.editorMode === "raw" ||
-          ws.editorMode === "preview"
-            ? ws.editorMode
-            : undefined;
-        const foldedHeadings: Record<string, number[]> = {};
-        if (ws.foldedHeadings && typeof ws.foldedHeadings === "object") {
-          for (const [fk, fv] of Object.entries(ws.foldedHeadings)) {
-            if (Array.isArray(fv)) {
-              foldedHeadings[fk] = fv.filter((n): n is number => typeof n === "number");
-            }
-          }
-        }
-        workspaces[k] = {
-          openTabs: Array.isArray(ws.openTabs)
-            ? ws.openTabs.filter((p): p is string => typeof p === "string")
-            : [],
-          pinnedTabs: Array.isArray(ws.pinnedTabs)
-            ? ws.pinnedTabs.filter((p): p is string => typeof p === "string")
-            : [],
-          activePath: typeof ws.activePath === "string" ? ws.activePath : null,
-          expandedDirs: Array.isArray(ws.expandedDirs)
-            ? ws.expandedDirs.filter((p): p is string => typeof p === "string")
-            : [],
-          editorMode: validMode,
-          foldedHeadings,
-          splitOpen: typeof ws.splitOpen === "boolean" ? ws.splitOpen : false,
-          splitPath: typeof ws.splitPath === "string" ? ws.splitPath : null,
-          splitMode:
-            ws.splitMode === "live" ||
-            ws.splitMode === "raw" ||
-            ws.splitMode === "preview"
-              ? ws.splitMode
-              : undefined,
-          splitRatio:
-            typeof ws.splitRatio === "number" &&
-            ws.splitRatio >= 0.2 &&
-            ws.splitRatio <= 0.8
-              ? ws.splitRatio
-              : 0.5,
-          lastGitSyncAt:
-            typeof ws.lastGitSyncAt === "string" ? ws.lastGitSyncAt : null,
-          gitSyncHistory: Array.isArray(ws.gitSyncHistory)
-            ? ws.gitSyncHistory.slice(0, 15)
-            : [],
-          bookmarks: Array.isArray(ws.bookmarks)
-            ? ws.bookmarks.filter((p): p is string => typeof p === "string")
-            : [],
-          recentNotes: Array.isArray(ws.recentNotes)
-            ? ws.recentNotes.filter((p): p is string => typeof p === "string").slice(0, 15)
-            : [],
-          savedAt: typeof ws.savedAt === "number" ? ws.savedAt : undefined,
-        };
+        const sanitized = sanitizeWorkspaceState(ws);
+        if (sanitized) workspaces[k] = sanitized;
       }
     }
     return {
@@ -909,6 +915,10 @@ export function eventToShortcut(e: KeyboardEvent): string | null {
   return parts.join("+");
 }
 
+const IS_MAC_PLATFORM =
+  typeof navigator === "undefined" ||
+  /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent || "");
+
 export function matchesShortcut(e: KeyboardEvent, combo: string): boolean {
   if (!combo) return false;
   const parts = combo.split("+");
@@ -917,7 +927,10 @@ export function matchesShortcut(e: KeyboardEvent, combo: string): boolean {
   const needAlt = parts.includes("Alt");
   const targetKey = parts[parts.length - 1].toLowerCase();
 
-  const hasMod = e.metaKey || e.ctrlKey;
+  // On macOS, Mod is strictly Cmd (never Ctrl) so Vim/Emacs Ctrl+* bindings work cleanly.
+  const hasMod = IS_MAC_PLATFORM ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+  if (IS_MAC_PLATFORM && !needMod && e.ctrlKey) return false;
+  if (!IS_MAC_PLATFORM && !needMod && e.metaKey) return false;
   if (hasMod !== needMod) return false;
   if (e.shiftKey !== needShift) return false;
   if (e.altKey !== needAlt) return false;

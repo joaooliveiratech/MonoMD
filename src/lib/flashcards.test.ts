@@ -52,4 +52,24 @@ describe("Offline Flashcards & SM-2", () => {
     expect(reset.dueDate).toBe("2026-12-28");
     expect(reset.easeFactor).toBeGreaterThanOrEqual(1.3);
   });
+
+  it("ignores Dataview inline fields, plain 'flashcard' prose, and disambiguates duplicate card IDs", () => {
+    const md = [
+      "status:: in-progress",
+      "priority:: high",
+      "I wrote a note about flashcard apps today.",
+      "Question line",
+      "?",
+      "Answer that should not be parsed without the hash tag",
+      "",
+      "Capital of France :: Paris",
+      "Capital of France :: Paris",
+    ].join("\n");
+
+    const cards = extractFlashcardsFromMarkdown("Notes/Study.md", "Study", md);
+    expect(cards).toHaveLength(2);
+    expect(cards[0].front).toBe("Capital of France");
+    expect(cards[0].back).toBe("Paris");
+    expect(cards[0].id).not.toBe(cards[1].id);
+  });
 });

@@ -11,6 +11,7 @@ import type {
   HeadingItem,
   NoteVersionEntry,
   OrphanAttachment,
+  RelatedNote,
   ReplaceResult,
   SearchMatch,
   SearchOptions,
@@ -58,8 +59,13 @@ export async function saveNoteFile(
   vaultPath: string,
   relPath: string,
   content: string
-): Promise<void> {
-  return invoke<void>("save_note_file", { vaultPath, relPath, content });
+): Promise<number> {
+  return invoke<number>("save_note_file", { vaultPath, relPath, content });
+}
+
+export async function setMenuLanguage(lang: string): Promise<void> {
+  if (!isTauri()) return;
+  return invoke<void>("set_menu_language", { lang });
 }
 
 export async function getNoteMtime(vaultPath: string, relPath: string): Promise<number> {
@@ -98,15 +104,23 @@ export async function getNoteHeadings(content: string): Promise<HeadingItem[]> {
   return invoke<HeadingItem[]>("get_note_headings", { content });
 }
 
-export async function searchVault(vaultPath: string, query: string): Promise<SearchMatch[]> {
-  return invoke<SearchMatch[]>("search_vault", { vaultPath, query });
-}
-
 export async function findUnlinkedMentions(
   vaultPath: string,
   targetPath: string
 ): Promise<UnlinkedMention[]> {
   return invoke<UnlinkedMention[]>("find_unlinked_mentions", { vaultPath, targetPath });
+}
+
+export async function findRelatedNotes(
+  vaultPath: string,
+  targetPath: string,
+  limit = 8
+): Promise<RelatedNote[]> {
+  return invoke<RelatedNote[]>("find_related_notes", {
+    vaultPath,
+    targetPath,
+    limit,
+  });
 }
 
 export async function linkUnlinkedMention(

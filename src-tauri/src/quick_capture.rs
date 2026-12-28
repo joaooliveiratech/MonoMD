@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedHotkey {
@@ -118,9 +118,8 @@ pub fn parse_global_hotkey(spec: &str) -> Result<ParsedHotkey, String> {
 #[cfg(target_os = "macos")]
 mod macos_hotkey {
     use super::ParsedHotkey;
-    use once_cell::sync::Lazy;
     use std::ffi::c_void;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, LazyLock, Mutex};
 
     type OSStatus = i32;
     type EventTargetRef = *mut c_void;
@@ -137,7 +136,7 @@ mod macos_hotkey {
     }
 
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Default)]
     struct EventHotKeyID {
         signature: u32,
         id: u32,
@@ -145,6 +144,9 @@ mod macos_hotkey {
 
     const K_EVENT_CLASS_KEYBOARD: u32 = u32::from_be_bytes(*b"keyb");
     const K_EVENT_HOT_KEY_PRESSED: u32 = 5;
+    const K_EVENT_PARAM_DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
+    const TYPE_EVENT_HOT_KEY_ID: u32 = u32::from_be_bytes(*b"hkid");
+    const EVENT_NOT_HANDLED_ERR: OSStatus = -9874;
     const MONOMD_HOTKEY_SIG: u32 = u32::from_be_bytes(*b"MMQC");
     const MONOMD_HOTKEY_ID: u32 = 1;
 
@@ -158,6 +160,15 @@ mod macos_hotkey {
             in_list: *const EventTypeSpec,
             in_user_data: *mut c_void,
             out_ref: *mut EventHandlerRef,
+        ) -> OSStatus;
+        fn GetEventParameter(
+            in_event: EventRef,
+            in_name: u32,
+            in_desired_type: u32,
+            out_actual_type: *mut u32,
+            in_buffer_size: usize,
+            out_actual_size: *mut usize,
+            out_data: *mut c_void,
         ) -> OSStatus;
         fn RegisterEventHotKey(
             in_hot_key_code: u32,
@@ -173,22 +184,39 @@ mod macos_hotkey {
     struct HotkeyHolder {
         handler_installed: bool,
         hotkey_ref: usize,
+        last_parsed: Option<ParsedHotkey>,
         callback: Option<Arc<dyn Fn() + Send + Sync>>,
     }
 
-    static HOLDER: Lazy<Mutex<HotkeyHolder>> = Lazy::new(|| {
+    static HOLDER: LazyLock<Mutex<HotkeyHolder>> = LazyLock::new(|| {
         Mutex::new(HotkeyHolder {
             handler_installed: false,
             hotkey_ref: 0,
+            last_parsed: None,
             callback: None,
         })
     });
 
     extern "C" fn hotkey_handler(
         _next_handler: EventHandlerCallRef,
-        _event: EventRef,
+        event: EventRef,
         _user_data: *mut c_void,
     ) -> OSStatus {
+        let mut hk_id = EventHotKeyID::default();
+        let status = unsafe {
+            GetEventParameter(
+                event,
+                K_EVENT_PARAM_DIRECT_OBJECT,
+                TYPE_EVENT_HOT_KEY_ID,
+                std::ptr::null_mut(),
+                std::mem::size_of::<EventHotKeyID>(),
+                std::ptr::null_mut(),
+                (&mut hk_id as *mut EventHotKeyID).cast::<c_void>(),
+            )
+        };
+        if status != 0 || hk_id.signature != MONOMD_HOTKEY_SIG || hk_id.id != MONOMD_HOTKEY_ID {
+            return EVENT_NOT_HANDLED_ERR;
+        }
         let cb_opt = HOLDER.lock().ok().and_then(|g| g.callback.clone());
         if let Some(cb) = cb_opt {
             cb();
@@ -200,7 +228,6 @@ mod macos_hotkey {
         let mut guard = HOLDER
             .lock()
             .map_err(|_| "Hotkey lock poisoned".to_string())?;
-        guard.callback = Some(cb);
 
         unsafe {
             let target = GetApplicationEventTarget();
@@ -228,6 +255,7 @@ mod macos_hotkey {
                 guard.handler_installed = true;
             }
 
+            let prev_parsed = guard.last_parsed.clone();
             if guard.hotkey_ref != 0 {
                 let _ = UnregisterEventHotKey(guard.hotkey_ref as EventHotKeyRef);
                 guard.hotkey_ref = 0;
@@ -247,9 +275,25 @@ mod macos_hotkey {
                 &mut hk_ref,
             );
             if status != 0 {
+                if let Some(old) = prev_parsed {
+                    let mut restored: EventHotKeyRef = std::ptr::null_mut();
+                    if RegisterEventHotKey(
+                        old.key_code,
+                        old.modifiers,
+                        hot_key_id,
+                        target,
+                        0,
+                        &mut restored,
+                    ) == 0
+                    {
+                        guard.hotkey_ref = restored as usize;
+                    }
+                }
                 return Err(format!("RegisterEventHotKey failed (OSStatus {})", status));
             }
             guard.hotkey_ref = hk_ref as usize;
+            guard.last_parsed = Some(parsed);
+            guard.callback = Some(cb);
         }
 
         Ok(())
@@ -263,19 +307,18 @@ mod macos_hotkey {
                 }
                 guard.hotkey_ref = 0;
             }
+            guard.last_parsed = None;
+            guard.callback = None;
         }
     }
 }
 
-pub struct GlobalHotkeyManager {
-    current_spec: Mutex<Option<String>>,
-}
+#[derive(Default)]
+pub struct GlobalHotkeyManager;
 
 impl GlobalHotkeyManager {
     pub fn new() -> Self {
-        Self {
-            current_spec: Mutex::new(None),
-        }
+        Self
     }
 
     pub fn set_hotkey(
@@ -287,9 +330,6 @@ impl GlobalHotkeyManager {
         if !enabled {
             #[cfg(target_os = "macos")]
             macos_hotkey::unregister();
-            if let Ok(mut g) = self.current_spec.lock() {
-                *g = None;
-            }
             return Ok(());
         }
 
@@ -298,16 +338,13 @@ impl GlobalHotkeyManager {
         #[cfg(target_os = "macos")]
         {
             macos_hotkey::register(parsed, on_trigger)?;
+            Ok(())
         }
         #[cfg(not(target_os = "macos"))]
         {
             let _ = (parsed, on_trigger);
+            Err("Global Quick Capture hotkey is currently supported on macOS only".to_string())
         }
-
-        if let Ok(mut g) = self.current_spec.lock() {
-            *g = Some(spec.to_string());
-        }
-        Ok(())
     }
 }
 

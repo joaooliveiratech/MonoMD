@@ -1,8 +1,15 @@
 mod cloud;
 mod git_sync;
 mod indexer;
+mod menu;
+mod protocol;
 mod quick_capture;
+mod related;
+mod search_query;
+mod state;
+mod util;
 mod vault;
+mod watcher;
 
 use cloud::{
     create_cloud_vault, delete_vault_folder, detect_cloud_providers, get_active_cloud_status,
@@ -16,545 +23,64 @@ use git_sync::{
     git_test_connection, GitProviderAuth, GitStatus, GitSyncResult, NoteVersionEntry,
 };
 use indexer::{
-    is_image_extension, link_unlinked_mention_in_file, parse_headings, toggle_task_in_file,
+    link_unlinked_mention_in_file, parse_headings, toggle_task_in_file,
     update_wikilinks_for_rename, HeadingItem, OrphanAttachment, ReplaceResult, SearchMatch,
-    SearchOptions, TaskItem, UnlinkedMention, VaultCache, VaultIndex,
+    SearchOptions, TaskItem, UnlinkedMention, VaultIndex, VaultNoteContentItem,
 };
-use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use std::collections::{HashMap, HashSet};
+use menu::{build_app_menu, tr};
+use protocol::serve_vault_asset;
+use related::RelatedNote;
+use state::{
+    paths_equivalent, ActiveVault, GlobalHotkeyState, MenuLanguage, RecentSelfWrites,
+    VaultIndexState, VaultWatcherState,
+};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant, UNIX_EPOCH};
-use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State, WebviewUrl, WebviewWindowBuilder};
 use vault::{
     append_quick_capture, copy_attachment_from_path, create_folder, create_note,
-    default_vault_path, delete_entry, ensure_starter_vault, get_note_mtime_ms,
-    get_writing_activity, list_file_tree, read_note, read_vault_data_file, rename_entry,
-    safe_resolve, save_attachment_bytes, write_note, write_vault_data_file, FileNode,
-    SavedAttachment, WritingDayActivity,
+    default_vault_path, delete_entry, ensure_starter_vault, get_note_mtime_ms, list_file_tree,
+    read_note, read_vault_data_file, rename_entry, safe_resolve, save_attachment_bytes, write_note,
+    write_vault_data_file, FileNode, SavedAttachment, WritingDayActivity,
 };
+use watcher::start_vault_watcher;
 
-struct ActiveVault(Arc<Mutex<Option<PathBuf>>>);
-struct VaultIndexState(Arc<RwLock<Option<VaultCache>>>);
-struct CacheBuildLock(Arc<Mutex<()>>);
-struct VaultWatcherState(Mutex<Option<RecommendedWatcher>>);
-struct RecentSelfWrites(Arc<Mutex<HashMap<String, Instant>>>);
-struct MenuLanguage(Mutex<String>);
-struct GlobalHotkeyState(Arc<quick_capture::GlobalHotkeyManager>);
+async fn activate_vault(
+    app: AppHandle,
+    path: PathBuf,
+    lang: Option<String>,
+    active_vault: State<'_, ActiveVault>,
+    cache_state: State<'_, VaultIndexState>,
+    watcher_state: State<'_, VaultWatcherState>,
+    self_writes: State<'_, RecentSelfWrites>,
+) -> Result<String, String> {
+    let path_for_init = path.clone();
+    tauri::async_runtime::spawn_blocking(move || ensure_starter_vault(&path_for_init, lang.as_deref()))
+        .await
+        .map_err(|e| format!("Vault init task failed: {}", e))??;
 
-fn record_self_write(self_writes: &Arc<Mutex<HashMap<String, Instant>>>, rel_path: &str) {
-    let clean = crate::vault::normalize_rel_path(rel_path);
-    if clean.is_empty() {
-        return;
+    let changed = active_vault.set(Some(path.clone()));
+    let watcher_missing = watcher_state
+        .0
+        .lock()
+        .map(|g| g.is_none())
+        .unwrap_or(true);
+    if changed {
+        cache_state.invalidate();
     }
-    if let Ok(mut map) = self_writes.lock() {
-        let now = Instant::now();
-        if map.len() > 64 {
-            map.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(2));
-        }
-        map.insert(clean, now);
+    if changed || watcher_missing {
+        start_vault_watcher(
+            &app,
+            path.clone(),
+            &watcher_state,
+            &active_vault.0,
+            &cache_state.cache,
+            &cache_state.epoch,
+            &self_writes.0,
+        );
     }
-}
-
-fn is_recent_self_write(self_writes: &Arc<Mutex<HashMap<String, Instant>>>, rel_path: &str) -> bool {
-    let Ok(mut map) = self_writes.lock() else {
-        return false;
-    };
-    let now = Instant::now();
-    if let Some(ts) = map.get(rel_path) {
-        if now.duration_since(*ts) < Duration::from_millis(850) {
-            return true;
-        }
-        map.remove(rel_path);
-    }
-    false
-}
-
-fn start_vault_watcher<R: Runtime>(
-    app: &AppHandle<R>,
-    vault_root: PathBuf,
-    watcher_state: &State<'_, VaultWatcherState>,
-    cache_state: &Arc<RwLock<Option<VaultCache>>>,
-    self_writes: &Arc<Mutex<HashMap<String, Instant>>>,
-) {
-    let pending_paths: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
-    let flush_scheduled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let handle = app.clone();
-    let root_for_cb = vault_root.clone();
-    let canon_root = std::fs::canonicalize(&vault_root).unwrap_or_else(|_| vault_root.clone());
-    let cache_for_cb = cache_state.clone();
-    let self_writes_for_cb = self_writes.clone();
-
-    let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        let Ok(event) = res else {
-            return;
-        };
-        if !matches!(
-            event.kind,
-            EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
-        ) {
-            return;
-        }
-        let mut changed_any = false;
-        if let Ok(mut set) = pending_paths.lock() {
-            for p in event.paths {
-                let rel_opt = p
-                    .strip_prefix(&root_for_cb)
-                    .or_else(|_| p.strip_prefix(&canon_root))
-                    .ok();
-                let Some(rel) = rel_opt else {
-                    continue;
-                };
-                if rel.components().any(|c| {
-                    c.as_os_str()
-                        .to_str()
-                        .map(|s| s.starts_with('.'))
-                        .unwrap_or(false)
-                }) {
-                    continue;
-                }
-                let rel_str = rel.to_string_lossy().replace('\\', "/");
-                if !rel_str.is_empty() && !is_recent_self_write(&self_writes_for_cb, &rel_str) {
-                    set.insert(rel_str);
-                    changed_any = true;
-                }
-            }
-        }
-        if changed_any
-            && !flush_scheduled.swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
-            let pending_clone = pending_paths.clone();
-            let flag_clone = flush_scheduled.clone();
-            let handle_clone = handle.clone();
-            let cache_clone = cache_for_cb.clone();
-            let root_clone = root_for_cb.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                std::thread::sleep(Duration::from_millis(250));
-                let paths: Vec<String> = {
-                    let drained = pending_clone
-                        .lock()
-                        .map(|mut s| s.drain().collect::<Vec<String>>())
-                        .unwrap_or_default();
-                    flag_clone.store(false, std::sync::atomic::Ordering::SeqCst);
-                    drained
-                };
-                if !paths.is_empty() {
-                    let mut should_invalidate = false;
-                    let mut updates: Vec<(String, Option<String>)> = Vec::new();
-                    for rel in &paths {
-                        if rel.ends_with(".md") {
-                            match read_note(&root_clone, rel) {
-                                Ok(content) => updates.push((rel.clone(), Some(content))),
-                                Err(_) => updates.push((rel.clone(), None)),
-                            }
-                        } else {
-                            should_invalidate = true;
-                        }
-                    }
-                    if should_invalidate {
-                        invalidate_vault_cache(&cache_clone);
-                    } else if let Ok(mut guard) = cache_clone.write() {
-                        if let Some(cache) = guard.as_mut() {
-                            if cache.vault_root == root_clone {
-                                for (rel, maybe_content) in updates {
-                                    match maybe_content {
-                                        Some(content) => cache.upsert_note(&rel, &content),
-                                        None => cache.remove_entry(&rel),
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let _ = handle_clone.emit("vault:external-change", paths);
-                }
-            });
-        }
-    });
-
-    if let Ok(mut w) = watcher {
-        if w.watch(&vault_root, RecursiveMode::Recursive).is_ok() {
-            if let Ok(mut guard) = watcher_state.0.lock() {
-                *guard = Some(w);
-            }
-        }
-    }
-}
-
-async fn with_vault_cache<T, F>(
-    root: PathBuf,
-    cache_state: &State<'_, VaultIndexState>,
-    build_lock: &State<'_, CacheBuildLock>,
-    f: F,
-) -> Result<T, String>
-where
-    T: Send + 'static,
-    F: FnOnce(&VaultCache) -> T + Send + 'static,
-{
-    let cache_arc = cache_state.0.clone();
-    let lock_arc = build_lock.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        if let Ok(guard) = cache_arc.read() {
-            if let Some(cache) = guard.as_ref() {
-                if cache.vault_root == root {
-                    return f(cache);
-                }
-            }
-        }
-        let _build_guard = lock_arc.lock().ok();
-        if let Ok(guard) = cache_arc.read() {
-            if let Some(cache) = guard.as_ref() {
-                if cache.vault_root == root {
-                    return f(cache);
-                }
-            }
-        }
-        let built = VaultCache::build(&root);
-        let result = f(&built);
-        if let Ok(mut guard) = cache_arc.write() {
-            *guard = Some(built);
-        }
-        result
-    })
-    .await
-    .map_err(|e| format!("Vault cache task failed: {}", e))
-}
-
-fn invalidate_vault_cache(cache_state: &Arc<RwLock<Option<VaultCache>>>) {
-    if let Ok(mut guard) = cache_state.write() {
-        *guard = None;
-    }
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(hex, 16) {
-                    out.push(val);
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).to_string()
-}
-
-fn image_mime_type(ext: &str) -> &'static str {
-    match ext.to_ascii_lowercase().as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "svg" => "image/svg+xml",
-        "avif" => "image/avif",
-        "bmp" => "image/bmp",
-        "ico" => "image/x-icon",
-        _ => "application/octet-stream",
-    }
-}
-
-fn tr(lang: &str, en: &'static str, pt: &'static str) -> &'static str {
-    if lang == "pt" {
-        pt
-    } else {
-        en
-    }
-}
-
-fn build_app_menu<R: Runtime>(handle: &AppHandle<R>, lang: &str) -> tauri::Result<Menu<R>> {
-    let settings_item =
-        MenuItemBuilder::with_id("open-settings", tr(lang, "Settings…", "Configurações…"))
-            .accelerator("CmdOrCtrl+,")
-            .build(handle)?;
-
-    let app_menu = SubmenuBuilder::new(handle, "MonoMD")
-        .about(None)
-        .separator()
-        .item(&settings_item)
-        .separator()
-        .services()
-        .separator()
-        .hide()
-        .hide_others()
-        .show_all()
-        .separator()
-        .quit()
-        .build()?;
-
-    let new_note =
-        MenuItemBuilder::with_id("new-note", tr(lang, "New Note", "Nova Nota")).build(handle)?;
-    let new_canvas =
-        MenuItemBuilder::with_id("new-canvas", tr(lang, "New Canvas", "Novo Canvas"))
-            .build(handle)?;
-    let quick_capture_item = MenuItemBuilder::with_id(
-        "quick-capture",
-        tr(lang, "Quick Capture…", "Captura Rápida…"),
-    )
-    .build(handle)?;
-    let flashcards_item = MenuItemBuilder::with_id(
-        "open-flashcards",
-        tr(lang, "Flashcards Review…", "Revisão de Flashcards…"),
-    )
-    .build(handle)?;
-    let writing_stats_item = MenuItemBuilder::with_id(
-        "open-writing-stats",
-        tr(lang, "Writing Stats & Goals…", "Estatísticas e Metas de Escrita…"),
-    )
-    .build(handle)?;
-    let daily_note = MenuItemBuilder::with_id(
-        "open-daily-note",
-        tr(lang, "Today's Daily Note", "Nota Diária de Hoje"),
-    )
-    .build(handle)?;
-    let insert_template = MenuItemBuilder::with_id(
-        "insert-template",
-        tr(lang, "Insert Template…", "Inserir Template…"),
-    )
-    .build(handle)?;
-    let new_from_template = MenuItemBuilder::with_id(
-        "new-from-template",
-        tr(
-            lang,
-            "New Note from Template…",
-            "Nova Nota a partir de Template…",
-        ),
-    )
-    .build(handle)?;
-    let new_folder = MenuItemBuilder::with_id("new-folder", tr(lang, "New Folder…", "Nova Pasta…"))
-        .build(handle)?;
-    let rename_note = MenuItemBuilder::with_id(
-        "rename-note",
-        tr(lang, "Rename Current Note…", "Renomear Nota Atual…"),
-    )
-    .build(handle)?;
-    let open_vault_item =
-        MenuItemBuilder::with_id("open-vault", tr(lang, "Open Vault…", "Abrir Vault…"))
-            .accelerator("CmdOrCtrl+O")
-            .build(handle)?;
-    let cloud_vault_item = MenuItemBuilder::with_id(
-        "open-cloud-settings",
-        tr(lang, "Cloud Vaults…", "Vaults na Nuvem…"),
-    )
-    .build(handle)?;
-    let git_commit_item = MenuItemBuilder::with_id(
-        "git-commit-push",
-        tr(lang, "Git: Commit & Push…", "Git: Commit e Enviar…"),
-    )
-    .build(handle)?;
-    let export_html_item = MenuItemBuilder::with_id(
-        "export-html",
-        tr(lang, "Export as Standalone HTML…", "Exportar como HTML Autocontido…"),
-    )
-    .build(handle)?;
-    let export_pdf_item = MenuItemBuilder::with_id(
-        "export-pdf",
-        tr(lang, "Export as PDF (Print)…", "Exportar como PDF (Imprimir)…"),
-    )
-    .build(handle)?;
-    let export_md_item = MenuItemBuilder::with_id(
-        "export-markdown",
-        tr(lang, "Export as Clean Markdown…", "Exportar como Markdown Limpo…"),
-    )
-    .build(handle)?;
-    let switcher_item =
-        MenuItemBuilder::with_id("open-switcher", "Quick Switcher…").build(handle)?;
-    let search_item = MenuItemBuilder::with_id(
-        "global-search",
-        tr(lang, "Global Vault Search…", "Busca Global no Vault…"),
-    )
-    .build(handle)?;
-    let close_tab_item =
-        MenuItemBuilder::with_id("close-tab", tr(lang, "Close Tab", "Fechar Aba")).build(handle)?;
-    let toggle_pin_tab_item = MenuItemBuilder::with_id(
-        "toggle-pin-tab",
-        tr(lang, "Pin / Unpin Tab", "Fixar / Desafixar Aba"),
-    )
-    .build(handle)?;
-    let close_other_tabs_item = MenuItemBuilder::with_id(
-        "close-other-tabs",
-        tr(lang, "Close Other Tabs", "Fechar Outras Abas"),
-    )
-    .build(handle)?;
-    let close_all_tabs_item = MenuItemBuilder::with_id(
-        "close-all-tabs",
-        tr(lang, "Close All Tabs", "Fechar Todas as Abas"),
-    )
-    .build(handle)?;
-
-    let file_menu = SubmenuBuilder::new(handle, tr(lang, "File", "Arquivo"))
-        .item(&new_note)
-        .item(&new_canvas)
-        .item(&quick_capture_item)
-        .item(&daily_note)
-        .item(&insert_template)
-        .item(&new_from_template)
-        .item(&new_folder)
-        .item(&rename_note)
-        .separator()
-        .item(&flashcards_item)
-        .item(&writing_stats_item)
-        .separator()
-        .item(&open_vault_item)
-        .item(&cloud_vault_item)
-        .item(&git_commit_item)
-        .separator()
-        .item(&export_html_item)
-        .item(&export_pdf_item)
-        .item(&export_md_item)
-        .separator()
-        .item(&switcher_item)
-        .item(&search_item)
-        .separator()
-        .item(&toggle_pin_tab_item)
-        .item(&close_tab_item)
-        .item(&close_other_tabs_item)
-        .item(&close_all_tabs_item)
-        .build()?;
-
-    let cmd_palette =
-        MenuItemBuilder::with_id("open-commands", "Command Palette…").build(handle)?;
-
-    let edit_menu = SubmenuBuilder::new(handle, tr(lang, "Edit", "Editar"))
-        .undo()
-        .redo()
-        .separator()
-        .cut()
-        .copy()
-        .paste()
-        .select_all()
-        .separator()
-        .item(&cmd_palette)
-        .build()?;
-
-    let mode_live =
-        MenuItemBuilder::with_id("mode-live", tr(lang, "Live Mode", "Modo Live")).build(handle)?;
-    let mode_raw = MenuItemBuilder::with_id(
-        "mode-raw",
-        tr(
-            lang,
-            "Raw Mode (Plain Markdown)",
-            "Modo Raw (Markdown Puro)",
-        ),
-    )
-    .build(handle)?;
-    let mode_preview = MenuItemBuilder::with_id(
-        "mode-preview",
-        tr(
-            lang,
-            "Preview Mode (Read-only)",
-            "Modo Preview (Somente Leitura)",
-        ),
-    )
-    .build(handle)?;
-    let fold_all = MenuItemBuilder::with_id(
-        "fold-all",
-        tr(lang, "Collapse All Headings", "Retrair Todos os Títulos"),
-    )
-    .build(handle)?;
-    let unfold_all = MenuItemBuilder::with_id(
-        "unfold-all",
-        tr(lang, "Expand All Headings", "Expandir Todos os Títulos"),
-    )
-    .build(handle)?;
-    let toggle_left = MenuItemBuilder::with_id(
-        "toggle-left",
-        tr(lang, "Toggle Left Panel", "Alternar Painel Esquerdo"),
-    )
-    .build(handle)?;
-    let toggle_right = MenuItemBuilder::with_id(
-        "toggle-right",
-        tr(lang, "Toggle Right Panel", "Alternar Painel Direito"),
-    )
-    .build(handle)?;
-    let open_graph =
-        MenuItemBuilder::with_id("open-graph", tr(lang, "Global Graph", "Grafo Global"))
-            .build(handle)?;
-    let toggle_split = MenuItemBuilder::with_id(
-        "toggle-split",
-        tr(
-            lang,
-            "Toggle Split View (Side by Side)",
-            "Alternar Split View (Lado a Lado)",
-        ),
-    )
-    .build(handle)?;
-    let toggle_zen =
-        MenuItemBuilder::with_id("toggle-zen", tr(lang, "Zen Mode", "Modo Zen")).build(handle)?;
-    let toggle_focus_mode = MenuItemBuilder::with_id(
-        "toggle-focus-mode",
-        tr(lang, "Focus / Typewriter Mode", "Modo Foco / Typewriter"),
-    )
-    .build(handle)?;
-    let open_properties_table = MenuItemBuilder::with_id(
-        "open-properties-table",
-        tr(lang, "Properties / Notes Table…", "Tabela de Propriedades / Notas…"),
-    )
-    .build(handle)?;
-    let toggle_theme = MenuItemBuilder::with_id(
-        "toggle-theme",
-        tr(
-            lang,
-            "Toggle Light / Dark Theme",
-            "Alternar Tema Claro / Escuro",
-        ),
-    )
-    .build(handle)?;
-
-    let view_menu = SubmenuBuilder::new(handle, tr(lang, "View", "Visualizar"))
-        .item(&mode_live)
-        .item(&mode_raw)
-        .item(&mode_preview)
-        .separator()
-        .item(&fold_all)
-        .item(&unfold_all)
-        .separator()
-        .item(&toggle_left)
-        .item(&toggle_right)
-        .item(&toggle_split)
-        .item(&open_graph)
-        .item(&open_properties_table)
-        .item(&toggle_zen)
-        .item(&toggle_focus_mode)
-        .separator()
-        .item(&toggle_theme)
-        .build()?;
-
-    let window_menu = SubmenuBuilder::new(handle, tr(lang, "Window", "Janela"))
-        .minimize()
-        .maximize()
-        .fullscreen()
-        .separator()
-        .item(&PredefinedMenuItem::close_window(handle, None)?)
-        .build()?;
-
-    let shortcuts_help = MenuItemBuilder::with_id(
-        "open-shortcuts",
-        tr(lang, "Keyboard Shortcuts…", "Atalhos de Teclado…"),
-    )
-    .build(handle)?;
-    let help_menu = SubmenuBuilder::new(handle, tr(lang, "Help", "Ajuda"))
-        .item(&shortcuts_help)
-        .build()?;
-
-    let menu = MenuBuilder::new(handle)
-        .items(&[
-            &app_menu,
-            &file_menu,
-            &edit_menu,
-            &view_menu,
-            &window_menu,
-            &help_menu,
-        ])
-        .build()?;
-
-    Ok(menu)
+    Ok(path.to_string_lossy().to_string())
 }
 
 #[tauri::command]
@@ -573,7 +99,7 @@ fn set_menu_language(
 }
 
 #[tauri::command]
-fn get_default_vault(
+async fn get_default_vault(
     app: AppHandle,
     lang: Option<String>,
     state: State<'_, ActiveVault>,
@@ -582,32 +108,11 @@ fn get_default_vault(
     self_writes: State<'_, RecentSelfWrites>,
 ) -> Result<String, String> {
     let path = default_vault_path();
-    ensure_starter_vault(&path, lang.as_deref())?;
-    let changed = state
-        .0
-        .lock()
-        .map(|mut g| {
-            let diff = g.as_ref() != Some(&path);
-            *g = Some(path.clone());
-            diff
-        })
-        .unwrap_or(true);
-    let watcher_missing = watcher_state
-        .0
-        .lock()
-        .map(|g| g.is_none())
-        .unwrap_or(true);
-    if changed {
-        invalidate_vault_cache(&cache_state.0);
-    }
-    if changed || watcher_missing {
-        start_vault_watcher(&app, path.clone(), &watcher_state, &cache_state.0, &self_writes.0);
-    }
-    Ok(path.to_string_lossy().to_string())
+    activate_vault(app, path, lang, state, cache_state, watcher_state, self_writes).await
 }
 
 #[tauri::command]
-fn open_vault(
+async fn open_vault(
     app: AppHandle,
     vault_path: String,
     lang: Option<String>,
@@ -617,33 +122,16 @@ fn open_vault(
     self_writes: State<'_, RecentSelfWrites>,
 ) -> Result<String, String> {
     let path = PathBuf::from(&vault_path);
-    ensure_starter_vault(&path, lang.as_deref())?;
-    let changed = state
-        .0
-        .lock()
-        .map(|mut g| {
-            let diff = g.as_ref() != Some(&path);
-            *g = Some(path.clone());
-            diff
-        })
-        .unwrap_or(true);
-    let watcher_missing = watcher_state
-        .0
-        .lock()
-        .map(|g| g.is_none())
-        .unwrap_or(true);
-    if changed {
-        invalidate_vault_cache(&cache_state.0);
-    }
-    if changed || watcher_missing {
-        start_vault_watcher(&app, path.clone(), &watcher_state, &cache_state.0, &self_writes.0);
-    }
-    Ok(path.to_string_lossy().to_string())
+    activate_vault(app, path, lang, state, cache_state, watcher_state, self_writes).await
 }
 
 #[tauri::command]
-async fn get_file_tree(vault_path: String) -> Result<Vec<FileNode>, String> {
-    tauri::async_runtime::spawn_blocking(move || list_file_tree(&PathBuf::from(vault_path)))
+async fn get_file_tree(
+    vault_path: String,
+    active_vault: State<'_, ActiveVault>,
+) -> Result<Vec<FileNode>, String> {
+    let root = active_vault.validate_path(&vault_path)?;
+    tauri::async_runtime::spawn_blocking(move || list_file_tree(&root))
         .await
         .map_err(|e| format!("File tree task failed: {}", e))?
 }
@@ -651,45 +139,44 @@ async fn get_file_tree(vault_path: String) -> Result<Vec<FileNode>, String> {
 #[tauri::command]
 async fn get_vault_index(
     vault_path: String,
+    active_vault: State<'_, ActiveVault>,
     cache_state: State<'_, VaultIndexState>,
-    build_lock: State<'_, CacheBuildLock>,
-) -> Result<VaultIndex, String> {
-    with_vault_cache(PathBuf::from(vault_path), &cache_state, &build_lock, |cache| {
-        cache.index.clone()
-    })
-    .await
+) -> Result<Arc<VaultIndex>, String> {
+    let root = active_vault.validate_path(&vault_path)?;
+    cache_state
+        .with_vault_cache(root, |cache| Arc::clone(&cache.index))
+        .await
 }
 
 #[tauri::command]
 async fn read_note_file(
     vault_path: String,
     rel_path: String,
+    active_vault: State<'_, ActiveVault>,
     cache_state: State<'_, VaultIndexState>,
 ) -> Result<String, String> {
-    let cache_arc = cache_state.0.clone();
+    let root = active_vault.validate_path(&vault_path)?;
+    let cache_arc = cache_state.cache.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let root = PathBuf::from(&vault_path);
-        let clean_rel = crate::vault::normalize_rel_path(&rel_path);
+        let clean_rel = vault::normalize_rel_path(&rel_path);
         let content = read_note(&root, &clean_rel)?;
-        let needs_upsert = if let Ok(guard) = cache_arc.read() {
-            match guard.as_ref() {
-                Some(cache) if cache.vault_root == root => cache
-                    .notes_by_path
-                    .get(&clean_rel)
-                    .map(|e| e.content != content)
-                    .unwrap_or(true),
-                _ => false,
-            }
-        } else {
-            false
-        };
-        if needs_upsert {
-            if let Ok(mut guard) = cache_arc.write() {
-                if let Some(cache) = guard.as_mut() {
-                    if cache.vault_root == root {
-                        cache.upsert_note(&clean_rel, &content);
-                    }
+        if clean_rel.to_ascii_lowercase().ends_with(".md") {
+            let needs_upsert = if let Ok(guard) = cache_arc.read() {
+                match guard.as_ref() {
+                    Some(cache) if paths_equivalent(&cache.vault_root, &root) => cache
+                        .notes_by_path
+                        .get(&clean_rel)
+                        .map(|e| e.content != content)
+                        .unwrap_or(true),
+                    _ => false,
                 }
+            } else {
+                false
+            };
+            if needs_upsert {
+                VaultIndexState::with_cache_mut_raw(&cache_arc, &root, |cache| {
+                    cache.upsert_note(&clean_rel, &content);
+                });
             }
         }
         Ok(content)
@@ -703,50 +190,53 @@ async fn save_note_file(
     vault_path: String,
     rel_path: String,
     content: String,
+    active_vault: State<'_, ActiveVault>,
     cache_state: State<'_, VaultIndexState>,
     self_writes: State<'_, RecentSelfWrites>,
-) -> Result<(), String> {
-    let cache_arc = cache_state.0.clone();
+) -> Result<u64, String> {
+    let root = active_vault.validate_path(&vault_path)?;
+    let cache_arc = cache_state.cache.clone();
     let sw_arc = self_writes.0.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let root = PathBuf::from(&vault_path);
-        let clean_rel = crate::vault::normalize_rel_path(&rel_path);
-        record_self_write(&sw_arc, &clean_rel);
+        let clean_rel = vault::normalize_rel_path(&rel_path);
+        RecentSelfWrites::record_raw(&sw_arc, &clean_rel);
         write_note(&root, &clean_rel, &content)?;
-        let needs_upsert = if let Ok(guard) = cache_arc.read() {
-            match guard.as_ref() {
-                Some(cache) if cache.vault_root == root => cache
-                    .notes_by_path
-                    .get(&clean_rel)
-                    .map(|e| e.content != content)
-                    .unwrap_or(true),
-                _ => false,
-            }
-        } else {
-            false
-        };
-        if needs_upsert {
-            if let Ok(mut guard) = cache_arc.write() {
-                if let Some(cache) = guard.as_mut() {
-                    if cache.vault_root == root {
-                        cache.upsert_note(&clean_rel, &content);
-                    }
+        let mtime = get_note_mtime_ms(&root, &clean_rel).unwrap_or(0);
+        if clean_rel.to_ascii_lowercase().ends_with(".md") {
+            let needs_upsert = if let Ok(guard) = cache_arc.read() {
+                match guard.as_ref() {
+                    Some(cache) if paths_equivalent(&cache.vault_root, &root) => cache
+                        .notes_by_path
+                        .get(&clean_rel)
+                        .map(|e| e.content != content)
+                        .unwrap_or(true),
+                    _ => false,
                 }
+            } else {
+                false
+            };
+            if needs_upsert {
+                VaultIndexState::with_cache_mut_raw(&cache_arc, &root, |cache| {
+                    cache.upsert_note(&clean_rel, &content);
+                });
             }
         }
-        Ok(())
+        Ok(mtime)
     })
     .await
     .map_err(|e| format!("Save note task failed: {}", e))?
 }
 
 #[tauri::command]
-async fn get_note_mtime(vault_path: String, rel_path: String) -> Result<u64, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        get_note_mtime_ms(&PathBuf::from(vault_path), &rel_path)
-    })
-    .await
-    .map_err(|e| format!("Stat note task failed: {}", e))?
+async fn get_note_mtime(
+    vault_path: String,
+    rel_path: String,
+    active_vault: State<'_, ActiveVault>,
+) -> Result<u64, String> {
+    let root = active_vault.validate_path(&vault_path)?;
+    tauri::async_runtime::spawn_blocking(move || get_note_mtime_ms(&root, &rel_path))
+        .await
+        .map_err(|e| format!("Stat note task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -754,22 +244,28 @@ async fn create_note_file(
     vault_path: String,
     rel_path: String,
     initial_content: Option<String>,
+    active_vault: State<'_, ActiveVault>,
     cache_state: State<'_, VaultIndexState>,
     self_writes: State<'_, RecentSelfWrites>,
 ) -> Result<String, String> {
-    let cache_arc = cache_state.0.clone();
+    let root = active_vault.validate_path(&vault_path)?;
+    let cache_arc = cache_state.cache.clone();
     let sw_arc = self_writes.0.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let root = PathBuf::from(&vault_path);
+        let clean_input = vault::normalize_rel_path(&rel_path);
+        let predicted = if clean_input.ends_with(".md") || clean_input.ends_with(".canvas") {
+            clean_input
+        } else {
+            format!("{}.md", clean_input)
+        };
+        RecentSelfWrites::record_raw(&sw_arc, &predicted);
         let created_rel = create_note(&root, &rel_path, initial_content.as_deref())?;
-        record_self_write(&sw_arc, &created_rel);
-        if let Ok(content) = read_note(&root, &created_rel) {
-            if let Ok(mut guard) = cache_arc.write() {
-                if let Some(cache) = guard.as_mut() {
-                    if cache.vault_root == root {
-                        cache.upsert_note(&created_rel, &content);
-                    }
-                }
+        RecentSelfWrites::record_raw(&sw_arc, &created_rel);
+        if created_rel.to_ascii_lowercase().ends_with(".md") {
+            if let Ok(content) = read_note(&root, &created_rel) {
+                VaultIndexState::with_cache_mut_raw(&cache_arc, &root, |cache| {
+                    cache.upsert_note(&created_rel, &content);
+                });
             }
         }
         Ok(created_rel)
@@ -779,9 +275,17 @@ async fn create_note_file(
 }
 
 #[tauri::command]
-async fn create_vault_folder(vault_path: String, rel_path: String) -> Result<(), String> {
+async fn create_vault_folder(
+    vault_path: String,
+    rel_path: String,
+    active_vault: State<'_, ActiveVault>,
+    self_writes: State<'_, RecentSelfWrites>,
+) -> Result<(), String> {
+    let root = active_vault.validate_path(&vault_path)?;
+    let sw_arc = self_writes.0.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        create_folder(&PathBuf::from(vault_path), &rel_path)
+        RecentSelfWrites::record_raw(&sw_arc, &rel_path);
+        create_folder(&root, &rel_path)
     })
     .await
     .map_err(|e| format!("Create folder task failed: {}", e))?
@@ -792,23 +296,25 @@ async fn rename_vault_entry(
     vault_path: String,
     old_rel: String,
     new_rel: String,
+    active_vault: State<'_, ActiveVault>,
     cache_state: State<'_, VaultIndexState>,
     self_writes: State<'_, RecentSelfWrites>,
 ) -> Result<String, String> {
-    let cache_arc = cache_state.0.clone();
+    let root = active_vault.validate_path(&vault_path)?;
+    let cache_arc = cache_state.cache.clone();
+    let epoch_arc = cache_state.epoch.clone();
     let sw_arc = self_writes.0.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let root = PathBuf::from(&vault_path);
-        let clean_old = crate::vault::normalize_rel_path(&old_rel);
-        record_self_write(&sw_arc, &clean_old);
+        let clean_old = vault::normalize_rel_path(&old_rel);
+        RecentSelfWrites::record_raw(&sw_arc, &clean_old);
         let updated = rename_entry(&root, &clean_old, &new_rel)?;
-        record_self_write(&sw_arc, &updated);
+        RecentSelfWrites::record_raw(&sw_arc, &updated);
         let both_md = clean_old.ends_with(".md") && updated.ends_with(".md");
         let is_dir = root.join(&updated).is_dir();
         if both_md || is_dir {
             let _ = update_wikilinks_for_rename(&root, &clean_old, &updated);
         }
-        invalidate_vault_cache(&cache_arc);
+        VaultIndexState::invalidate_raw(&cache_arc, &epoch_arc);
         Ok(updated)
     })
     .await
@@ -819,23 +325,20 @@ async fn rename_vault_entry(
 async fn delete_vault_entry(
     vault_path: String,
     rel_path: String,
+    active_vault: State<'_, ActiveVault>,
     cache_state: State<'_, VaultIndexState>,
     self_writes: State<'_, RecentSelfWrites>,
 ) -> Result<(), String> {
-    let cache_arc = cache_state.0.clone();
+    let root = active_vault.validate_path(&vault_path)?;
+    let cache_arc = cache_state.cache.clone();
     let sw_arc = self_writes.0.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let root = PathBuf::from(&vault_path);
-        let clean_rel = crate::vault::normalize_rel_path(&rel_path);
-        record_self_write(&sw_arc, &clean_rel);
+        let clean_rel = vault::normalize_rel_path(&rel_path);
+        RecentSelfWrites::record_raw(&sw_arc, &clean_rel);
         delete_entry(&root, &clean_rel)?;
-        if let Ok(mut guard) = cache_arc.write() {
-            if let Some(cache) = guard.as_mut() {
-                if cache.vault_root == root {
-                    cache.remove_entry(&clean_rel);
-                }
-            }
-        }
+        VaultIndexState::with_cache_mut_raw(&cache_arc, &root, |cache| {
+            cache.remove_entry(&clean_rel);
+        });
         Ok(())
     })
     .await
@@ -851,28 +354,48 @@ fn get_note_headings(content: String) -> Vec<HeadingItem> {
 async fn search_vault(
     vault_path: String,
     query: String,
+    active_vault: State<'_, ActiveVault>,
     cache_state: State<'_, VaultIndexState>,
-    build_lock: State<'_, CacheBuildLock>,
 ) -> Result<Vec<SearchMatch>, String> {
-    with_vault_cache(PathBuf::from(vault_path), &cache_state, &build_lock, move |cache| {
-        cache.search(&query, 100)
-    })
-    .await
+    let root = active_vault.validate_path(&vault_path)?;
+    cache_state
+        .with_vault_cache(root, move |cache| cache.search(&query, 100))
+        .await
 }
 
 #[tauri::command]
 async fn find_unlinked_mentions(
     vault_path: String,
     target_path: String,
+    active_vault: State<'_, ActiveVault>,
     cache_state: State<'_, VaultIndexState>,
-    build_lock: State<'_, CacheBuildLock>,
 ) -> Result<Vec<UnlinkedMention>, String> {
-    with_vault_cache(PathBuf::from(vault_path), &cache_state, &build_lock, move |cache| {
-        cache.find_unlinked_mentions(&target_path, 40)
-    })
-    .await
+    let root = active_vault.validate_path(&vault_path)?;
+    cache_state
+        .with_vault_cache(root, move |cache| {
+            cache.find_unlinked_mentions(&target_path, 40)
+        })
+        .await
 }
 
+#[tauri::command]
+async fn find_related_notes(
+    vault_path: String,
+    target_path: String,
+    limit: Option<usize>,
+    active_vault: State<'_, ActiveVault>,
+    cache_state: State<'_, VaultIndexState>,
+) -> Result<Vec<RelatedNote>, String> {
+    let root = active_vault.validate_path(&vault_path)?;
+    let max_items = limit.unwrap_or(8);
+    cache_state
+        .with_vault_cache(root, move |cache| {
+            cache.find_related_notes(&target_path, max_items)
+        })
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn link_unlinked_mention(
     vault_path: String,
@@ -880,15 +403,16 @@ async fn link_unlinked_mention(
     line: usize,
     matched_text: String,
     target_name: String,
+    active_vault: State<'_, ActiveVault>,
     cache_state: State<'_, VaultIndexState>,
     self_writes: State<'_, RecentSelfWrites>,
 ) -> Result<(), String> {
-    let cache_arc = cache_state.0.clone();
+    let root = active_vault.validate_path(&vault_path)?;
+    let cache_arc = cache_state.cache.clone();
     let sw_arc = self_writes.0.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let root = PathBuf::from(&vault_path);
-        let clean_source = crate::vault::normalize_rel_path(&source_path);
-        record_self_write(&sw_arc, &clean_source);
+        let clean_source = vault::normalize_rel_path(&source_path);
+        RecentSelfWrites::record_raw(&sw_arc, &clean_source);
         let updated = link_unlinked_mention_in_file(
             &root,
             &clean_source,
@@ -896,13 +420,9 @@ async fn link_unlinked_mention(
             &matched_text,
             &target_name,
         )?;
-        if let Ok(mut guard) = cache_arc.write() {
-            if let Some(cache) = guard.as_mut() {
-                if cache.vault_root == root {
-                    cache.upsert_note(&clean_source, &updated);
-                }
-            }
-        }
+        VaultIndexState::with_cache_mut_raw(&cache_arc, &root, |cache| {
+            cache.upsert_note(&clean_source, &updated);
+        });
         Ok(())
     })
     .await
@@ -912,13 +432,13 @@ async fn link_unlinked_mention(
 #[tauri::command]
 async fn list_vault_tasks(
     vault_path: String,
+    active_vault: State<'_, ActiveVault>,
     cache_state: State<'_, VaultIndexState>,
-    build_lock: State<'_, CacheBuildLock>,
 ) -> Result<Vec<TaskItem>, String> {
-    with_vault_cache(PathBuf::from(vault_path), &cache_state, &build_lock, |cache| {
-        cache.list_tasks()
-    })
-    .await
+    let root = active_vault.validate_path(&vault_path)?;
+    cache_state
+        .with_vault_cache(root, |cache| cache.list_tasks())
+        .await
 }
 
 #[tauri::command]
@@ -926,23 +446,20 @@ async fn toggle_vault_task(
     vault_path: String,
     rel_path: String,
     line: usize,
+    active_vault: State<'_, ActiveVault>,
     cache_state: State<'_, VaultIndexState>,
     self_writes: State<'_, RecentSelfWrites>,
 ) -> Result<String, String> {
-    let cache_arc = cache_state.0.clone();
+    let root = active_vault.validate_path(&vault_path)?;
+    let cache_arc = cache_state.cache.clone();
     let sw_arc = self_writes.0.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let root = PathBuf::from(&vault_path);
-        let clean_rel = crate::vault::normalize_rel_path(&rel_path);
-        record_self_write(&sw_arc, &clean_rel);
+        let clean_rel = vault::normalize_rel_path(&rel_path);
+        RecentSelfWrites::record_raw(&sw_arc, &clean_rel);
         let updated = toggle_task_in_file(&root, &clean_rel, line)?;
-        if let Ok(mut guard) = cache_arc.write() {
-            if let Some(cache) = guard.as_mut() {
-                if cache.vault_root == root {
-                    cache.upsert_note(&clean_rel, &updated);
-                }
-            }
-        }
+        VaultIndexState::with_cache_mut_raw(&cache_arc, &root, |cache| {
+            cache.upsert_note(&clean_rel, &updated);
+        });
         Ok(updated)
     })
     .await
@@ -953,13 +470,67 @@ async fn toggle_vault_task(
 async fn search_vault_advanced(
     vault_path: String,
     options: SearchOptions,
+    active_vault: State<'_, ActiveVault>,
     cache_state: State<'_, VaultIndexState>,
-    build_lock: State<'_, CacheBuildLock>,
 ) -> Result<Vec<SearchMatch>, String> {
-    with_vault_cache(PathBuf::from(vault_path), &cache_state, &build_lock, move |cache| {
-        cache.search_advanced(&options)
+    let root = active_vault.validate_path(&vault_path)?;
+    cache_state
+        .with_vault_cache(root, move |cache| cache.search_advanced(&options))
+        .await?
+}
+
+async fn apply_planned_bulk_writes(
+    root: PathBuf,
+    planned: Vec<(String, String)>,
+    replacements: usize,
+    cache_state: &VaultIndexState,
+    self_writes: &RecentSelfWrites,
+) -> Result<ReplaceResult, String> {
+    let cache_arc = cache_state.cache.clone();
+    let sw_arc = self_writes.0.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut files_updated = 0usize;
+        let mut updated_paths = Vec::with_capacity(planned.len());
+        let mut batch_updates: Vec<(String, Option<String>)> = Vec::with_capacity(planned.len());
+        let mut write_err: Option<String> = None;
+
+        for (rel_path, next_content) in planned {
+            let full = match safe_resolve(&root, &rel_path) {
+                Ok(p) => p,
+                Err(e) => {
+                    write_err = Some(e);
+                    break;
+                }
+            };
+            RecentSelfWrites::record_raw(&sw_arc, &rel_path);
+            if let Err(e) = vault::write_atomic(&full, &next_content) {
+                write_err = Some(format!("Failed to update {}: {}", rel_path, e));
+                break;
+            }
+            files_updated += 1;
+            updated_paths.push(rel_path.clone());
+            batch_updates.push((rel_path, Some(next_content)));
+        }
+
+        if !batch_updates.is_empty() {
+            VaultIndexState::with_cache_mut_raw(&cache_arc, &root, |cache| {
+                cache.apply_batch(batch_updates);
+            });
+        }
+
+        if let Some(err) = write_err {
+            return Err(err);
+        }
+
+        Ok(ReplaceResult {
+            files_updated,
+            replacements,
+            updated_paths,
+        })
     })
-    .await?
+    .await
+    .map_err(|e| format!("Bulk update task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -967,28 +538,17 @@ async fn replace_in_vault_cmd(
     vault_path: String,
     options: SearchOptions,
     replacement: String,
+    active_vault: State<'_, ActiveVault>,
     cache_state: State<'_, VaultIndexState>,
+    self_writes: State<'_, RecentSelfWrites>,
 ) -> Result<ReplaceResult, String> {
-    let cache_arc = cache_state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let root = PathBuf::from(&vault_path);
-        let mut guard = cache_arc
-            .write()
-            .map_err(|_| "Cache lock poisoned".to_string())?;
-        let needs_build = guard
-            .as_ref()
-            .map(|c| c.vault_root != root)
-            .unwrap_or(true);
-        if needs_build {
-            *guard = Some(VaultCache::build(&root));
-        }
-        guard
-            .as_mut()
-            .ok_or_else(|| "Vault cache unavailable".to_string())?
-            .replace_in_vault(&options, &replacement)
-    })
-    .await
-    .map_err(|e| format!("Replace in vault failed: {}", e))?
+    let root = active_vault.validate_path(&vault_path)?;
+    let (planned, replacements) = cache_state
+        .with_vault_cache(root.clone(), move |cache| {
+            cache.plan_replace_in_vault(&options, &replacement)
+        })
+        .await??;
+    apply_planned_bulk_writes(root, planned, replacements, &cache_state, &self_writes).await
 }
 
 #[tauri::command]
@@ -996,40 +556,29 @@ async fn rename_tag_in_vault_cmd(
     vault_path: String,
     old_tag: String,
     new_tag: String,
+    active_vault: State<'_, ActiveVault>,
     cache_state: State<'_, VaultIndexState>,
+    self_writes: State<'_, RecentSelfWrites>,
 ) -> Result<ReplaceResult, String> {
-    let cache_arc = cache_state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let root = PathBuf::from(&vault_path);
-        let mut guard = cache_arc
-            .write()
-            .map_err(|_| "Cache lock poisoned".to_string())?;
-        let needs_build = guard
-            .as_ref()
-            .map(|c| c.vault_root != root)
-            .unwrap_or(true);
-        if needs_build {
-            *guard = Some(VaultCache::build(&root));
-        }
-        guard
-            .as_mut()
-            .ok_or_else(|| "Vault cache unavailable".to_string())?
-            .rename_tag_in_vault(&old_tag, &new_tag)
-    })
-    .await
-    .map_err(|e| format!("Rename tag failed: {}", e))?
+    let root = active_vault.validate_path(&vault_path)?;
+    let (planned, replacements) = cache_state
+        .with_vault_cache(root.clone(), move |cache| {
+            cache.plan_rename_tag_in_vault(&old_tag, &new_tag)
+        })
+        .await??;
+    apply_planned_bulk_writes(root, planned, replacements, &cache_state, &self_writes).await
 }
 
 #[tauri::command]
 async fn find_orphan_attachments_cmd(
     vault_path: String,
+    active_vault: State<'_, ActiveVault>,
     cache_state: State<'_, VaultIndexState>,
-    build_lock: State<'_, CacheBuildLock>,
 ) -> Result<Vec<OrphanAttachment>, String> {
-    with_vault_cache(PathBuf::from(vault_path), &cache_state, &build_lock, |cache| {
-        cache.find_orphan_attachments()
-    })
-    .await
+    let root = active_vault.validate_path(&vault_path)?;
+    cache_state
+        .with_vault_cache(root, |cache| cache.find_orphan_attachments())
+        .await
 }
 
 #[tauri::command]
@@ -1037,9 +586,11 @@ async fn git_note_history_cmd(
     vault_path: String,
     rel_path: String,
     limit: Option<usize>,
+    active_vault: State<'_, ActiveVault>,
 ) -> Result<Vec<NoteVersionEntry>, String> {
+    let root = active_vault.validate_path(&vault_path)?;
     tauri::async_runtime::spawn_blocking(move || {
-        git_note_history(&PathBuf::from(vault_path), &rel_path, limit.unwrap_or(40))
+        git_note_history(&root, &rel_path, limit.unwrap_or(40))
     })
     .await
     .map_err(|e| format!("Git note history failed: {}", e))?
@@ -1050,12 +601,12 @@ async fn git_note_diff_cmd(
     vault_path: String,
     rel_path: String,
     commit_hash: String,
+    active_vault: State<'_, ActiveVault>,
 ) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        git_note_diff(&PathBuf::from(vault_path), &rel_path, &commit_hash)
-    })
-    .await
-    .map_err(|e| format!("Git note diff failed: {}", e))?
+    let root = active_vault.validate_path(&vault_path)?;
+    tauri::async_runtime::spawn_blocking(move || git_note_diff(&root, &rel_path, &commit_hash))
+        .await
+        .map_err(|e| format!("Git note diff failed: {}", e))?
 }
 
 #[tauri::command]
@@ -1063,12 +614,14 @@ async fn git_note_content_at_cmd(
     vault_path: String,
     rel_path: String,
     commit_hash: String,
+    active_vault: State<'_, ActiveVault>,
 ) -> Result<String, String> {
+    let root = active_vault.validate_path(&vault_path)?;
     tauri::async_runtime::spawn_blocking(move || {
-        git_note_content_at(&PathBuf::from(vault_path), &rel_path, &commit_hash)
+        git_note_content_at(&root, &rel_path, &commit_hash)
     })
     .await
-    .map_err(|e| format!("Git note restore read failed: {}", e))?
+    .map_err(|e| format!("Git note content failed: {}", e))?
 }
 
 #[tauri::command]
@@ -1079,14 +632,14 @@ async fn list_cloud_providers(
         detect_cloud_providers(active_vault_path.as_deref())
     })
     .await
-    .map_err(|e| format!("Cloud detection failed: {}", e))
+    .map_err(|e| format!("Cloud detection task failed: {}", e))
 }
 
 #[tauri::command]
 async fn get_cloud_status(vault_path: String) -> Result<ActiveCloudStatus, String> {
     tauri::async_runtime::spawn_blocking(move || get_active_cloud_status(&vault_path))
         .await
-        .map_err(|e| format!("Cloud status check failed: {}", e))
+        .map_err(|e| format!("Cloud status task failed: {}", e))
 }
 
 #[tauri::command]
@@ -1126,57 +679,106 @@ async fn rename_vault_folder_cmd(
     self_writes: State<'_, RecentSelfWrites>,
 ) -> Result<String, String> {
     let old_root = PathBuf::from(&vault_path);
-    let new_path = tauri::async_runtime::spawn_blocking(move || rename_vault_folder(&vault_path, &new_name))
-        .await
-        .map_err(|e| format!("Vault rename failed: {}", e))??;
-    let new_root = PathBuf::from(&new_path);
-    let mut was_active = false;
-    if let Ok(mut guard) = active_vault.0.lock() {
-        if guard.as_ref() == Some(&old_root) {
-            *guard = Some(new_root.clone());
-            was_active = true;
-        }
-    }
-    if let Ok(mut guard) = cache_state.0.write() {
-        if guard.as_ref().map(|c| &c.vault_root) == Some(&old_root) {
-            *guard = None;
-        }
-    }
-    if was_active {
-        start_vault_watcher(&app, new_root, &watcher_state, &cache_state.0, &self_writes.0);
-    }
-    Ok(new_path)
-}
+    let was_active = active_vault
+        .get()
+        .map(|a| paths_equivalent(&a, &old_root))
+        .unwrap_or(false);
 
-#[tauri::command]
-async fn delete_vault_folder_cmd(
-    vault_path: String,
-    active_vault: State<'_, ActiveVault>,
-    cache_state: State<'_, VaultIndexState>,
-    watcher_state: State<'_, VaultWatcherState>,
-) -> Result<(), String> {
-    let old_root = PathBuf::from(&vault_path);
-    tauri::async_runtime::spawn_blocking(move || delete_vault_folder(&vault_path))
-        .await
-        .map_err(|e| format!("Vault deletion failed: {}", e))??;
-    let mut was_active = false;
-    if let Ok(mut guard) = active_vault.0.lock() {
-        if guard.as_ref() == Some(&old_root) {
-            *guard = None;
-            was_active = true;
-        }
-    }
-    if let Ok(mut guard) = cache_state.0.write() {
-        if guard.as_ref().map(|c| &c.vault_root) == Some(&old_root) {
-            *guard = None;
-        }
-    }
+    // Release OS directory handle BEFORE renaming the folder.
     if was_active {
         if let Ok(mut guard) = watcher_state.0.lock() {
             *guard = None;
         }
     }
-    Ok(())
+
+    let rename_res =
+        tauri::async_runtime::spawn_blocking(move || rename_vault_folder(&vault_path, &new_name))
+            .await
+            .map_err(|e| format!("Vault rename failed: {}", e))?;
+
+    match rename_res {
+        Ok(new_path) => {
+            let new_root = PathBuf::from(&new_path);
+            if was_active {
+                active_vault.set(Some(new_root.clone()));
+                cache_state.invalidate();
+                start_vault_watcher(
+                    &app,
+                    new_root,
+                    &watcher_state,
+                    &active_vault.0,
+                    &cache_state.cache,
+                    &cache_state.epoch,
+                    &self_writes.0,
+                );
+            }
+            Ok(new_path)
+        }
+        Err(e) => {
+            if was_active {
+                start_vault_watcher(
+                    &app,
+                    old_root,
+                    &watcher_state,
+                    &active_vault.0,
+                    &cache_state.cache,
+                    &cache_state.epoch,
+                    &self_writes.0,
+                );
+            }
+            Err(e)
+        }
+    }
+}
+
+#[tauri::command]
+async fn delete_vault_folder_cmd(
+    app: AppHandle,
+    vault_path: String,
+    active_vault: State<'_, ActiveVault>,
+    cache_state: State<'_, VaultIndexState>,
+    watcher_state: State<'_, VaultWatcherState>,
+    self_writes: State<'_, RecentSelfWrites>,
+) -> Result<(), String> {
+    let old_root = PathBuf::from(&vault_path);
+    let was_active = active_vault
+        .get()
+        .map(|a| paths_equivalent(&a, &old_root))
+        .unwrap_or(false);
+
+    if was_active {
+        if let Ok(mut guard) = watcher_state.0.lock() {
+            *guard = None;
+        }
+    }
+
+    let delete_res = tauri::async_runtime::spawn_blocking(move || delete_vault_folder(&vault_path))
+        .await
+        .map_err(|e| format!("Vault deletion failed: {}", e))?;
+
+    match delete_res {
+        Ok(()) => {
+            if was_active {
+                active_vault.set(None);
+                cache_state.invalidate();
+            }
+            Ok(())
+        }
+        Err(e) => {
+            if was_active {
+                start_vault_watcher(
+                    &app,
+                    old_root,
+                    &watcher_state,
+                    &active_vault.0,
+                    &cache_state.cache,
+                    &cache_state.epoch,
+                    &self_writes.0,
+                );
+            }
+            Err(e)
+        }
+    }
 }
 
 #[tauri::command]
@@ -1232,34 +834,37 @@ async fn git_create_and_connect_repo_cmd(
     repo_name: String,
     is_private: bool,
     branch: Option<String>,
+    active_vault: State<'_, ActiveVault>,
 ) -> Result<GitStatus, String> {
+    let root = active_vault.validate_path(&vault_path)?;
     tauri::async_runtime::spawn_blocking(move || {
-        git_create_and_connect_repo(
-            &PathBuf::from(vault_path),
-            &provider,
-            &repo_name,
-            is_private,
-            branch.as_deref(),
-        )
+        git_create_and_connect_repo(&root, &provider, &repo_name, is_private, branch.as_deref())
     })
     .await
     .map_err(|e| format!("Git repo creation failed: {}", e))?
 }
 
 #[tauri::command]
-async fn git_status_cmd(vault_path: String) -> Result<GitStatus, String> {
-    tauri::async_runtime::spawn_blocking(move || get_git_status(&PathBuf::from(vault_path)))
+async fn git_status_cmd(
+    vault_path: String,
+    active_vault: State<'_, ActiveVault>,
+) -> Result<GitStatus, String> {
+    let root = active_vault.validate_path(&vault_path)?;
+    tauri::async_runtime::spawn_blocking(move || get_git_status(&root))
         .await
         .map_err(|e| format!("Git status task failed: {}", e))
 }
 
 #[tauri::command]
-async fn git_init_cmd(vault_path: String, branch: Option<String>) -> Result<GitStatus, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        git_init_repo(&PathBuf::from(vault_path), branch.as_deref())
-    })
-    .await
-    .map_err(|e| format!("Git init task failed: {}", e))?
+async fn git_init_cmd(
+    vault_path: String,
+    branch: Option<String>,
+    active_vault: State<'_, ActiveVault>,
+) -> Result<GitStatus, String> {
+    let root = active_vault.validate_path(&vault_path)?;
+    tauri::async_runtime::spawn_blocking(move || git_init_repo(&root, branch.as_deref()))
+        .await
+        .map_err(|e| format!("Git init task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -1267,9 +872,11 @@ async fn git_configure_remote_cmd(
     vault_path: String,
     remote_url: String,
     branch: Option<String>,
+    active_vault: State<'_, ActiveVault>,
 ) -> Result<GitStatus, String> {
+    let root = active_vault.validate_path(&vault_path)?;
     tauri::async_runtime::spawn_blocking(move || {
-        git_configure_remote(&PathBuf::from(vault_path), &remote_url, branch.as_deref())
+        git_configure_remote(&root, &remote_url, branch.as_deref())
     })
     .await
     .map_err(|e| format!("Git remote config failed: {}", e))?
@@ -1281,22 +888,23 @@ async fn git_set_author_cmd(
     name: String,
     email: String,
     signing_key: Option<String>,
+    active_vault: State<'_, ActiveVault>,
 ) -> Result<GitStatus, String> {
+    let root = active_vault.validate_path(&vault_path)?;
     tauri::async_runtime::spawn_blocking(move || {
-        git_set_author(
-            &PathBuf::from(vault_path),
-            &name,
-            &email,
-            signing_key.as_deref(),
-        )
+        git_set_author(&root, &name, &email, signing_key.as_deref())
     })
     .await
     .map_err(|e| format!("Git author config failed: {}", e))?
 }
 
 #[tauri::command]
-async fn git_test_connection_cmd(vault_path: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || git_test_connection(&PathBuf::from(vault_path)))
+async fn git_test_connection_cmd(
+    vault_path: String,
+    active_vault: State<'_, ActiveVault>,
+) -> Result<String, String> {
+    let root = active_vault.validate_path(&vault_path)?;
+    tauri::async_runtime::spawn_blocking(move || git_test_connection(&root))
         .await
         .map_err(|e| format!("Git test task failed: {}", e))?
 }
@@ -1312,12 +920,15 @@ async fn git_commit_push_cmd(
     author_name: Option<String>,
     author_email: Option<String>,
     signing_key: Option<String>,
+    active_vault: State<'_, ActiveVault>,
     cache_state: State<'_, VaultIndexState>,
 ) -> Result<GitSyncResult, String> {
-    let cache_arc = cache_state.0.clone();
+    let root = active_vault.validate_path(&vault_path)?;
+    let cache_arc = cache_state.cache.clone();
+    let epoch_arc = cache_state.epoch.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let res = git_commit_and_push(
-            &PathBuf::from(vault_path),
+            &root,
             &message,
             push,
             pull_before_push,
@@ -1325,11 +936,11 @@ async fn git_commit_push_cmd(
             author_name.as_deref(),
             author_email.as_deref(),
             signing_key.as_deref(),
-        )?;
-        if res.pulled {
-            invalidate_vault_cache(&cache_arc);
+        );
+        if pull_before_push || res.as_ref().map(|r| r.pulled).unwrap_or(false) {
+            VaultIndexState::invalidate_raw(&cache_arc, &epoch_arc);
         }
-        Ok(res)
+        res
     })
     .await
     .map_err(|e| format!("Git sync task failed: {}", e))?
@@ -1339,13 +950,16 @@ async fn git_commit_push_cmd(
 async fn git_pull_cmd(
     vault_path: String,
     branch: Option<String>,
+    active_vault: State<'_, ActiveVault>,
     cache_state: State<'_, VaultIndexState>,
 ) -> Result<GitSyncResult, String> {
-    let cache_arc = cache_state.0.clone();
+    let root = active_vault.validate_path(&vault_path)?;
+    let cache_arc = cache_state.cache.clone();
+    let epoch_arc = cache_state.epoch.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let res = git_pull(&PathBuf::from(vault_path), branch.as_deref())?;
-        invalidate_vault_cache(&cache_arc);
-        Ok(res)
+        let res = git_pull(&root, branch.as_deref());
+        VaultIndexState::invalidate_raw(&cache_arc, &epoch_arc);
+        res
     })
     .await
     .map_err(|e| format!("Git pull task failed: {}", e))?
@@ -1357,19 +971,19 @@ async fn save_attachment_bytes_cmd(
     attachments_folder: String,
     filename: String,
     bytes: Vec<u8>,
+    active_vault: State<'_, ActiveVault>,
     cache_state: State<'_, VaultIndexState>,
+    self_writes: State<'_, RecentSelfWrites>,
 ) -> Result<SavedAttachment, String> {
-    let cache_arc = cache_state.0.clone();
+    let root = active_vault.validate_path(&vault_path)?;
+    let cache_arc = cache_state.cache.clone();
+    let sw_arc = self_writes.0.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let root = PathBuf::from(&vault_path);
         let saved = save_attachment_bytes(&root, &attachments_folder, &filename, &bytes)?;
-        if let Ok(mut guard) = cache_arc.write() {
-            if let Some(cache) = guard.as_mut() {
-                if cache.vault_root == root {
-                    cache.register_asset(&saved.rel_path);
-                }
-            }
-        }
+        RecentSelfWrites::record_raw(&sw_arc, &saved.rel_path);
+        VaultIndexState::with_cache_mut_raw(&cache_arc, &root, |cache| {
+            cache.register_asset(&saved.rel_path);
+        });
         Ok(saved)
     })
     .await
@@ -1381,19 +995,19 @@ async fn copy_attachment_from_path_cmd(
     vault_path: String,
     attachments_folder: String,
     source_path: String,
+    active_vault: State<'_, ActiveVault>,
     cache_state: State<'_, VaultIndexState>,
+    self_writes: State<'_, RecentSelfWrites>,
 ) -> Result<SavedAttachment, String> {
-    let cache_arc = cache_state.0.clone();
+    let root = active_vault.validate_path(&vault_path)?;
+    let cache_arc = cache_state.cache.clone();
+    let sw_arc = self_writes.0.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let root = PathBuf::from(&vault_path);
         let saved = copy_attachment_from_path(&root, &attachments_folder, &source_path)?;
-        if let Ok(mut guard) = cache_arc.write() {
-            if let Some(cache) = guard.as_mut() {
-                if cache.vault_root == root {
-                    cache.register_asset(&saved.rel_path);
-                }
-            }
-        }
+        RecentSelfWrites::record_raw(&sw_arc, &saved.rel_path);
+        VaultIndexState::with_cache_mut_raw(&cache_arc, &root, |cache| {
+            cache.register_asset(&saved.rel_path);
+        });
         Ok(saved)
     })
     .await
@@ -1409,14 +1023,18 @@ fn persisted_state_path() -> PathBuf {
 }
 
 #[tauri::command]
-fn read_persisted_state() -> Result<Option<String>, String> {
-    let path = persisted_state_path();
-    if !path.exists() {
-        return Ok(None);
-    }
-    std::fs::read_to_string(&path)
-        .map(Some)
-        .map_err(|e| format!("Failed to read persisted state: {}", e))
+async fn read_persisted_state() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = persisted_state_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        std::fs::read_to_string(&path)
+            .map(Some)
+            .map_err(|e| format!("Failed to read persisted state: {}", e))
+    })
+    .await
+    .map_err(|e| format!("Read state task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -1434,21 +1052,15 @@ async fn write_export_file(target_path: String, content: String) -> Result<(), S
         if !matches!(ext.as_str(), "html" | "htm" | "md" | "txt" | "pdf") {
             return Err(format!("Unsupported export file extension: .{}", ext));
         }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create folder: {}", e))?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create folder: {}", e))?;
         }
-        crate::vault::write_atomic(&path, &content)
+        vault::write_atomic(&path, &content)
             .map_err(|e| format!("Failed to write export file: {}", e))
     })
     .await
     .map_err(|e| format!("Export task failed: {}", e))?
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-struct VaultNoteContentItem {
-    path: String,
-    name: String,
-    content: String,
 }
 
 fn toggle_quick_capture_window<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
@@ -1460,17 +1072,23 @@ fn toggle_quick_capture_window<R: Runtime>(app: &AppHandle<R>) -> Result<(), Str
             let _ = win.center();
             let _ = win.show();
             let _ = win.set_focus();
-            let _ = app.emit("quick-capture:open", ());
+            let _ = win.emit("quick-capture:open", ());
         }
         return Ok(());
     }
+
+    let lang = app
+        .try_state::<MenuLanguage>()
+        .map(|s| s.get())
+        .unwrap_or_else(|| "en".to_string());
+    let title = tr(&lang, "MonoMD Quick Capture", "MonoMD Captura Rápida");
 
     let win = WebviewWindowBuilder::new(
         app,
         "quick-capture",
         WebviewUrl::App("index.html?mode=quick-capture".into()),
     )
-    .title("MonoMD Quick Capture")
+    .title(title)
     .inner_size(560.0, 290.0)
     .min_inner_size(440.0, 220.0)
     .resizable(false)
@@ -1491,17 +1109,15 @@ fn toggle_quick_capture_window<R: Runtime>(app: &AppHandle<R>) -> Result<(), Str
 
     let _ = win.show();
     let _ = win.set_focus();
-    let _ = app.emit("quick-capture:open", ());
+    let _ = win.emit("quick-capture:open", ());
     Ok(())
 }
 
 #[tauri::command]
 fn get_active_vault_path_cmd(active_vault: State<'_, ActiveVault>) -> Result<Option<String>, String> {
     Ok(active_vault
-        .0
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|p| p.to_string_lossy().to_string())))
+        .get()
+        .map(|p| p.to_string_lossy().to_string()))
 }
 
 #[tauri::command]
@@ -1529,6 +1145,7 @@ fn set_quick_capture_hotkey_cmd(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn append_quick_capture_cmd(
     app: AppHandle,
@@ -1536,29 +1153,33 @@ async fn append_quick_capture_cmd(
     rel_path: String,
     entry_text: String,
     header_if_new: Option<String>,
+    active_vault: State<'_, ActiveVault>,
     cache_state: State<'_, VaultIndexState>,
     self_writes: State<'_, RecentSelfWrites>,
 ) -> Result<String, String> {
-    let cache_arc = cache_state.0.clone();
+    let root = active_vault.validate_path(&vault_path)?;
+    let cache_arc = cache_state.cache.clone();
     let self_writes_arc = self_writes.0.clone();
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let root = PathBuf::from(&vault_path);
+        let clean_input = vault::normalize_rel_path(&rel_path);
+        let predicted = if clean_input.ends_with(".md") {
+            clean_input
+        } else {
+            format!("{}.md", clean_input)
+        };
+        RecentSelfWrites::record_raw(&self_writes_arc, &predicted);
         let written_rel = append_quick_capture(
             &root,
             &rel_path,
             &entry_text,
             header_if_new.as_deref(),
         )?;
-        record_self_write(&self_writes_arc, &written_rel);
+        RecentSelfWrites::record_raw(&self_writes_arc, &written_rel);
         if let Ok(content) = read_note(&root, &written_rel) {
-            if let Ok(mut guard) = cache_arc.write() {
-                if let Some(cache) = guard.as_mut() {
-                    if cache.vault_root == root {
-                        cache.upsert_note(&written_rel, &content);
-                    }
-                }
-            }
+            VaultIndexState::with_cache_mut_raw(&cache_arc, &root, |cache| {
+                cache.upsert_note(&written_rel, &content);
+            });
         }
         let _ = app_clone.emit("vault:external-change", vec![written_rel.clone()]);
         Ok(written_rel)
@@ -1571,24 +1192,26 @@ async fn append_quick_capture_cmd(
 async fn get_writing_activity_cmd(
     vault_path: String,
     days: Option<u32>,
+    active_vault: State<'_, ActiveVault>,
+    cache_state: State<'_, VaultIndexState>,
 ) -> Result<Vec<WritingDayActivity>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        get_writing_activity(&PathBuf::from(vault_path), days.unwrap_or(90))
-    })
-    .await
-    .map_err(|e| format!("Writing activity task failed: {}", e))?
+    let root = active_vault.validate_path(&vault_path)?;
+    let window = days.unwrap_or(90);
+    cache_state
+        .with_vault_cache(root, move |cache| cache.get_writing_activity(window))
+        .await
 }
 
 #[tauri::command]
 async fn read_vault_data_file_cmd(
     vault_path: String,
     file_name: String,
+    active_vault: State<'_, ActiveVault>,
 ) -> Result<Option<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        read_vault_data_file(&PathBuf::from(vault_path), &file_name)
-    })
-    .await
-    .map_err(|e| format!("Read vault data task failed: {}", e))?
+    let root = active_vault.validate_path(&vault_path)?;
+    tauri::async_runtime::spawn_blocking(move || read_vault_data_file(&root, &file_name))
+        .await
+        .map_err(|e| format!("Read vault data task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -1596,67 +1219,31 @@ async fn write_vault_data_file_cmd(
     vault_path: String,
     file_name: String,
     content: String,
+    active_vault: State<'_, ActiveVault>,
 ) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        write_vault_data_file(&PathBuf::from(vault_path), &file_name, &content)
-    })
-    .await
-    .map_err(|e| format!("Write vault data task failed: {}", e))?
+    let root = active_vault.validate_path(&vault_path)?;
+    tauri::async_runtime::spawn_blocking(move || write_vault_data_file(&root, &file_name, &content))
+        .await
+        .map_err(|e| format!("Write vault data task failed: {}", e))?
 }
 
 #[tauri::command]
 async fn list_vault_markdown_contents_cmd(
     vault_path: String,
+    active_vault: State<'_, ActiveVault>,
+    cache_state: State<'_, VaultIndexState>,
 ) -> Result<Vec<VaultNoteContentItem>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let root = PathBuf::from(&vault_path);
-        let mut items = Vec::new();
-        for entry in walkdir::WalkDir::new(&root)
-            .into_iter()
-            .filter_entry(|e| {
-                if e.depth() == 0 {
-                    return true;
-                }
-                !e.file_name().to_string_lossy().starts_with('.')
-            })
-            .filter_map(|e| e.ok())
-        {
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("md") {
-                continue;
-            }
-            let Ok(rel) = path.strip_prefix(&root) else {
-                continue;
-            };
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            let name = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&rel_str)
-                .to_string();
-            if let Ok(content) = std::fs::read_to_string(path) {
-                items.push(VaultNoteContentItem {
-                    path: rel_str,
-                    name,
-                    content,
-                });
-            }
-        }
-        items.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(items)
-    })
-    .await
-    .map_err(|e| format!("List markdown contents task failed: {}", e))?
+    let root = active_vault.validate_path(&vault_path)?;
+    cache_state
+        .with_vault_cache(root, |cache| cache.list_markdown_contents())
+        .await
 }
 
 #[tauri::command]
 async fn write_persisted_state(json: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let path = persisted_state_path();
-        crate::vault::write_atomic(&path, &json)
+        vault::write_atomic(&path, &json)
             .map_err(|e| format!("Failed to write state: {}", e))
     })
     .await
@@ -1666,20 +1253,19 @@ async fn write_persisted_state(json: String) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let active_vault = Arc::new(Mutex::new(None::<PathBuf>));
-    let vault_cache = Arc::new(RwLock::new(None::<VaultCache>));
     let protocol_vault = active_vault.clone();
 
     tauri::Builder::default()
         .manage(ActiveVault(active_vault))
-        .manage(VaultIndexState(vault_cache))
-        .manage(CacheBuildLock(Arc::new(Mutex::new(()))))
+        .manage(VaultIndexState::new())
         .manage(VaultWatcherState(Mutex::new(None)))
         .manage(RecentSelfWrites(Arc::new(Mutex::new(HashMap::new()))))
-        .manage(MenuLanguage(Mutex::new("en".to_string())))
+        .manage(MenuLanguage(Arc::new(Mutex::new("en".to_string()))))
         .manage(GlobalHotkeyState(Arc::new(
             quick_capture::GlobalHotkeyManager::new(),
         )))
         .register_asynchronous_uri_scheme_protocol("vault-asset", move |_ctx, request, responder| {
+            let method = request.method().as_str().to_string();
             let raw_path = request.uri().path().trim_start_matches('/').to_string();
             let if_none_match = request
                 .headers()
@@ -1689,93 +1275,19 @@ pub fn run() {
             let protocol_vault = protocol_vault.clone();
 
             tauri::async_runtime::spawn_blocking(move || {
-                let empty_response = |status: u16| {
-                    tauri::http::Response::builder()
-                        .status(status)
-                        .body(Vec::new())
-                        .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
-                };
-
-                let decoded_rel = percent_decode(&raw_path);
-                let vault_opt = protocol_vault.lock().ok().and_then(|g| g.clone());
-
-                let Some(vault_root) = vault_opt else {
-                    responder.respond(empty_response(404));
-                    return;
-                };
-
-                let Ok(full_path) = safe_resolve(&vault_root, &decoded_rel) else {
-                    responder.respond(empty_response(403));
-                    return;
-                };
-
-                let ext = full_path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_string();
-                if !is_image_extension(&ext) {
-                    responder.respond(empty_response(403));
-                    return;
-                }
-
-                let etag = std::fs::metadata(&full_path).ok().map(|meta| {
-                    let mtime_nanos = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_nanos())
-                        .unwrap_or(0);
-                    format!("\"{:x}-{:x}\"", meta.len(), mtime_nanos)
-                });
-
-                if let (Some(ref req_etag), Some(ref cur_etag)) = (&if_none_match, &etag) {
-                    if req_etag == cur_etag {
-                        let resp = tauri::http::Response::builder()
-                            .status(304)
-                            .header("ETag", cur_etag.as_str())
-                            .header("Cache-Control", "no-cache")
-                            .body(Vec::new())
-                            .unwrap_or_else(|_| empty_response(304));
-                        responder.respond(resp);
-                        return;
-                    }
-                }
-
-                match std::fs::read(&full_path) {
-                    Ok(bytes) => {
-                        let mut builder = tauri::http::Response::builder()
-                            .status(200)
-                            .header("Content-Type", image_mime_type(&ext))
-                            .header("X-Content-Type-Options", "nosniff")
-                            .header("Cache-Control", "no-cache");
-                        if ext.eq_ignore_ascii_case("svg") {
-                            builder = builder.header(
-                                "Content-Security-Policy",
-                                "default-src 'none'; style-src 'unsafe-inline'",
-                            );
-                        }
-                        if let Some(ref cur_etag) = etag {
-                            builder = builder.header("ETag", cur_etag.as_str());
-                        }
-                        responder.respond(
-                            builder
-                                .body(bytes)
-                                .unwrap_or_else(|_| empty_response(500)),
-                        );
-                    }
-                    Err(_) => {
-                        responder.respond(empty_response(404));
-                    }
-                }
+                let resp = serve_vault_asset(
+                    &protocol_vault,
+                    &method,
+                    &raw_path,
+                    if_none_match.as_deref(),
+                );
+                responder.respond(resp);
             });
         })
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let handle = app.handle();
-
             app.set_menu(build_app_menu(handle, "en")?)?;
-
             app.on_menu_event(|app_handle, event| {
                 let id = event.id().as_ref().to_string();
                 if id == "quick-capture" {
@@ -1784,7 +1296,6 @@ pub fn run() {
                 }
                 let _ = app_handle.emit("menu-action", id);
             });
-
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1802,6 +1313,7 @@ pub fn run() {
             get_note_headings,
             search_vault,
             find_unlinked_mentions,
+            find_related_notes,
             link_unlinked_mention,
             list_vault_tasks,
             toggle_vault_task,

@@ -38,8 +38,10 @@ All workspace and editor shortcuts in MonoMD can be customized under **Settings 
 | Open Note Version History (Git Side-by-Side Diff) | `⌘⌥G` |
 | Global Quick Capture Floating Window | `⌘⇧Space` |
 | New Local Canvas Board (`.canvas`) | `⌘⌥N` |
-| Open Flashcards Review (SM-2) | `⌘⇧L` |
-| Extract Selection to New Note (`[[Note]]`) | `⌘⇧X` |
+| Canvas: Marquee Multi-Select / Toggle Node | `⇧ + Drag` / `⇧ + Click` |
+| Canvas: Select All / Fit View / Edit Arrow Label | `⌘A` / `⌘0` / `Double-click arrow` |
+| Open Flashcards Review (SM-2) | `⌘⌥F` |
+| Extract Selection to New Note (`[[Note]]`) | `⌘⌥X` |
 | Writing Statistics & Daily Goals (90-Day Heatmap) | `⌘⌥S` |
 | Table Cell Next / Previous (inside Markdown table) | `Tab` / `⇧Tab` |
 | Table Insert Row Below / Above / Col Right / Left | `⌥⇧↓` / `⌥⇧↑` / `⌥⇧→` / `⌥⇧←` |
@@ -85,6 +87,7 @@ All workspace and editor shortcuts in MonoMD can be customized under **Settings 
 | Copy Line Up / Down | `⇧⌥↑` / `⇧⌥↓` |
 | Follow Wikilink / Block Ref (`#^id`) Under Cursor | `⌘↵` |
 | Focus Floating Selection Toolbar | `⌘.` |
+| Paste as Plain Text (bypass Smart Paste) | `⌘⇧V` |
 
 ### Optional Vim & Emacs Modes
 Under **Settings → Editor → Editor Keybindings Mode**:

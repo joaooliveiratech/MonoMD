@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BookOpen, CheckCircle2, ExternalLink, Layers, RotateCw, X } from "lucide-react";
 import { t, useLanguage } from "../i18n";
+import { ModalShell } from "./ui/ModalShell";
 import {
   extractFlashcardsFromMarkdown,
   FLASHCARDS_DATA_FILE,
@@ -42,8 +43,15 @@ export function FlashcardsModal({
   const [revealed, setRevealed] = useState(false);
   const [reviewedCount, setReviewedCount] = useState(0);
   const [sessionQueue, setSessionQueue] = useState<string[]>([]);
+  const [error, setError] = useState<string | null>(null);
 
   const today = useMemo(() => formatLocalYmd(), [open]);
+
+  useEffect(() => {
+    if (!activeNotePath && scope === "current") {
+      setScope("all");
+    }
+  }, [activeNotePath, scope]);
 
   useEffect(() => {
     if (!open || !vaultPath) return;
@@ -51,6 +59,7 @@ export function FlashcardsModal({
     setLoading(true);
     setRevealed(false);
     setReviewedCount(0);
+    setError(null);
     Promise.all([
       listVaultMarkdownContents(vaultPath),
       readVaultDataFile(vaultPath, FLASHCARDS_DATA_FILE),
@@ -66,8 +75,11 @@ export function FlashcardsModal({
         setStore(parsedStore);
         setLoading(false);
       })
-      .catch(() => {
-        if (active) setLoading(false);
+      .catch((err) => {
+        if (active) {
+          setError(String(err));
+          setLoading(false);
+        }
       });
     return () => {
       active = false;
@@ -96,46 +108,52 @@ export function FlashcardsModal({
 
   const currentCard = sessionQueue.length > 0 ? cardById.get(sessionQueue[0]) || null : null;
 
-  const handleRate = async (rating: ReviewRating) => {
-    if (!currentCard) return;
-    const prevSched = store.schedules[currentCard.id];
-    const nextSched = reviewCardSm2(prevSched, rating, today);
-    const nextStore: FlashcardsStore = {
-      version: 1,
-      schedules: {
-        ...store.schedules,
-        [currentCard.id]: nextSched,
-      },
-    };
-    setStore(nextStore);
-    setRevealed(false);
-    setReviewedCount((c) => c + 1);
+  const handleRate = useCallback(
+    async (rating: ReviewRating) => {
+      if (!currentCard) return;
+      const prevSched = store.schedules[currentCard.id];
+      const nextSched = reviewCardSm2(prevSched, rating, today);
+      const nextStore: FlashcardsStore = {
+        version: 1,
+        schedules: {
+          ...store.schedules,
+          [currentCard.id]: nextSched,
+        },
+      };
+      setStore(nextStore);
+      setRevealed(false);
+      setReviewedCount((c) => c + 1);
+      setError(null);
 
-    setSessionQueue((q) => {
-      const rest = q.slice(1);
-      // If "again", re-queue at the end of current session
-      return rating === "again" ? [...rest, currentCard.id] : rest;
-    });
+      setSessionQueue((q) => {
+        const rest = q.slice(1);
+        // If "again", re-queue at the end of current session
+        return rating === "again" ? [...rest, currentCard.id] : rest;
+      });
 
-    try {
-      await writeVaultDataFile(
-        vaultPath,
-        FLASHCARDS_DATA_FILE,
-        serializeFlashcardsStore(nextStore)
-      );
-    } catch {
-      // keep in-memory state
-    }
-  };
+      try {
+        await writeVaultDataFile(
+          vaultPath,
+          FLASHCARDS_DATA_FILE,
+          serializeFlashcardsStore(nextStore)
+        );
+      } catch (err) {
+        setError(String(err));
+      }
+    },
+    [currentCard, store, today, vaultPath]
+  );
+
+  const handleRateRef = useRef(handleRate);
+  handleRateRef.current = handleRate;
+  const onOpenNoteRef = useRef(onOpenNote);
+  onOpenNoteRef.current = onOpenNote;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-        return;
-      }
       if (!currentCard) return;
       if (e.key === " " || e.key === "Enter") {
         if (!revealed) {
@@ -144,25 +162,25 @@ export function FlashcardsModal({
         }
       } else if (revealed && e.key === "1") {
         e.preventDefault();
-        void handleRate("again");
+        void handleRateRef.current("again");
       } else if (revealed && e.key === "2") {
         e.preventDefault();
-        void handleRate("hard");
+        void handleRateRef.current("hard");
       } else if (revealed && e.key === "3") {
         e.preventDefault();
-        void handleRate("good");
+        void handleRateRef.current("good");
       } else if (revealed && e.key === "4") {
         e.preventDefault();
-        void handleRate("easy");
-      } else if (e.key.toLowerCase() === "o" && !e.metaKey && !e.ctrlKey) {
+        void handleRateRef.current("easy");
+      } else if (e.key.toLowerCase() === "o" && !e.metaKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
-        onOpenNote(currentCard.notePath, currentCard.line);
-        onClose();
+        onOpenNoteRef.current(currentCard.notePath, currentCard.line);
+        onCloseRef.current();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, currentCard, revealed, store, today]);
+  }, [open, currentCard, revealed]);
 
   if (!open) return null;
 
@@ -174,14 +192,12 @@ export function FlashcardsModal({
   };
 
   return (
-    <div className="modal-backdrop" onMouseDown={onClose}>
-      <div
-        className="modal-card flashcards-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-label={t("flashcards.title")}
-        onMouseDown={(e) => e.stopPropagation()}
-      >
+    <ModalShell
+      open={open}
+      onClose={onClose}
+      ariaLabel={t("flashcards.title")}
+      cardClassName="modal-card flashcards-modal"
+    >
         <div className="dataview-modal-header">
           <div className="dataview-modal-title">
             <Layers size={16} />
@@ -221,6 +237,11 @@ export function FlashcardsModal({
         </div>
 
         <div className="fc-body">
+          {error && (
+            <div className="sync-banner err" style={{ marginBottom: 10 }}>
+              <span>{error}</span>
+            </div>
+          )}
           {loading ? (
             <div className="dataview-empty">{t("wikilink.loading")}</div>
           ) : scopedCards.length === 0 ? (
@@ -325,7 +346,6 @@ export function FlashcardsModal({
             </div>
           )}
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }

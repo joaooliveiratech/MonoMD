@@ -3,11 +3,22 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { CalendarDays, CheckSquare, Clock, Inbox, List, Send, Type, X } from "lucide-react";
 import { setLanguage, t, useLanguage } from "../i18n";
+import { formatLocalHm } from "../lib/dates";
+import { getNoteDisplayName } from "../lib/paths";
 import { ACCENT_PRESETS, isLightTheme, loadSettings } from "../lib/settings";
 import { buildDailyNotePath, buildDefaultDailyNoteContent } from "../lib/templates";
 import { appendQuickCapture, getActiveVaultPath, isTauri } from "../lib/vaultApi";
 
 type CaptureKind = "bullet" | "task" | "plain";
+
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = hex.replace("#", "");
+  if (clean.length !== 6) return `rgba(124, 156, 255, ${alpha})`;
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
 
 export function formatQuickCaptureEntry(
   rawText: string,
@@ -17,9 +28,8 @@ export function formatQuickCaptureEntry(
 ): string {
   const trimmed = rawText.trim();
   if (!trimmed) return "";
-  const hh = String(now.getHours()).padStart(2, "0");
-  const mm = String(now.getMinutes()).padStart(2, "0");
-  const ts = includeTimestamp ? `${hh}:${mm} ` : "";
+  const hm = formatLocalHm(now);
+  const ts = includeTimestamp ? `${hm} ` : "";
   const lines = trimmed.split("\n");
   if (kind === "task") {
     return lines
@@ -31,7 +41,7 @@ export function formatQuickCaptureEntry(
       .map((line, idx) => (idx === 0 ? `- ${ts}${line}` : `  ${line}`))
       .join("\n");
   }
-  return includeTimestamp ? `**${hh}:${mm}** — ${trimmed}` : trimmed;
+  return includeTimestamp ? `**${hm}** — ${trimmed}` : trimmed;
 }
 
 export function QuickCaptureWindow() {
@@ -51,6 +61,7 @@ export function QuickCaptureWindow() {
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const focusTimerRef = useRef<number | null>(null);
 
   const syncThemeAndState = async () => {
     const fresh = loadSettings();
@@ -61,26 +72,52 @@ export function QuickCaptureWindow() {
 
     document.documentElement.setAttribute("data-theme", fresh.theme);
     const preset = ACCENT_PRESETS.find((p) => p.id === fresh.accent) || ACCENT_PRESETS[0];
-    const accentHex = isLightTheme(fresh.theme) ? preset.light : preset.dark;
+    const light = isLightTheme(fresh.theme);
+    const accentHex = light ? preset.light : preset.dark;
     document.documentElement.style.setProperty("--accent", accentHex);
+    document.documentElement.style.setProperty(
+      "--accent-soft",
+      hexToRgba(accentHex, light ? 0.14 : 0.16)
+    );
 
     const vp = await getActiveVaultPath();
     if (vp) setVaultPath(vp);
-    setTimeout(() => textareaRef.current?.focus(), 20);
+    if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current);
+    focusTimerRef.current = window.setTimeout(() => {
+      focusTimerRef.current = null;
+      textareaRef.current?.focus();
+    }, 20);
   };
 
   useEffect(() => {
     void syncThemeAndState();
-    if (!isTauri()) return;
+    if (!isTauri()) {
+      return () => {
+        if (focusTimerRef.current !== null) {
+          window.clearTimeout(focusTimerRef.current);
+          focusTimerRef.current = null;
+        }
+      };
+    }
+    let disposed = false;
     let unlisten: (() => void) | null = null;
     void listen("quick-capture:open", () => {
       setFeedback(null);
       void syncThemeAndState();
     }).then((fn) => {
-      unlisten = fn;
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
     });
     return () => {
+      disposed = true;
       unlisten?.();
+      if (focusTimerRef.current !== null) {
+        window.clearTimeout(focusTimerRef.current);
+        focusTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -112,7 +149,7 @@ export function QuickCaptureWindow() {
       const header =
         target === "daily"
           ? buildDefaultDailyNoteContent(today)
-          : `# ${relPath.split("/").pop()?.replace(/\.md$/i, "") || "Inbox"}\n\n`;
+          : `# ${getNoteDisplayName(relPath) || "Inbox"}\n\n`;
       await appendQuickCapture(vp, relPath, formatted, header);
       setText("");
       setSaving(false);

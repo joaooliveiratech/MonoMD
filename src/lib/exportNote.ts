@@ -1,7 +1,16 @@
-import { detectFenceOpen, isFenceClose, parseFrontmatterLines } from "../editor/livePreview";
+import { parseFrontmatterLines } from "../editor/livePreview";
 import { highlightCodeToHtml } from "../editor/codeUtils";
 import { renderMermaidSvg } from "../editor/mermaidRenderer";
 import { INLINE_MATH_RE, renderMathBlock, renderMathInline } from "../editor/mathRenderer";
+import { buildNoteKeySet, escapeHtml, unescapeHtml } from "../markdown/html";
+import {
+  detectFenceOpen,
+  findFrontmatterEnd,
+  isFenceClose,
+  isTableSeparatorLine as isTableSep,
+  parseTableAlignments as parseAligns,
+  splitTableRow,
+} from "../markdown/structure";
 import { isImageTarget, parseImageEmbedMeta, resolveImageSrc } from "./vaultAssets";
 import {
   parseTransclusionTarget,
@@ -12,60 +21,6 @@ import {
 import { executeDataviewQuery, getNoteFieldValue, parseQueryBlock } from "./dataview";
 import { isLightTheme } from "./settings";
 import type { NoteMeta, ThemeMode } from "../types";
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
-function unescapeHtml(text: string): string {
-  return text
-    .replace(/&quot;/g, '"')
-    .replace(/&gt;/g, ">")
-    .replace(/&lt;/g, "<")
-    .replace(/&amp;/g, "&");
-}
-
-function splitTableRow(line: string): string[] {
-  let trimmed = line.trim();
-  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
-  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) trimmed = trimmed.slice(0, -1);
-  const cells: string[] = [];
-  let cur = "";
-  for (let i = 0; i < trimmed.length; i++) {
-    if (trimmed[i] === "\\" && trimmed[i + 1] === "|") {
-      cur += "|";
-      i++;
-    } else if (trimmed[i] === "|") {
-      cells.push(cur.trim());
-      cur = "";
-    } else {
-      cur += trimmed[i];
-    }
-  }
-  cells.push(cur.trim());
-  return cells;
-}
-
-function isTableSep(line: string): boolean {
-  const trimmed = line.trim();
-  if (!trimmed.includes("|")) return false;
-  const cells = splitTableRow(trimmed);
-  return cells.length > 0 && cells.every((c) => /^:?-{3,}:?$/.test(c));
-}
-
-function parseAligns(line: string): string[] {
-  return splitTableRow(line).map((c) => {
-    const l = c.startsWith(":");
-    const r = c.endsWith(":");
-    if (l && r) return "center";
-    if (r) return "right";
-    return "left";
-  });
-}
 
 export async function buildCleanMarkdown(
   markdown: string,
@@ -107,8 +62,13 @@ export async function buildCleanMarkdown(
     });
     const converted = maskedLine
       .replace(/(?<!\!)\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]/g, (_m, target, alias) => {
-        const label = (alias || target).trim();
-        return label.includes("#") ? label.split("#")[0].trim() : label;
+        if (alias && alias.trim()) return alias.trim();
+        const trimmedTarget = String(target).trim();
+        if (trimmedTarget.includes("#")) {
+          const [notePart, headingPart] = trimmedTarget.split("#");
+          return notePart.trim() || headingPart.replace(/^\^/, "").trim();
+        }
+        return trimmedTarget;
       })
       .replace(/\u0000IC(\d+)\u0000/g, (_m, idx) => codeStash[Number(idx)] || "");
     out.push(converted);
@@ -177,8 +137,13 @@ function captureThemeCssVars(theme: ThemeMode): Record<string, string> {
 
   if (typeof window !== "undefined" && typeof document !== "undefined") {
     const cs = getComputedStyle(document.documentElement);
+    const sourceVarMap: Record<string, string> = {
+      "--bg": "--bg-app",
+      "--text": "--text-primary",
+    };
     for (const key of Object.keys(defaults)) {
-      const val = cs.getPropertyValue(key).trim();
+      const cssVar = sourceVarMap[key] ?? key;
+      const val = cs.getPropertyValue(cssVar).trim();
       if (val) defaults[key] = val;
     }
   }
@@ -208,11 +173,7 @@ export async function buildStandaloneHtml(opts: ExportHtmlOptions): Promise<stri
     renderMermaid = renderMermaidSvg,
   } = opts;
 
-  const existingKeys = new Set<string>();
-  for (const n of notes) {
-    existingKeys.add(n.name.toLowerCase());
-    existingKeys.add(n.path.replace(/\.md$/i, "").toLowerCase());
-  }
+  const existingKeys = buildNoteKeySet(notes);
 
   const vars = captureThemeCssVars(theme);
   const imageCache = new Map<string, string>();
@@ -226,18 +187,33 @@ export async function buildStandaloneHtml(opts: ExportHtmlOptions): Promise<stri
     return inlined;
   };
 
+  // Pre-scan image embeds outside fenced code blocks and fetch concurrently.
   const imageTargets = new Set<string>();
-  for (const m of markdown.matchAll(/!\[\[([^\]|\n]+)(?:\|[^\]\n]+)?\]\]/g)) {
-    if (isImageTarget(m[1])) imageTargets.add(m[1].trim());
-  }
-  for (const m of markdown.matchAll(/!\[[^\]]*\]\(([^)\n]+)\)/g)) {
-    imageTargets.add(m[1].trim());
+  let scanFence: { char: "`" | "~"; len: number } | null = null;
+  for (const scanLine of markdown.split(/\r?\n/)) {
+    if (scanFence) {
+      if (isFenceClose(scanLine, scanFence.char, scanFence.len)) scanFence = null;
+      continue;
+    }
+    const opened = detectFenceOpen(scanLine);
+    if (opened) {
+      scanFence = opened;
+      continue;
+    }
+    for (const m of scanLine.matchAll(/!\[\[([^\]|\n]+)(?:\|[^\]\n]+)?\]\]/g)) {
+      if (isImageTarget(m[1])) imageTargets.add(m[1].trim());
+    }
+    for (const m of scanLine.matchAll(/!\[[^\]]*\]\(([^)\n]+)\)/g)) {
+      imageTargets.add(m[1].trim());
+    }
   }
   const resolvedImageMap = new Map<string, string>();
-  for (const target of imageTargets) {
-    const dataUrl = await resolveExportImage(target);
-    if (dataUrl) resolvedImageMap.set(target, dataUrl);
-  }
+  await Promise.all(
+    Array.from(imageTargets).map(async (target) => {
+      const dataUrl = await resolveExportImage(target);
+      if (dataUrl) resolvedImageMap.set(target, dataUrl);
+    })
+  );
 
   const renderInline = (raw: string): string => {
     const codeTokens: string[] = [];
@@ -265,9 +241,12 @@ export async function buildStandaloneHtml(opts: ExportHtmlOptions): Promise<stri
 
     text = text.replace(
       /!\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]/g,
-      (full, target, pipe) => {
+      (_full, target, pipe) => {
         const rawTarget = unescapeHtml(target).trim();
-        if (!isImageTarget(rawTarget)) return full;
+        if (!isImageTarget(rawTarget)) {
+          const label = (pipe ? unescapeHtml(pipe) : rawTarget).trim();
+          return stashHtml(`<span class="wikilink">${escapeHtml(label)}</span>`);
+        }
         const meta = parseImageEmbedMeta(rawTarget, pipe ? unescapeHtml(pipe) : undefined);
         const src = resolvedImageMap.get(meta.target) || resolveImageSrc(meta.target, assets, notePath);
         if (!src) return stashHtml(`<span class="missing">[${escapeHtml(rawTarget)}]</span>`);
@@ -296,8 +275,11 @@ export async function buildStandaloneHtml(opts: ExportHtmlOptions): Promise<stri
     );
 
     text = text.replace(/\*\*\*([^*\n]+)\*\*\*/g, `<strong><em>$1</em></strong>`);
+    text = text.replace(/(?<!\w)___([^_\n]+)___(?!\w)/g, `<strong><em>$1</em></strong>`);
     text = text.replace(/\*\*([^*\n]+)\*\*/g, `<strong>$1</strong>`);
-    text = text.replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, `<em>$1</em>`);
+    text = text.replace(/(?<!\w)__([^_\n]+)__(?!\w)/g, `<strong>$1</strong>`);
+    text = text.replace(/(?<!\*)\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)/g, `<em>$1</em>`);
+    text = text.replace(/(?<!\w)_(?!\s)([^_\n]+?)(?<!\s)_(?!\w)/g, `<em>$1</em>`);
     text = text.replace(/~~([^~\n]+)~~/g, `<del>$1</del>`);
     text = text.replace(/==([^=\n]+)==/g, `<mark>$1</mark>`);
     text = text.replace(
@@ -312,16 +294,8 @@ export async function buildStandaloneHtml(opts: ExportHtmlOptions): Promise<stri
   const htmlBlocks: string[] = [];
   let i = 0;
 
-  if (lines.length >= 3 && lines[0].trim() === "---") {
-    let closeIdx = -1;
-    for (let k = 1; k < Math.min(lines.length, 120); k++) {
-      const t = lines[k].trim();
-      if (t === "---" || t === "...") {
-        closeIdx = k;
-        break;
-      }
-    }
-    if (closeIdx > 0) {
+  const closeIdx = findFrontmatterEnd(lines);
+  if (closeIdx !== null && closeIdx > 0) {
       const entries = parseFrontmatterLines(lines.slice(1, closeIdx));
       if (entries.length > 0) {
         const rows = entries
@@ -335,7 +309,6 @@ export async function buildStandaloneHtml(opts: ExportHtmlOptions): Promise<stri
         htmlBlocks.push(`<section class="frontmatter">${rows}</section>`);
       }
       i = closeIdx + 1;
-    }
   }
 
   while (i < lines.length) {
@@ -438,10 +411,10 @@ export async function buildStandaloneHtml(opts: ExportHtmlOptions): Promise<stri
       continue;
     }
 
-    const hMatch = /^(#{1,6})\s+(.+?)\s*$/.exec(line);
+    const hMatch = /^(#{1,6})\s+(.*)$/.exec(line);
     if (hMatch) {
       const lvl = hMatch[1].length;
-      htmlBlocks.push(`<h${lvl}>${renderInline(hMatch[2])}</h${lvl}>`);
+      htmlBlocks.push(`<h${lvl}>${renderInline(hMatch[2].trim())}</h${lvl}>`);
       i++;
       continue;
     }
@@ -537,7 +510,15 @@ export async function buildStandaloneHtml(opts: ExportHtmlOptions): Promise<stri
       !/^(#{1,6}\s|>|\s*[-*+]\s|\s*\d+\.\s|(\s*[-*_]\s*){3,}$)/.test(lines[i]) &&
       !detectFenceOpen(lines[i])
     ) {
+      const nextTrim = lines[i].trim();
+      if (nextTrim.startsWith("$$")) break;
+      const nextTrans = /^!\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]$/.exec(nextTrim);
+      if (nextTrans && !isImageTarget(nextTrans[1])) break;
       if (lines[i].includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) break;
+      paraLines.push(lines[i]);
+      i++;
+    }
+    if (paraLines.length === 0) {
       paraLines.push(lines[i]);
       i++;
     }

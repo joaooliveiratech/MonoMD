@@ -1,5 +1,6 @@
 import type { EditorState } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
+import { detectFenceOpen, isFenceClose, isTableSeparatorLine, splitTableRow as sharedSplitTableRow } from "../markdown/structure";
 
 export type TableAlignment = "left" | "center" | "right";
 
@@ -15,44 +16,12 @@ export interface ParsedMarkdownTable {
   cursorCol: number;
 }
 
-const DELIMITER_CELL_RE = /^\s*:?-{2,}:?\s*$/;
-
 export function splitTableRow(line: string): string[] {
-  let trimmed = line.trim();
-  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
-  if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
-  const cells: string[] = [];
-  let cur = "";
-  let escaped = false;
-  for (let i = 0; i < trimmed.length; i++) {
-    const ch = trimmed[i];
-    if (escaped) {
-      cur += ch;
-      escaped = false;
-      continue;
-    }
-    if (ch === "\\") {
-      cur += ch;
-      escaped = true;
-      continue;
-    }
-    if (ch === "|") {
-      cells.push(cur.trim());
-      cur = "";
-    } else {
-      cur += ch;
-    }
-  }
-  cells.push(cur.trim());
-  return cells;
+  return sharedSplitTableRow(line);
 }
 
 export function isTableDelimiterLine(line: string): boolean {
-  const trimmed = line.trim();
-  if (!trimmed.includes("|") && !trimmed.includes("-")) return false;
-  const cells = splitTableRow(trimmed);
-  if (cells.length === 0) return false;
-  return cells.every((c) => DELIMITER_CELL_RE.test(c));
+  return isTableSeparatorLine(line);
 }
 
 function isTableRowLine(line: string): boolean {
@@ -71,10 +40,9 @@ function parseAlignment(cell: string): TableAlignment {
 }
 
 function alignmentToken(align: TableAlignment, width: number): string {
-  const dashes = "-".repeat(Math.max(3, width));
-  if (align === "center") return `:${dashes.slice(0, Math.max(3, width - 2))}:`;
-  if (align === "right") return `${dashes.slice(0, Math.max(3, width - 1))}:`;
-  return dashes;
+  if (align === "center") return `:${"-".repeat(Math.max(3, width - 2))}:`;
+  if (align === "right") return `${"-".repeat(Math.max(3, width - 1))}:`;
+  return "-".repeat(Math.max(3, width));
 }
 
 export function formatMarkdownTable(
@@ -187,6 +155,26 @@ function getCellRangesInLine(lineText: string, lineFrom: number): { from: number
   return ranges;
 }
 
+function isLineInsideFence(doc: EditorState["doc"], lineNumber: number): boolean {
+  let fence: { char: string; len: number } | null = null;
+  for (let ln = 1; ln <= lineNumber; ln++) {
+    const text = doc.line(ln).text;
+    if (fence) {
+      if (isFenceClose(text, fence.char, fence.len)) {
+        fence = null;
+        if (ln === lineNumber) return true;
+      }
+      continue;
+    }
+    const open = detectFenceOpen(text);
+    if (open) {
+      fence = open;
+      if (ln === lineNumber) return true;
+    }
+  }
+  return fence !== null;
+}
+
 export function parseMarkdownTableAtPos(
   state: EditorState,
   pos: number
@@ -194,6 +182,7 @@ export function parseMarkdownTableAtPos(
   const doc = state.doc;
   const curLine = doc.lineAt(pos);
   if (!isTableRowLine(curLine.text)) return null;
+  if (isLineInsideFence(doc, curLine.number)) return null;
 
   let startLine = curLine.number;
   while (startLine > 1 && isTableRowLine(doc.line(startLine - 1).text)) {

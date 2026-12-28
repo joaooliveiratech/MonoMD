@@ -24,6 +24,9 @@ function initialLanguage(): Language {
 }
 
 let current: Language = initialLanguage();
+if (typeof document !== "undefined") {
+  document.documentElement.lang = current === "pt" ? "pt-BR" : "en";
+}
 const listeners = new Set<() => void>();
 
 export function getLanguage(): Language {

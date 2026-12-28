@@ -1,9 +1,9 @@
-import React from "react";
+import React, { lazy, Suspense } from "react";
 import ReactDOM from "react-dom/client";
-import "katex/dist/katex.min.css";
-import App from "./App";
 import { QuickCaptureWindow } from "./components/QuickCaptureWindow";
 import "./styles.css";
+
+const App = lazy(() => import("./App"));
 
 const isQuickCapture =
   typeof window !== "undefined" &&
@@ -11,6 +11,12 @@ const isQuickCapture =
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
-    {isQuickCapture ? <QuickCaptureWindow /> : <App />}
+    {isQuickCapture ? (
+      <QuickCaptureWindow />
+    ) : (
+      <Suspense fallback={null}>
+        <App />
+      </Suspense>
+    )}
   </React.StrictMode>
 );

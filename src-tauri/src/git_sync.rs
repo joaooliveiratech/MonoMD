@@ -1,28 +1,14 @@
-use once_cell::sync::{Lazy, OnceCell};
+use crate::util::extended_path_env;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex, OnceLock};
 
-static CACHED_GIT_VERSION: OnceCell<String> = OnceCell::new();
-static EXTENDED_PATH: Lazy<String> = Lazy::new(|| {
-    let base = std::env::var("PATH").unwrap_or_default();
-    let extras = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
-    let mut parts: Vec<String> = Vec::new();
-    for e in extras {
-        if !base.split(':').any(|p| p == e) {
-            parts.push(e.to_string());
-        }
-    }
-    if !base.is_empty() {
-        parts.push(base);
-    }
-    parts.join(":")
-});
-static CLI_BIN_CACHE: Lazy<Mutex<HashMap<String, PathBuf>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+static CACHED_GIT_VERSION: OnceLock<String> = OnceLock::new();
+static CLI_BIN_CACHE: LazyLock<Mutex<HashMap<String, PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteRepoItem {
@@ -86,10 +72,6 @@ fn find_cli_binary(name: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn extended_path_env() -> &'static str {
-    EXTENDED_PATH.as_str()
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitFileChange {
     pub status: String,
@@ -150,7 +132,7 @@ pub fn detect_git_provider(url: &str) -> String {
     }
 }
 
-fn run_git(vault_root: &Path, args: &[&str]) -> Result<String, String> {
+fn run_git_raw(vault_root: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new(find_cli_binary("git"));
     cmd.current_dir(vault_root)
         .args(args)
@@ -166,15 +148,23 @@ fn run_git(vault_root: &Path, args: &[&str]) -> Result<String, String> {
         .output()
         .map_err(|e| format!("Failed to execute git: {}", e))?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
 
     if output.status.success() {
         Ok(stdout)
     } else {
-        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else {
+            stdout.trim().to_string()
+        };
         Err(detail)
     }
+}
+
+fn run_git(vault_root: &Path, args: &[&str]) -> Result<String, String> {
+    run_git_raw(vault_root, args).map(|s| s.trim().to_string())
 }
 
 fn git_version() -> Option<String> {
@@ -590,8 +580,10 @@ fn apply_local_signing_key(vault_root: &Path, signing_key: Option<&str>) {
     let _ = run_git(vault_root, &["config", "--local", "user.signingkey", clean]);
     if clean.ends_with(".pub") || clean.contains("/.ssh/") || clean.starts_with("ssh-") {
         let _ = run_git(vault_root, &["config", "--local", "gpg.format", "ssh"]);
-        let _ = run_git(vault_root, &["config", "--local", "commit.gpgsign", "true"]);
+    } else {
+        let _ = run_git(vault_root, &["config", "--local", "--unset", "gpg.format"]);
     }
+    let _ = run_git(vault_root, &["config", "--local", "commit.gpgsign", "true"]);
 }
 
 pub fn git_set_author(
@@ -1051,8 +1043,46 @@ fn fetch_gh_repos(gh_bin: &Path, prefer_ssh: bool) -> Vec<RemoteRepoItem> {
 }
 
 pub fn detect_git_auth() -> Vec<GitProviderAuth> {
-    let mut results = Vec::new();
+    let signing_keys = discover_ssh_signing_keys();
+    let gh_keys = signing_keys.clone();
+    let glab_keys = signing_keys;
 
+    let (gh_auth, glab_auth) = std::thread::scope(|s| {
+        let gh_handle = s.spawn(move || detect_github_auth(gh_keys));
+        let glab_handle = s.spawn(move || detect_gitlab_auth(glab_keys));
+        let gh = gh_handle.join().unwrap_or_else(|_| GitProviderAuth {
+            provider: "github".to_string(),
+            cli_installed: false,
+            authenticated: false,
+            username: None,
+            protocol: None,
+            author_name: None,
+            author_email: None,
+            signing_keys: Vec::new(),
+            suggested_signing_key: None,
+            accounts: Vec::new(),
+            repos: Vec::new(),
+        });
+        let glab = glab_handle.join().unwrap_or_else(|_| GitProviderAuth {
+            provider: "gitlab".to_string(),
+            cli_installed: false,
+            authenticated: false,
+            username: None,
+            protocol: None,
+            author_name: None,
+            author_email: None,
+            signing_keys: Vec::new(),
+            suggested_signing_key: None,
+            accounts: Vec::new(),
+            repos: Vec::new(),
+        });
+        (gh, glab)
+    });
+
+    vec![gh_auth, glab_auth]
+}
+
+fn detect_github_auth(signing_keys: Vec<String>) -> GitProviderAuth {
     let gh_bin = find_cli_binary("gh");
     let gh_installed = Command::new(&gh_bin)
         .arg("--version")
@@ -1061,58 +1091,8 @@ pub fn detect_git_auth() -> Vec<GitProviderAuth> {
         .map(|o| o.status.success())
         .unwrap_or(false);
 
-    if gh_installed {
-        let auth_out = Command::new(&gh_bin)
-            .args(["auth", "status"])
-            .env("PATH", extended_path_env())
-            .output();
-        let accounts = match auth_out {
-            Ok(o) => {
-                let combined = format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&o.stdout),
-                    String::from_utf8_lossy(&o.stderr)
-                );
-                parse_gh_auth_status(&combined)
-            }
-            Err(_) => Vec::new(),
-        };
-        let active_acc = accounts
-            .iter()
-            .find(|a| a.active)
-            .or_else(|| accounts.first());
-        let authenticated = active_acc.is_some();
-        let username = active_acc.map(|a| a.username.clone());
-        let protocol = active_acc.and_then(|a| a.protocol.clone());
-        let prefer_ssh = protocol.as_deref() == Some("ssh");
-        let signing_keys = discover_ssh_signing_keys();
-        let suggested_signing_key = match_signing_key_for_user(&signing_keys, username.as_deref());
-        let (author_name, author_email) = if authenticated {
-            fetch_gh_author_identity(&gh_bin, username.as_deref())
-        } else {
-            (None, None)
-        };
-        let repos = if authenticated {
-            fetch_gh_repos(&gh_bin, prefer_ssh)
-        } else {
-            Vec::new()
-        };
-        results.push(GitProviderAuth {
-            provider: "github".to_string(),
-            cli_installed: true,
-            authenticated,
-            username,
-            protocol,
-            author_name,
-            author_email,
-            signing_keys,
-            suggested_signing_key,
-            accounts,
-            repos,
-        });
-    } else {
-        let signing_keys = discover_ssh_signing_keys();
-        results.push(GitProviderAuth {
+    if !gh_installed {
+        return GitProviderAuth {
             provider: "github".to_string(),
             cli_installed: false,
             authenticated: false,
@@ -1124,9 +1104,61 @@ pub fn detect_git_auth() -> Vec<GitProviderAuth> {
             suggested_signing_key: None,
             accounts: Vec::new(),
             repos: Vec::new(),
-        });
+        };
     }
 
+    let auth_out = Command::new(&gh_bin)
+        .args(["auth", "status"])
+        .env("PATH", extended_path_env())
+        .output();
+    let accounts = match auth_out {
+        Ok(o) => {
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            parse_gh_auth_status(&combined)
+        }
+        Err(_) => Vec::new(),
+    };
+    let active_acc = accounts
+        .iter()
+        .find(|a| a.active)
+        .or_else(|| accounts.first());
+    let authenticated = active_acc.is_some();
+    let username = active_acc.map(|a| a.username.clone());
+    let protocol = active_acc.and_then(|a| a.protocol.clone());
+    let prefer_ssh = protocol.as_deref() == Some("ssh");
+    let suggested_signing_key = match_signing_key_for_user(&signing_keys, username.as_deref());
+    let ((author_name, author_email), repos) = if authenticated {
+        std::thread::scope(|s| {
+            let id_h = s.spawn(|| fetch_gh_author_identity(&gh_bin, username.as_deref()));
+            let repo_h = s.spawn(|| fetch_gh_repos(&gh_bin, prefer_ssh));
+            (
+                id_h.join().unwrap_or((None, None)),
+                repo_h.join().unwrap_or_default(),
+            )
+        })
+    } else {
+        ((None, None), Vec::new())
+    };
+    GitProviderAuth {
+        provider: "github".to_string(),
+        cli_installed: true,
+        authenticated,
+        username,
+        protocol,
+        author_name,
+        author_email,
+        signing_keys,
+        suggested_signing_key,
+        accounts,
+        repos,
+    }
+}
+
+fn detect_gitlab_auth(signing_keys: Vec<String>) -> GitProviderAuth {
     let glab_bin = find_cli_binary("glab");
     let glab_installed = Command::new(&glab_bin)
         .arg("--version")
@@ -1152,7 +1184,12 @@ pub fn detect_git_auth() -> Vec<GitProviderAuth> {
                     let rest = &l[idx..];
                     let as_idx = rest.find(" as ")?;
                     let name = rest[as_idx + 4..].split_whitespace().next()?;
-                    Some(name.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_').to_string())
+                    Some(
+                        name.trim_matches(|c: char| {
+                            !c.is_alphanumeric() && c != '-' && c != '_' && c != '.'
+                        })
+                        .to_string(),
+                    )
                 });
                 (true, user)
             }
@@ -1167,9 +1204,8 @@ pub fn detect_git_auth() -> Vec<GitProviderAuth> {
             }],
             _ => Vec::new(),
         };
-        let signing_keys = discover_ssh_signing_keys();
         let suggested_signing_key = match_signing_key_for_user(&signing_keys, username.as_deref());
-        results.push(GitProviderAuth {
+        GitProviderAuth {
             provider: "gitlab".to_string(),
             cli_installed: true,
             authenticated,
@@ -1181,9 +1217,9 @@ pub fn detect_git_auth() -> Vec<GitProviderAuth> {
             suggested_signing_key,
             accounts,
             repos: Vec::new(),
-        });
+        }
     } else {
-        results.push(GitProviderAuth {
+        GitProviderAuth {
             provider: "gitlab".to_string(),
             cli_installed: false,
             authenticated: false,
@@ -1195,10 +1231,8 @@ pub fn detect_git_auth() -> Vec<GitProviderAuth> {
             suggested_signing_key: None,
             accounts: Vec::new(),
             repos: Vec::new(),
-        });
+        }
     }
-
-    results
 }
 
 pub fn git_switch_account(
@@ -1492,7 +1526,7 @@ pub struct NoteVersionEntry {
 
 fn is_valid_commit_hash(hash: &str) -> bool {
     let len = hash.len();
-    (4..=40).contains(&len) && hash.bytes().all(|b| b.is_ascii_hexdigit())
+    (4..=64).contains(&len) && hash.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 pub fn git_note_history(
@@ -1551,7 +1585,7 @@ pub fn git_note_diff(
     if !is_valid_commit_hash(clean_hash) {
         return Err("Invalid commit hash".to_string());
     }
-    run_git(
+    run_git_raw(
         vault_root,
         &["show", "--no-color", "--format=", clean_hash, "--", &clean_rel],
     )
@@ -1567,22 +1601,9 @@ pub fn git_note_content_at(
     if !is_valid_commit_hash(clean_hash) {
         return Err("Invalid commit hash".to_string());
     }
-    let normalized = rel_path.trim().trim_start_matches('/').replace('\\', "/");
+    let normalized = crate::vault::normalize_rel_path(rel_path);
     let spec = format!("{}:{}", clean_hash, normalized);
-    let mut cmd = Command::new(find_cli_binary("git"));
-    cmd.current_dir(vault_root)
-        .args(["show", &spec])
-        .env("PATH", extended_path_env())
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("LC_ALL", "C");
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Failed to execute git show: {}", e))?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
-    }
+    run_git_raw(vault_root, &["show", &spec])
 }
 
 #[cfg(test)]

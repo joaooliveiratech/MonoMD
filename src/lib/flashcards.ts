@@ -1,3 +1,7 @@
+import { detectFenceOpen, findFrontmatterEnd, isFenceClose } from "../markdown/structure";
+import { formatLocalYmd as formatYmd } from "./dates";
+import { fnv1a32 } from "./ids";
+
 export interface FlashcardItem {
   id: string;
   notePath: string;
@@ -26,26 +30,17 @@ export type ReviewRating = "again" | "hard" | "good" | "easy";
 export const FLASHCARDS_DATA_FILE = ".monomd-flashcards.json";
 
 export function formatLocalYmd(date = new Date()): string {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, "0");
-  const d = String(date.getDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
+  return formatYmd(date);
 }
 
 export function addDaysToYmd(ymd: string, days: number): string {
   const [y, m, d] = ymd.split("-").map(Number);
   const dt = new Date(y, (m || 1) - 1, (d || 1) + days);
-  return formatLocalYmd(dt);
+  return formatYmd(dt);
 }
 
 function stableCardId(notePath: string, front: string, suffix = ""): string {
-  const input = `${notePath.toLowerCase()}::${front.trim().toLowerCase()}${suffix}`;
-  let h = 2166136261;
-  for (let i = 0; i < input.length; i++) {
-    h ^= input.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return `fc_${(h >>> 0).toString(36)}`;
+  return `fc_${fnv1a32(`${notePath.toLowerCase()}::${front.trim().toLowerCase()}${suffix}`)}`;
 }
 
 export function extractFlashcardsFromMarkdown(
@@ -55,33 +50,34 @@ export function extractFlashcardsFromMarkdown(
 ): FlashcardItem[] {
   const cards: FlashcardItem[] = [];
   const lines = content.split(/\r?\n/);
-  let inCodeFence = false;
-  let inFrontmatter = false;
-  let noteHasFlashcardTag = false;
+  const fmEnd = findFrontmatterEnd(lines);
+  let activeFence: { char: "`" | "~"; len: number } | null = null;
+  const noteHasFlashcardTag = /(^|[\s,])#flashcards?\b/i.test(content);
+  const seenIds = new Map<string, number>();
 
-  // Quick check if note has #flashcard or #flashcards
-  const lowerAll = content.toLowerCase();
-  if (/(^|[\s,])#?flashcards?\b/.test(lowerAll)) {
-    noteHasFlashcardTag = true;
-  }
+  const uniqueCardId = (front: string, suffix = ""): string => {
+    const base = stableCardId(notePath, front, suffix);
+    const count = seenIds.get(base) || 0;
+    seenIds.set(base, count + 1);
+    return count === 0 ? base : `${base}_${count}`;
+  };
 
   for (let i = 0; i < lines.length; i++) {
+    if (fmEnd !== null && i <= fmEnd) continue;
     const raw = lines[i];
     const trimmed = raw.trim();
 
-    if (i === 0 && trimmed === "---") {
-      inFrontmatter = true;
+    if (activeFence) {
+      if (isFenceClose(raw, activeFence.char, activeFence.len)) {
+        activeFence = null;
+      }
       continue;
     }
-    if (inFrontmatter) {
-      if (trimmed === "---") inFrontmatter = false;
+    const opened = detectFenceOpen(raw);
+    if (opened) {
+      activeFence = opened;
       continue;
     }
-    if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
-      inCodeFence = !inCodeFence;
-      continue;
-    }
-    if (inCodeFence) continue;
 
     // 1. Bidirectional inline card: Question ::: Answer
     const bidiIdx = raw.indexOf(":::");
@@ -98,7 +94,7 @@ export function extractFlashcardsFromMarkdown(
       if (left && right) {
         const lineTags = Array.from(raw.matchAll(/#([a-zA-Z0-9/_-]+)/g)).map((m) => m[1]);
         cards.push({
-          id: stableCardId(notePath, left, ":fwd"),
+          id: uniqueCardId(left, ":fwd"),
           notePath,
           noteName,
           line: i + 1,
@@ -107,7 +103,7 @@ export function extractFlashcardsFromMarkdown(
           tags: lineTags,
         });
         cards.push({
-          id: stableCardId(notePath, right, ":rev"),
+          id: uniqueCardId(right, ":rev"),
           notePath,
           noteName,
           line: i + 1,
@@ -119,7 +115,7 @@ export function extractFlashcardsFromMarkdown(
       }
     }
 
-    // 2. Standard inline card: Question :: Answer
+    // 2. Standard inline card: Question :: Answer (require spaces on both sides so Dataview `key:: value` isn't matched)
     const sepIdx = raw.indexOf("::");
     if (sepIdx > 0 && !raw.includes(":::")) {
       const left = raw
@@ -131,12 +127,11 @@ export function extractFlashcardsFromMarkdown(
         .slice(sepIdx + 2)
         .replace(/#flashcards?\b/gi, "")
         .trim();
-      // Avoid matching CSS/Rust paths like foo::bar without spaces
-      const hasSpacing = raw[sepIdx - 1] === " " || raw[sepIdx + 2] === " ";
-      if (hasSpacing && left && right) {
+      const hasBothSpaces = raw[sepIdx - 1] === " " && raw[sepIdx + 2] === " ";
+      if (hasBothSpaces && left && right) {
         const lineTags = Array.from(raw.matchAll(/#([a-zA-Z0-9/_-]+)/g)).map((m) => m[1]);
         cards.push({
-          id: stableCardId(notePath, left),
+          id: uniqueCardId(left),
           notePath,
           noteName,
           line: i + 1,
@@ -163,7 +158,7 @@ export function extractFlashcardsFromMarkdown(
         }
         while (j < lines.length) {
           const nextTrim = lines[j].trim();
-          if (!nextTrim || nextTrim.startsWith("#") || nextTrim.startsWith("```")) break;
+          if (!nextTrim || nextTrim.startsWith("#") || detectFenceOpen(lines[j])) break;
           answerLines.push(lines[j]);
           j++;
         }
@@ -171,7 +166,7 @@ export function extractFlashcardsFromMarkdown(
         if (back) {
           const lineTags = Array.from(trimmed.matchAll(/#([a-zA-Z0-9/_-]+)/g)).map((m) => m[1]);
           cards.push({
-            id: stableCardId(notePath, question),
+            id: uniqueCardId(question),
             notePath,
             noteName,
             line: i + 1,
@@ -196,14 +191,14 @@ export function extractFlashcardsFromMarkdown(
       const question = lines[i - 1].trim().replace(/^[-*+]\s+/, "");
       const answerLines: string[] = [];
       let j = i + 1;
-      while (j < lines.length && lines[j].trim().length > 0 && !lines[j].trim().startsWith("```")) {
+      while (j < lines.length && lines[j].trim().length > 0 && !detectFenceOpen(lines[j])) {
         answerLines.push(lines[j]);
         j++;
       }
       const back = answerLines.join("\n").trim();
       if (question && back) {
         cards.push({
-          id: stableCardId(notePath, question),
+          id: uniqueCardId(question),
           notePath,
           noteName,
           line: i,

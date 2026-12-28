@@ -31,6 +31,16 @@ export interface UnlinkedMention {
   snippet: string;
 }
 
+export interface RelatedNote {
+  path: string;
+  name: string;
+  folder: string;
+  score: number;
+  shared_terms: string[];
+  shared_tags: string[];
+  already_linked: boolean;
+}
+
 export interface TaskItem {
   path: string;
   name: string;
@@ -40,6 +50,7 @@ export interface TaskItem {
   done: boolean;
   tags: string[];
   due_date: string | null;
+  recurrence?: string | null;
 }
 
 export interface SearchOptions {

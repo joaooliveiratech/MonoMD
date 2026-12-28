@@ -22,6 +22,8 @@ export function inferFrontmatterFieldKind(field: FrontmatterField): FrontmatterF
   return "text";
 }
 
+const YAML_SPECIAL_KEYWORDS = new Set(["null", "~", "yes", "no", "on", "off"]);
+
 function formatYamlScalar(raw: string): string {
   const val = raw.trim();
   if (!val) return '""';
@@ -30,12 +32,18 @@ function formatYamlScalar(raw: string): string {
     return val;
   }
   const needsQuotes =
+    YAML_SPECIAL_KEYWORDS.has(low) ||
     /[:#\[\]{}&*!|>'"%@`]/.test(val) ||
     val.startsWith("-") ||
     val.startsWith("?") ||
-    val.includes("\n");
+    val.includes("\n") ||
+    val.includes("\r");
   if (!needsQuotes) return val;
-  return `"${val.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+  return `"${val
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, "\\r")
+    .replace(/\n/g, "\\n")}"`;
 }
 
 export function serializeFrontmatterBlock(entries: FrontmatterField[]): string {
@@ -43,7 +51,8 @@ export function serializeFrontmatterBlock(entries: FrontmatterField[]): string {
   for (const entry of entries) {
     const key = entry.key.trim();
     if (!key) continue;
-    const isTags = key.toLowerCase() === "tags";
+    const keyLow = key.toLowerCase();
+    const isTags = keyLow === "tags" || keyLow === "tag";
     if (entry.isList || isTags) {
       const cleaned = entry.values
         .map((v) => (isTags ? v.replace(/^#/, "").trim() : v.trim()))

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -27,6 +27,7 @@ import {
   X,
 } from "lucide-react";
 import { dateLocale, t, useLanguage } from "../i18n";
+import { formatDateTime as formatDateTimeLocale } from "../lib/dates";
 import { getNextScheduledSync } from "../lib/gitSchedule";
 import type { AppSettings } from "../lib/settings";
 import {
@@ -90,20 +91,34 @@ export function CloudSettingsTab({
   const [confirmDeletePath, setConfirmDeletePath] = useState<string | null>(null);
 
   const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const cloudReqIdRef = useRef(0);
+  const cloudMountedRef = useRef(true);
+
+  useEffect(() => {
+    cloudMountedRef.current = true;
+    return () => {
+      cloudMountedRef.current = false;
+    };
+  }, []);
 
   const loadProviders = useCallback(async () => {
+    const reqId = ++cloudReqIdRef.current;
     setLoading(true);
     try {
       const [list, status] = await Promise.all([
         listCloudProviders(vaultPath),
         vaultPath ? getCloudStatus(vaultPath) : Promise.resolve(null),
       ]);
+      if (!cloudMountedRef.current || reqId !== cloudReqIdRef.current) return;
       setProviders(list);
       setCloudStatus(status);
     } catch (err) {
+      if (!cloudMountedRef.current || reqId !== cloudReqIdRef.current) return;
       setFeedback({ kind: "err", text: t("cloud.msg.error", { error: String(err) }) });
     } finally {
-      setLoading(false);
+      if (cloudMountedRef.current && reqId === cloudReqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [vaultPath]);
 
@@ -581,6 +596,7 @@ export function CloudSettingsTab({
           type="button"
           role="switch"
           aria-checked={settings.cloudSync.cloudSafeMode}
+          aria-label={t("cloud.safeMode.title")}
           className={`toggle-switch ${settings.cloudSync.cloudSafeMode ? "on" : ""}`}
           onClick={() =>
             onChange((prev) => ({
@@ -632,6 +648,7 @@ export function CloudSettingsTab({
           type="button"
           role="switch"
           aria-checked={settings.cloudSync.watchExternalChanges}
+          aria-label={t("cloud.watchExternal.title")}
           className={`toggle-switch ${settings.cloudSync.watchExternalChanges ? "on" : ""}`}
           onClick={() =>
             onChange((prev) => ({
@@ -713,36 +730,49 @@ export function GitSettingsTab({
   const [resolvingAccount, setResolvingAccount] = useState(false);
 
   const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const gitReqIdRef = useRef(0);
+  const gitMountedRef = useRef(true);
+
+  useEffect(() => {
+    gitMountedRef.current = true;
+    return () => {
+      gitMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    setRepoNameDraft(vaultPath.split("/").pop() || "MonoMdVault");
+    setBranch(settings.gitSync.defaultBranch || "main");
+    setRemoteUrl("");
+    setSelectedExistingRepoUrl("");
+  }, [vaultPath, settings.gitSync.defaultBranch]);
+
+  useEffect(() => {
+    setSelectedExistingRepoUrl("");
+  }, [providerPreset]);
 
   const loadGit = useCallback(async () => {
     if (!vaultPath) return;
+    const reqId = ++gitReqIdRef.current;
     setLoading(true);
     try {
       const [st, auths] = await Promise.all([getGitStatus(vaultPath), detectGitAuth()]);
+      if (!gitMountedRef.current || reqId !== gitReqIdRef.current) return;
       setStatus(st);
       setAuthList(auths);
       onGitStatusUpdated(st);
       if (st.remote_url) setRemoteUrl(st.remote_url);
       if (st.branch) setBranch(st.branch);
       if (st.provider && st.provider !== "none") setProviderPreset(st.provider);
-
-      if (savedProfile?.provider === "github" && savedProfile.username) {
-        const ghAuth = auths.find((a) => a.provider === "github");
-        const match = ghAuth?.accounts.find((a) => a.username === savedProfile.username);
-        if (match && !match.active) {
-          try {
-            const switched = await gitSwitchAccount("github", match.username, match.host);
-            setAuthList(switched);
-          } catch {
-          }
-        }
-      }
     } catch (err) {
+      if (!gitMountedRef.current || reqId !== gitReqIdRef.current) return;
       setFeedback({ kind: "err", text: t("git.msg.error", { error: String(err) }) });
     } finally {
-      setLoading(false);
+      if (gitMountedRef.current && reqId === gitReqIdRef.current) {
+        setLoading(false);
+      }
     }
-  }, [vaultPath, onGitStatusUpdated, savedProfile]);
+  }, [vaultPath, onGitStatusUpdated]);
 
   useEffect(() => {
     void loadGit();
@@ -1016,15 +1046,8 @@ export function GitSettingsTab({
     repoConnectTab === "existing" && hasExistingRepos ? "existing" : "create";
   const lastLogEntry = syncHistory[0] ?? null;
 
-  const formatDateTime = (d: Date | string | null) => {
-    if (!d) return t("git.never");
-    const dateObj = typeof d === "string" ? new Date(d) : d;
-    if (Number.isNaN(dateObj.getTime())) return t("git.never");
-    return dateObj.toLocaleString(dateLocale(), {
-      dateStyle: "short",
-      timeStyle: "short",
-    });
-  };
+  const formatDateTime = (d: Date | string | null) =>
+    formatDateTimeLocale(d, dateLocale(), t("git.never"));
 
   if (loading && !status) {
     return (
@@ -1665,6 +1688,7 @@ export function GitSettingsTab({
             type="button"
             role="switch"
             aria-checked={settings.gitSync.pullBeforePush}
+            aria-label={t("git.pullBeforePush.title")}
             className={`toggle-switch ${settings.gitSync.pullBeforePush ? "on" : ""}`}
             onClick={() =>
               onChange((prev) => ({

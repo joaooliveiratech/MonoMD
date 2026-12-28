@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Cloud,
   Edit3,
@@ -293,19 +293,27 @@ export function SettingsModal({
       }
 
       if (e.key === "Escape") {
+        if (e.defaultPrevented) return;
         e.preventDefault();
-        onClose();
+        if (showCustomForm) {
+          setShowCustomForm(false);
+          setEditingCustomId(null);
+          setConflictMsg(null);
+        } else {
+          onClose();
+        }
       }
     };
 
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keydown", onKeyDown, isRecordingAny);
+    return () => window.removeEventListener("keydown", onKeyDown, isRecordingAny);
   }, [
     recordingApp,
     recordingEditor,
     recordingCustomId,
     recordingDraft,
     editingCustomId,
+    showCustomForm,
     settings.shortcuts,
     settings.editorShortcuts,
     settings.customShortcuts,
@@ -392,20 +400,32 @@ export function SettingsModal({
 
   const lightMode = isLightTheme(settings.theme);
   const q = shortcutFilter.trim().toLowerCase();
-  const filteredAppShortcuts = SHORTCUT_IDS.filter(
-    (id) => !q || SHORTCUT_LABELS[id].toLowerCase().includes(q)
+  const filteredAppShortcuts = useMemo(
+    () =>
+      SHORTCUT_IDS.filter(
+        (id) => !q || SHORTCUT_LABELS[id].toLowerCase().includes(q)
+      ),
+    [q, settings.language]
   );
-  const filteredFormatShortcuts = FORMATTING_SHORTCUT_IDS.filter(
-    (id) =>
-      !q ||
-      EDITOR_SHORTCUT_LABELS[id].label.toLowerCase().includes(q) ||
-      EDITOR_SHORTCUT_LABELS[id].hint.toLowerCase().includes(q)
+  const filteredFormatShortcuts = useMemo(
+    () =>
+      FORMATTING_SHORTCUT_IDS.filter(
+        (id) =>
+          !q ||
+          EDITOR_SHORTCUT_LABELS[id].label.toLowerCase().includes(q) ||
+          EDITOR_SHORTCUT_LABELS[id].hint.toLowerCase().includes(q)
+      ),
+    [q, settings.language]
   );
-  const filteredCursorShortcuts = CURSOR_SHORTCUT_IDS.filter(
-    (id) =>
-      !q ||
-      EDITOR_SHORTCUT_LABELS[id].label.toLowerCase().includes(q) ||
-      EDITOR_SHORTCUT_LABELS[id].hint.toLowerCase().includes(q)
+  const filteredCursorShortcuts = useMemo(
+    () =>
+      CURSOR_SHORTCUT_IDS.filter(
+        (id) =>
+          !q ||
+          EDITOR_SHORTCUT_LABELS[id].label.toLowerCase().includes(q) ||
+          EDITOR_SHORTCUT_LABELS[id].hint.toLowerCase().includes(q)
+      ),
+    [q, settings.language]
   );
 
   const switchTab = (next: SettingsTab) => {
@@ -676,6 +696,7 @@ export function SettingsModal({
                   <input
                     className="modern-slider"
                     type="range"
+                    aria-label={t("settings.fontSize")}
                     min={13}
                     max={21}
                     step={0.5}
@@ -696,6 +717,7 @@ export function SettingsModal({
                   <input
                     className="modern-slider"
                     type="range"
+                    aria-label={t("settings.lineHeight")}
                     min={1.45}
                     max={2.0}
                     step={0.05}
@@ -714,8 +736,10 @@ export function SettingsModal({
                     </div>
                   </div>
                   <button
+                    type="button"
                     role="switch"
                     aria-checked={settings.editorFullWidth}
+                    aria-label={t("settings.fw.title")}
                     className={`toggle-switch ${settings.editorFullWidth ? "on" : ""}`}
                     onClick={() =>
                       onChange((p) => ({ ...p, editorFullWidth: !p.editorFullWidth }))
@@ -737,6 +761,7 @@ export function SettingsModal({
                     <input
                       className="modern-slider"
                       type="range"
+                      aria-label={t("settings.readWidth")}
                       min={680}
                       max={1400}
                       step={20}
@@ -1317,8 +1342,10 @@ export function SettingsModal({
                     </div>
                   </div>
                   <button
+                    type="button"
                     role="switch"
                     aria-checked={settings.highlightActiveLine}
+                    aria-label={t("settings.hl.title")}
                     className={`toggle-switch ${settings.highlightActiveLine ? "on" : ""}`}
                     onClick={() =>
                       onChange((p) => ({
@@ -1337,13 +1364,37 @@ export function SettingsModal({
                     </div>
                   </div>
                   <button
+                    type="button"
                     role="switch"
                     aria-checked={settings.codeWordWrap}
+                    aria-label={t("settings.wrap.title")}
                     className={`toggle-switch ${settings.codeWordWrap ? "on" : ""}`}
                     onClick={() =>
                       onChange((p) => ({
                         ...p,
                         codeWordWrap: !p.codeWordWrap,
+                      }))
+                    }
+                  />
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-title">{t("settings.smartPaste.title")}</div>
+                    <div className="setting-sub">
+                      {t("settings.smartPaste.sub")}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={settings.smartPaste}
+                    aria-label={t("settings.smartPaste.title")}
+                    className={`toggle-switch ${settings.smartPaste ? "on" : ""}`}
+                    onClick={() =>
+                      onChange((p) => ({
+                        ...p,
+                        smartPaste: !p.smartPaste,
                       }))
                     }
                   />
@@ -1357,8 +1408,10 @@ export function SettingsModal({
                     </div>
                   </div>
                   <button
+                    type="button"
                     role="switch"
                     aria-checked={settings.showStatusBar}
+                    aria-label={t("settings.sb.title")}
                     className={`toggle-switch ${settings.showStatusBar ? "on" : ""}`}
                     onClick={() =>
                       onChange((p) => ({ ...p, showStatusBar: !p.showStatusBar }))
@@ -1378,6 +1431,7 @@ export function SettingsModal({
                   <input
                     className="modern-slider"
                     type="range"
+                    aria-label={t("settings.autoSave")}
                     min={150}
                     max={1200}
                     step={50}

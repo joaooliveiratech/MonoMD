@@ -1,3 +1,5 @@
+import { escapeHtml } from "../markdown/html";
+
 export const CODE_LANGUAGES = [
   "text",
   "bash",
@@ -37,14 +39,6 @@ export const CODE_LANGUAGES = [
   "markdown",
   "mermaid",
 ] as const;
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
 
 function normalizeLang(lang: string): string {
   const l = lang.trim().toLowerCase();
@@ -108,36 +102,69 @@ function formatYaml(code: string): string {
   return out.join("\n");
 }
 
-function formatSql(code: string): string {
-  const trimmed = code.trim();
-  if (!trimmed) return code;
-  const keywords = [
-    "SELECT", "FROM", "LEFT JOIN", "RIGHT JOIN", "INNER JOIN", "OUTER JOIN",
-    "FULL JOIN", "CROSS JOIN", "JOIN", "WHERE", "GROUP BY", "HAVING", "ORDER BY",
-    "LIMIT", "OFFSET", "INSERT INTO", "VALUES", "UPDATE", "SET", "DELETE FROM",
-    "UNION ALL", "UNION", "ON", "AND", "OR", "AS", "IN", "IS NULL", "IS NOT NULL",
-    "ASC", "DESC", "DISTINCT",
-  ];
+const SQL_KEYWORDS = [
+  "SELECT", "FROM", "LEFT JOIN", "RIGHT JOIN", "INNER JOIN", "OUTER JOIN",
+  "FULL JOIN", "CROSS JOIN", "JOIN", "WHERE", "GROUP BY", "HAVING", "ORDER BY",
+  "LIMIT", "OFFSET", "INSERT INTO", "VALUES", "UPDATE", "SET", "DELETE FROM",
+  "UNION ALL", "UNION", "ON", "AND", "OR", "AS", "IN", "IS NULL", "IS NOT NULL",
+  "ASC", "DESC", "DISTINCT",
+];
+const SQL_KEYWORD_PATTERNS = SQL_KEYWORDS.map((kw) => ({
+  kw,
+  re: new RegExp(`\\b${kw.replace(/ /g, "\\s+")}\\b`, "gi"),
+}));
+const SQL_BREAK_PATTERNS = [
+  "FROM", "LEFT JOIN", "RIGHT JOIN", "INNER JOIN", "OUTER JOIN", "FULL JOIN",
+  "CROSS JOIN", "JOIN", "WHERE", "GROUP BY", "HAVING", "ORDER BY", "LIMIT",
+  "OFFSET", "VALUES", "SET", "UNION ALL", "UNION",
+].map((clause) => new RegExp(`\\s+(${clause})\\b`, "g"));
 
-  let sql = trimmed.replace(/\s+/g, " ");
-  for (const kw of keywords) {
-    const re = new RegExp(`\\b${kw.replace(/ /g, "\\s+")}\\b`, "gi");
+function formatSqlSegment(segment: string): string {
+  if (!segment.trim()) return "";
+  const stringLiterals: string[] = [];
+  let sql = segment.replace(/'(?:''|[^'])*'/g, (m) => {
+    const idx = stringLiterals.length;
+    stringLiterals.push(m);
+    return `\u0000SQLSTR${idx}\u0000`;
+  });
+  sql = sql.trim().replace(/\s+/g, " ");
+  for (const { kw, re } of SQL_KEYWORD_PATTERNS) {
     sql = sql.replace(re, kw);
   }
-
-  const breakBefore = [
-    "FROM", "LEFT JOIN", "RIGHT JOIN", "INNER JOIN", "OUTER JOIN", "FULL JOIN",
-    "CROSS JOIN", "JOIN", "WHERE", "GROUP BY", "HAVING", "ORDER BY", "LIMIT",
-    "OFFSET", "VALUES", "SET", "UNION ALL", "UNION",
-  ];
-
-  for (const clause of breakBefore) {
-    const re = new RegExp(`\\s+(${clause})\\b`, "g");
+  for (const re of SQL_BREAK_PATTERNS) {
     sql = sql.replace(re, `\n$1`);
   }
   sql = sql.replace(/\s+(AND|OR)\b/g, "\n  $1");
-  return sql;
+  return sql.replace(/\u0000SQLSTR(\d+)\u0000/g, (_m, idx) => stringLiterals[Number(idx)] ?? "");
 }
+
+function formatSql(code: string): string {
+  const trimmed = code.trim();
+  if (!trimmed) return code;
+  if (/(^|\n)\s*--/.test(trimmed)) {
+    return trimmed
+      .split(/\r?\n/)
+      .map((line) => {
+        const commentIdx = line.indexOf("--");
+        const codePart = commentIdx >= 0 ? line.slice(0, commentIdx) : line;
+        const commentPart = commentIdx >= 0 ? line.slice(commentIdx) : "";
+        const formatted = formatSqlSegment(codePart);
+        return commentPart
+          ? formatted
+            ? `${formatted} ${commentPart.trim()}`
+            : commentPart.trim()
+          : formatted;
+      })
+      .join("\n");
+  }
+  return formatSqlSegment(trimmed);
+}
+
+const BRACE_LANGUAGES = new Set([
+  "javascript", "typescript", "csharp", "java", "kotlin", "swift",
+  "rust", "go", "c", "cpp", "php", "css", "scss", "graphql",
+  "terraform", "hcl", "nginx", "protobuf",
+]);
 
 function formatBraceLanguage(code: string): string {
   const lines = code.replace(/\t/g, "  ").split(/\r?\n/);
@@ -151,17 +178,27 @@ function formatBraceLanguage(code: string): string {
       continue;
     }
 
-    const leadingClose = /^[}\])]/.test(trimmed);
+    const leadingClose = /^[}\]]/.test(trimmed);
     const currentDepth = Math.max(0, depth - (leadingClose ? 1 : 0));
     out.push("  ".repeat(currentDepth) + trimmed);
 
     let inStr: string | null = null;
+    let escaped = false;
     for (let i = 0; i < trimmed.length; i++) {
       const ch = trimmed[i];
       if (inStr) {
-        if (ch === inStr && trimmed[i - 1] !== "\\") inStr = null;
+        if (escaped) {
+          escaped = false;
+          continue;
+        }
+        if (ch === "\\") {
+          escaped = true;
+          continue;
+        }
+        if (ch === inStr) inStr = null;
         continue;
       }
+      if (ch === "/" && trimmed[i + 1] === "/") break;
       if (ch === '"' || ch === "'" || ch === "`") {
         inStr = ch;
       } else if (ch === "{" || ch === "[") {
@@ -213,13 +250,7 @@ export function formatCodeBlock(code: string, lang: string): string {
   if (norm === "html" || norm === "xml") {
     return formatXmlHtml(code);
   }
-  if (
-    [
-      "javascript", "typescript", "csharp", "java", "kotlin", "swift",
-      "rust", "go", "c", "cpp", "php", "css", "scss", "graphql",
-      "terraform", "hcl", "nginx", "protobuf",
-    ].includes(norm)
-  ) {
+  if (BRACE_LANGUAGES.has(norm)) {
     return formatBraceLanguage(code);
   }
   const asJson = tryFormatJson(code);
@@ -434,12 +465,38 @@ function highlightValueToken(val: string): string {
   return `<span class="tok-string">${escapeHtml(val)}</span>`;
 }
 
+const HASH_COMMENT_LANGS = new Set([
+  "python", "bash", "yaml", "ruby", "dockerfile", "terraform",
+  "hcl", "nginx", "powershell", "graphql", "text",
+]);
+const NO_SLASH_COMMENT_LANGS = new Set([
+  "sql", "python", "bash", "ruby", "dockerfile", "nginx",
+]);
+const TOKEN_RE_CACHE = new Map<string, RegExp>();
+
+function getTokenRegexForLang(normLang: string): RegExp {
+  let cached = TOKEN_RE_CACHE.get(normLang);
+  if (cached) {
+    cached.lastIndex = 0;
+    return cached;
+  }
+  const commentParts: string[] = [];
+  if (!NO_SLASH_COMMENT_LANGS.has(normLang)) commentParts.push("\\/\\/.*$");
+  if (HASH_COMMENT_LANGS.has(normLang)) commentParts.push("#.*$");
+  if (normLang === "sql") commentParts.push("--.*$");
+  const commentGroup = commentParts.length > 0 ? `(${commentParts.join("|")})` : "($^)";
+  cached = new RegExp(
+    `${commentGroup}|("(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|\`(?:\\\\.|[^\`\\\\])*\`)|(\\b\\d+(?:\\.\\d+)?\\b)|(\\b[A-Za-z_][A-Za-z0-9_-]*\\b)|([{}[\\]():;,=<>!+\\-*/|&]+)`,
+    "g"
+  );
+  TOKEN_RE_CACHE.set(normLang, cached);
+  return cached;
+}
+
 function highlightGenericLine(line: string, normLang: string): string {
   const kwSet = KEYWORD_SETS[normLang];
   const upperMatch = normLang === "sql" || normLang === "dockerfile" || normLang === "redis";
-
-  const tokenRe =
-    /(\/\/.*$|#.*$|--.*$)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|(\b\d+(?:\.\d+)?\b)|(\b[A-Za-z_][A-Za-z0-9_-]*\b)|([{}[\]():;,=<>!+\-*/|&]+)/g;
+  const tokenRe = getTokenRegexForLang(normLang);
 
   let out = "";
   let lastIdx = 0;
@@ -451,21 +508,7 @@ function highlightGenericLine(line: string, normLang: string): string {
     }
     const [full, comment, str, num, word, op] = m;
     if (comment) {
-      const isHash = comment.startsWith("#");
-      const isDash = comment.startsWith("--");
-      const isSlash = comment.startsWith("//");
-      if (
-        (isSlash && !["sql", "python", "bash", "ruby", "dockerfile", "nginx"].includes(normLang)) ||
-        (isHash &&
-          ["python", "bash", "yaml", "ruby", "dockerfile", "terraform", "hcl", "nginx", "powershell", "graphql", "text"].includes(
-            normLang
-          )) ||
-        (isDash && normLang === "sql")
-      ) {
-        out += `<span class="tok-comment">${escapeHtml(comment)}</span>`;
-      } else {
-        out += escapeHtml(comment);
-      }
+      out += `<span class="tok-comment">${escapeHtml(comment)}</span>`;
     } else if (str) {
       const after = line.slice(m.index + full.length);
       if (/^\s*:/.test(after) && (normLang === "json" || normLang === "text")) {

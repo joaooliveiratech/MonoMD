@@ -1,4 +1,5 @@
 import type { GitSyncConfig } from "../types";
+import { formatLocalHm, formatLocalYmd } from "./dates";
 
 function parseTimeHHMM(raw: string): { hours: number; minutes: number } {
   const m = /^(\d{1,2}):(\d{2})$/.exec(raw.trim());
@@ -61,7 +62,8 @@ export function isGitAutoSyncDue(
   const hasLast = Number.isFinite(lastSyncMs);
 
   if (config.schedule === "interval") {
-    const mins = Math.max(5, config.intervalMinutes || 60);
+    const rawMins = Number.isFinite(config.intervalMinutes) ? config.intervalMinutes : 60;
+    const mins = Math.max(5, rawMins);
     if (!hasLast) return true;
     return now.getTime() - lastSyncMs >= mins * 60_000;
   }
@@ -80,7 +82,8 @@ export function getNextScheduledSync(
   if (config.schedule === "off") return null;
 
   if (config.schedule === "interval") {
-    const mins = Math.max(5, config.intervalMinutes || 60);
+    const rawMins = Number.isFinite(config.intervalMinutes) ? config.intervalMinutes : 60;
+    const mins = Math.max(5, rawMins);
     const lastMs = lastSyncIso ? Date.parse(lastSyncIso) : NaN;
     if (Number.isFinite(lastMs)) {
       const nextMs = lastMs + mins * 60_000;
@@ -134,9 +137,8 @@ export function expandCommitMessage(
   changedCount: number,
   now: Date = new Date()
 ): string {
-  const pad = (n: number) => String(n).padStart(2, "0");
-  const dateStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-  const timeStr = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
+  const dateStr = formatLocalYmd(now);
+  const timeStr = formatLocalHm(now);
   const base = template.trim() || "vault backup: {{date}} {{time}}";
   return base
     .replace(/\{\{\s*date\s*\}\}/gi, () => dateStr)

@@ -6,6 +6,8 @@ import {
   renderTranscludedMarkdownToHtml,
   stripFrontmatter,
 } from "../lib/transclusion";
+import { buildNoteKeySet, escapeHtml } from "../markdown/html";
+import { buildNoteLookup, resolveNoteFromLookup } from "../lib/paths";
 import { t, useLanguage } from "../i18n";
 import type { NoteMeta } from "../types";
 
@@ -27,14 +29,6 @@ interface WikilinkHoverPreviewProps {
 }
 
 const EMPTY_ASSETS: Record<string, string> = {};
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
 
 export function WikilinkHoverPreview({
   hover,
@@ -63,28 +57,21 @@ export function WikilinkHoverPreview({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [hover, onClose]);
 
-  const existingKeys = useMemo(() => {
-    const s = new Set<string>();
-    for (const n of notes) {
-      s.add(n.name.toLowerCase());
-      s.add(n.path.replace(/\.md$/i, "").toLowerCase());
-    }
-    return s;
-  }, [notes]);
+  const existingKeys = useMemo(
+    () => (hover ? buildNoteKeySet(notes) : new Set<string>()),
+    [hover, notes]
+  );
+
+  const noteLookup = useMemo(() => (hover ? buildNoteLookup(notes) : null), [hover, notes]);
 
   const parsed = useMemo(() => {
-    if (!hover) return null;
+    if (!hover || !noteLookup) return null;
     const hashIdx = hover.target.indexOf("#");
     const noteTarget = (hashIdx === -1 ? hover.target : hover.target.slice(0, hashIdx)).trim();
     const headingTarget = hashIdx === -1 ? "" : hover.target.slice(hashIdx + 1).trim();
-    const key = noteTarget.replace(/\.md$/i, "").toLowerCase();
-    const matched = notes.find(
-      (n) =>
-        n.name.toLowerCase() === key ||
-        n.path.replace(/\.md$/i, "").toLowerCase() === key
-    );
+    const matched = resolveNoteFromLookup(noteLookup, noteTarget) ?? undefined;
     return { noteTarget, headingTarget, matched };
-  }, [hover, notes]);
+  }, [hover, noteLookup]);
 
   const matchedPath = parsed?.matched?.path ?? null;
 

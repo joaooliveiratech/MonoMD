@@ -103,39 +103,68 @@ export function computeSideBySideDiff(
   const a = oldText.split(/\r?\n/);
   const b = newText.split(/\r?\n/);
 
-  // Guard against huge files for O(m*n) DP
+  // Fast-path: strip identical prefix and suffix lines so small edits in large
+  // documents (1,000+ lines) only run LCS on the tiny changed middle window.
+  let prefix = 0;
+  const minLen = Math.min(a.length, b.length);
+  while (prefix < minLen && a[prefix] === b[prefix]) {
+    prefix++;
+  }
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+
   type Op = { type: "same" | "del" | "add"; leftIdx?: number; rightIdx?: number };
   const ops: Op[] = [];
 
-  if (a.length * b.length <= 250_000) {
-    const dp = lcsMatrix(a, b);
+  for (let k = 0; k < prefix; k++) {
+    ops.push({ type: "same", leftIdx: k, rightIdx: k });
+  }
+
+  const midA = a.slice(prefix, a.length - suffix);
+  const midB = b.slice(prefix, b.length - suffix);
+
+  if (midA.length * midB.length <= 250_000) {
+    const dp = lcsMatrix(midA, midB);
     let i = 0;
     let j = 0;
-    while (i < a.length && j < b.length) {
-      if (a[i] === b[j]) {
-        ops.push({ type: "same", leftIdx: i, rightIdx: j });
+    while (i < midA.length && j < midB.length) {
+      if (midA[i] === midB[j]) {
+        ops.push({ type: "same", leftIdx: prefix + i, rightIdx: prefix + j });
         i++;
         j++;
       } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-        ops.push({ type: "del", leftIdx: i });
+        ops.push({ type: "del", leftIdx: prefix + i });
         i++;
       } else {
-        ops.push({ type: "add", rightIdx: j });
+        ops.push({ type: "add", rightIdx: prefix + j });
         j++;
       }
     }
-    while (i < a.length) ops.push({ type: "del", leftIdx: i++ });
-    while (j < b.length) ops.push({ type: "add", rightIdx: j++ });
+    while (i < midA.length) ops.push({ type: "del", leftIdx: prefix + i++ });
+    while (j < midB.length) ops.push({ type: "add", rightIdx: prefix + j++ });
   } else {
-    const maxLen = Math.max(a.length, b.length);
-    for (let k = 0; k < maxLen; k++) {
-      if (k < a.length && k < b.length && a[k] === b[k]) {
-        ops.push({ type: "same", leftIdx: k, rightIdx: k });
+    const maxMid = Math.max(midA.length, midB.length);
+    for (let k = 0; k < maxMid; k++) {
+      if (k < midA.length && k < midB.length && midA[k] === midB[k]) {
+        ops.push({ type: "same", leftIdx: prefix + k, rightIdx: prefix + k });
       } else {
-        if (k < a.length) ops.push({ type: "del", leftIdx: k });
-        if (k < b.length) ops.push({ type: "add", rightIdx: k });
+        if (k < midA.length) ops.push({ type: "del", leftIdx: prefix + k });
+        if (k < midB.length) ops.push({ type: "add", rightIdx: prefix + k });
       }
     }
+  }
+
+  for (let k = 0; k < suffix; k++) {
+    ops.push({
+      type: "same",
+      leftIdx: a.length - suffix + k,
+      rightIdx: b.length - suffix + k,
+    });
   }
 
   const rows: SideBySideRow[] = [];

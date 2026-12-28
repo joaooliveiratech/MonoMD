@@ -1,15 +1,26 @@
 import { forwardRef, memo, useDeferredValue, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
-import { detectFenceOpen, isFenceClose, parseFrontmatterLines } from "./livePreview";
+import { parseFrontmatterLines } from "./livePreview";
 import { CODE_LANGUAGES, formatCodeBlock, highlightCodeToHtml } from "./codeUtils";
 import { buildCleanPreviewClipboardData } from "./previewCopy";
 import { parseTableCellCheckbox } from "./tableEditor";
 import {
   getCachedMermaidSvg,
   getMermaidCacheVersion,
+  makeUniqueMermaidSvg,
   renderMermaidSvg,
   subscribeMermaidCache,
 } from "./mermaidRenderer";
 import { INLINE_MATH_RE, renderMathBlock, renderMathInline } from "./mathRenderer";
+import { buildNoteKeySet, escapeHtml, normalizeNoteKey, trimBareUrl, unescapeHtml } from "../markdown/html";
+import {
+  detectFenceOpen,
+  findFrontmatterEnd,
+  isFenceClose,
+  isTableSeparatorLine as isTableSep,
+  parseTableAlignments as parseAligns,
+  splitTableRow,
+} from "../markdown/structure";
+import { fnv1a32 } from "../lib/ids";
 import { isImageTarget, parseImageEmbedMeta, resolveImageSrc } from "../lib/vaultAssets";
 import {
   parseTransclusionTarget,
@@ -102,10 +113,23 @@ const PreviewTransclusionBlock = memo(function PreviewTransclusionBlock({
       });
       return;
     }
-    setResult(null);
-    void onLoadTransclusion(rawTarget).then((res) => {
-      if (active) setResult(res);
-    });
+    // Stale-while-revalidate: keep previous render visible during refresh instead of flashing Loading
+    void onLoadTransclusion(rawTarget)
+      .then((res) => {
+        if (active) setResult(res);
+      })
+      .catch(() => {
+        if (active) {
+          setResult({
+            found: false,
+            sectionFound: false,
+            path: null,
+            noteName: parsed.noteName,
+            section: parsed.section,
+            markdown: "",
+          });
+        }
+      });
     return () => {
       active = false;
     };
@@ -263,7 +287,10 @@ const PreviewMermaidBlock = memo(function PreviewMermaidBlock({
   line: number;
   onOpenMermaid?: (svg: string, title: string) => void;
 }) {
-  const [svg, setSvg] = useState<string | null>(() => getCachedMermaidSvg(code));
+  const [svg, setSvg] = useState<string | null>(() => {
+    const cached = getCachedMermaidSvg(code);
+    return cached ? makeUniqueMermaidSvg(cached) : null;
+  });
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [cacheVer, setCacheVer] = useState(() => getMermaidCacheVersion());
@@ -285,13 +312,13 @@ const PreviewMermaidBlock = memo(function PreviewMermaidBlock({
     setError(null);
     const cached = getCachedMermaidSvg(code);
     if (cached) {
-      setSvg(cached);
+      setSvg(makeUniqueMermaidSvg(cached));
       return;
     }
     void renderMermaidSvg(code).then((res) => {
       if (!active) return;
       if ("svg" in res) {
-        setSvg(res.svg);
+        setSvg(makeUniqueMermaidSvg(res.svg));
       } else {
         setSvg(null);
         setError(res.error);
@@ -354,25 +381,14 @@ const PreviewMermaidBlock = memo(function PreviewMermaidBlock({
   );
 });
 
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
-function unescapeHtml(text: string): string {
-  return text
-    .replace(/&quot;/g, '"')
-    .replace(/&gt;/g, ">")
-    .replace(/&lt;/g, "<")
-    .replace(/&amp;/g, "&");
-}
-
-function normalizeKey(s: string): string {
-  return s.split("#")[0].trim().replace(/\.md$/i, "").toLowerCase();
-}
+const CALLOUT_ICONS: Record<string, string> = {
+  note: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>`,
+  tip: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/></svg>`,
+  warning: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>`,
+  important: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>`,
+  info: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>`,
+  caution: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"/></svg>`,
+};
 
 interface InlineRenderContext {
   existingKeys: Set<string>;
@@ -392,35 +408,6 @@ function renderImageHtml(
   }
   const widthStyle = width ? ` style="width:${width}px"` : "";
   return `<span class="cm-md-image-wrap"><img class="cm-md-image" loading="lazy" decoding="async" src="${escapeHtml(resolved)}" alt="${escapeHtml(alt)}" data-lightbox-src="${escapeHtml(resolved)}" data-lightbox-alt="${escapeHtml(alt)}"${widthStyle} /></span>`;
-}
-
-function trimBareUrl(raw: string): string {
-  let url = raw;
-  while (url.length > 0) {
-    const last = url[url.length - 1];
-    if (/[.,;:!?'"`]/.test(last)) {
-      url = url.slice(0, -1);
-      continue;
-    }
-    if (last === ")") {
-      const opens = (url.match(/\(/g) || []).length;
-      const closes = (url.match(/\)/g) || []).length;
-      if (closes > opens) {
-        url = url.slice(0, -1);
-        continue;
-      }
-    }
-    if (last === "]") {
-      const opens = (url.match(/\[/g) || []).length;
-      const closes = (url.match(/\]/g) || []).length;
-      if (closes > opens) {
-        url = url.slice(0, -1);
-        continue;
-      }
-    }
-    break;
-  }
-  return url;
 }
 
 function renderInline(raw: string, ctx: InlineRenderContext): string {
@@ -464,9 +451,8 @@ function renderInline(raw: string, ctx: InlineRenderContext): string {
 
   text = text.replace(/\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]/g, (_m, target, alias) => {
     const rawTarget = unescapeHtml(target).trim();
-    const noteTarget = rawTarget.split("#")[0].trim();
     const label = (alias || target).trim();
-    const exists = ctx.existingKeys.has(normalizeKey(noteTarget));
+    const exists = ctx.existingKeys.has(normalizeNoteKey(rawTarget));
     const cls = exists ? "cm-md-wikilink" : "cm-md-wikilink cm-md-wikilink-ghost";
     return stash(`<span class="${cls}" data-wikilink="${escapeHtml(rawTarget)}">${label}</span>`);
   });
@@ -494,9 +480,8 @@ function renderInline(raw: string, ctx: InlineRenderContext): string {
       /https?:\/\/(?:(?!&(?:lt|gt|quot);)[^\s<>"'`])+/gi,
       (match) => {
         const decoded = unescapeHtml(match);
-        const trimmed = trimBareUrl(decoded);
+        const { url: trimmed, trailing: suffix } = trimBareUrl(decoded);
         if (!trimmed || trimmed === "http://" || trimmed === "https://") return match;
-        const suffix = decoded.slice(trimmed.length);
         const escapedUrl = escapeHtml(trimmed);
         return `${stash(
           `<a class="cm-md-link" href="${escapedUrl}" data-external-url="${escapedUrl}" title="${escapedUrl}">${escapedUrl}</a>`
@@ -531,55 +516,14 @@ function renderInline(raw: string, ctx: InlineRenderContext): string {
 }
 
 export function splitPreviewTableRow(line: string): string[] {
-  let trimmed = line.trim();
-  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
-  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) trimmed = trimmed.slice(0, -1);
-  const cells: string[] = [];
-  let cur = "";
-  for (let i = 0; i < trimmed.length; i++) {
-    if (trimmed[i] === "\\" && trimmed[i + 1] === "|") {
-      cur += "|";
-      i++;
-    } else if (trimmed[i] === "|") {
-      cells.push(cur.trim());
-      cur = "";
-    } else {
-      cur += trimmed[i];
-    }
-  }
-  cells.push(cur.trim());
-  return cells;
+  return splitTableRow(line);
 }
 
-function isTableSep(line: string): boolean {
-  const trimmed = line.trim();
-  if (!trimmed.includes("|")) return false;
-  const cells = splitPreviewTableRow(trimmed);
-  return cells.length > 0 && cells.every((c) => /^:?-{3,}:?$/.test(c));
-}
-
-function parseAligns(line: string): string[] {
-  return splitPreviewTableRow(line).map((c) => {
-    const l = c.startsWith(":");
-    const r = c.endsWith(":");
-    if (l && r) return "center";
-    if (r) return "right";
-    return "left";
-  });
-}
-
-function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock[] {
+export function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock[] {
   const lines = md.split(/\r?\n/);
   const blocks: PreviewBlock[] = [];
   const footnotes: { id: string; text: string; line: number }[] = [];
-  const simpleHash = (str: string): string => {
-    let h = 2166136261;
-    for (let k = 0; k < str.length; k++) {
-      h ^= str.charCodeAt(k);
-      h = Math.imul(h, 16777619);
-    }
-    return (h >>> 0).toString(36);
-  };
+  const simpleHash = fnv1a32;
   const keyCounts = new Map<string, number>();
   const nextId = (prefix: string): string => {
     const n = keyCounts.get(prefix) || 0;
@@ -588,17 +532,8 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
   };
   let i = 0;
 
-  if (lines.length >= 3 && lines[0].trim() === "---") {
-    let closeIdx = -1;
-    const maxScan = Math.min(lines.length, 120);
-    for (let k = 1; k < maxScan; k++) {
-      const t = lines[k].trim();
-      if (t === "---" || t === "...") {
-        closeIdx = k;
-        break;
-      }
-    }
-    if (closeIdx > 0) {
+  const closeIdx = findFrontmatterEnd(lines);
+  if (closeIdx !== null && closeIdx > 0) {
       const entries = parseFrontmatterLines(lines.slice(1, closeIdx));
       if (entries.length > 0) {
         const rowsHtml = entries
@@ -631,7 +566,6 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
         });
       }
       i = closeIdx + 1;
-    }
   }
 
   while (i < lines.length) {
@@ -772,14 +706,14 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
       continue;
     }
 
-    const hMatch = /^(#{1,6})\s+(.+?)\s*$/.exec(line);
+    const hMatch = /^(#{1,6})\s+(.*)$/.exec(line);
     if (hMatch) {
       const lvl = hMatch[1].length;
       blocks.push({
         id: nextId(`h${lvl}`),
         line: lineNo,
         headingLevel: lvl,
-        html: renderInline(hMatch[2], ctx),
+        html: renderInline(hMatch[2].trim(), ctx),
       });
       i++;
       continue;
@@ -824,23 +758,20 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
     }
 
     if (trimmed.startsWith(">")) {
-      const calloutMatch =
-        /^>\s*\[!(NOTE|TIP|WARNING|IMPORTANT|INFO|CAUTION)\]\s*(.*)$/i.exec(trimmed);
+      const calloutStartRe =
+        /^>\s*\[!(NOTE|TIP|WARNING|IMPORTANT|INFO|CAUTION)\]\s*(.*)$/i;
+      const calloutMatch = calloutStartRe.exec(trimmed);
       const qLines: string[] = [];
       if (calloutMatch) {
         const kind = calloutMatch[1].toLowerCase();
         const customTitle = calloutMatch[2]?.trim() || "";
-        const calloutIcons: Record<string, string> = {
-          note: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>`,
-          tip: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/></svg>`,
-          warning: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>`,
-          important: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>`,
-          info: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>`,
-          caution: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"/></svg>`,
-        };
-        const iconSvg = calloutIcons[kind] || calloutIcons.note;
+        const iconSvg = CALLOUT_ICONS[kind] || CALLOUT_ICONS.note;
         i++;
-        while (i < lines.length && lines[i].trim().startsWith(">")) {
+        while (
+          i < lines.length &&
+          lines[i].trim().startsWith(">") &&
+          !calloutStartRe.test(lines[i].trim())
+        ) {
           qLines.push(lines[i].trim().replace(/^>\s?/, ""));
           i++;
         }
@@ -943,6 +874,10 @@ function parseMarkdownBlocks(md: string, ctx: InlineRenderContext): PreviewBlock
       paraLines.push(lines[i]);
       i++;
     }
+    if (paraLines.length === 0) {
+      paraLines.push(lines[i]);
+      i++;
+    }
     blocks.push({
       id: nextId("p"),
       line: lineNo,
@@ -1011,16 +946,38 @@ export const MarkdownPreview = memo(forwardRef<MarkdownPreviewHandle, MarkdownPr
       }
     }, [autoFocus]);
 
+    const existingKeysRef = useRef<Set<string>>(new Set());
     const existingKeys = useMemo(() => {
-      const set = new Set<string>();
-      for (const n of notes) {
-        set.add(n.name.toLowerCase());
-        set.add(n.path.replace(/\.md$/i, "").toLowerCase());
+      const next = buildNoteKeySet(notes);
+      const prev = existingKeysRef.current;
+      if (prev.size === next.size) {
+        let same = true;
+        for (const k of next) {
+          if (!prev.has(k)) {
+            same = false;
+            break;
+          }
+        }
+        if (same) return prev;
       }
-      return set;
+      existingKeysRef.current = next;
+      return next;
     }, [notes]);
 
     const deferredContent = useDeferredValue(content);
+    const scrollToLineTimerRef = useRef<number | null>(null);
+    const buttonResetTimersRef = useRef<Set<number>>(new Set());
+
+    useEffect(() => {
+      return () => {
+        if (scrollToLineTimerRef.current !== null) {
+          window.clearTimeout(scrollToLineTimerRef.current);
+        }
+        buttonResetTimersRef.current.forEach((id) => window.clearTimeout(id));
+        buttonResetTimersRef.current.clear();
+      };
+    }, []);
+
     const blocks = useMemo(
       () => parseMarkdownBlocks(deferredContent, { existingKeys, assets, notePath }),
       [deferredContent, existingKeys, assets, notePath, lang]
@@ -1046,7 +1003,11 @@ export const MarkdownPreview = memo(forwardRef<MarkdownPreviewHandle, MarkdownPr
         if (enclosing.size > 0 && foldedLines.some((hLine) => enclosing.has(hLine))) {
           onFoldedLinesChange(foldedLines.filter((hLine) => !enclosing.has(hLine)));
         }
-        setTimeout(() => {
+        if (scrollToLineTimerRef.current !== null) {
+          window.clearTimeout(scrollToLineTimerRef.current);
+        }
+        scrollToLineTimerRef.current = window.setTimeout(() => {
+          scrollToLineTimerRef.current = null;
           const container = containerRef.current;
           if (!container) return;
           let target = container.querySelector(`[data-line="${line}"]`);
@@ -1116,7 +1077,9 @@ export const MarkdownPreview = memo(forwardRef<MarkdownPreviewHandle, MarkdownPr
       opts: { newLang?: string; format?: boolean }
     ) => {
       if (!onUpdateContent) return;
-      const lines = content.split(/\r?\n/);
+      const source = deferredContent;
+      const eol = source.includes("\r\n") ? "\r\n" : "\n";
+      const lines = source.split(/\r?\n/);
       const idx = startLineNo - 1;
       if (idx < 0 || idx >= lines.length) return;
       const open = detectFenceOpen(lines[idx]);
@@ -1143,13 +1106,14 @@ export const MarkdownPreview = memo(forwardRef<MarkdownPreviewHandle, MarkdownPr
         lines.splice(idx + 1, closeIdx - (idx + 1), ...formatted.split(/\r?\n/));
       }
 
-      onUpdateContent(lines.join("\n"));
+      onUpdateContent(lines.join(eol));
     };
 
     const toggleTaskLine = (lineNo: number) => {
       if (!onUpdateContent) return;
-      const eol = content.includes("\r\n") ? "\r\n" : "\n";
-      const lines = content.split(/\r?\n/);
+      const source = deferredContent;
+      const eol = source.includes("\r\n") ? "\r\n" : "\n";
+      const lines = source.split(/\r?\n/);
       const idx = lineNo - 1;
       if (idx < 0 || idx >= lines.length) return;
       const line = lines[idx];
@@ -1185,10 +1149,14 @@ export const MarkdownPreview = memo(forwardRef<MarkdownPreviewHandle, MarkdownPr
           updateFenceBlock(startLine, { format: true });
           formatBtn.textContent = t("preview.formatted");
           formatBtn.classList.add("copied");
-          setTimeout(() => {
-            formatBtn.textContent = t("preview.format");
-            formatBtn.classList.remove("copied");
+          const tid = window.setTimeout(() => {
+            buttonResetTimersRef.current.delete(tid);
+            if (formatBtn.isConnected) {
+              formatBtn.textContent = t("preview.format");
+              formatBtn.classList.remove("copied");
+            }
           }, 1200);
+          buttonResetTimersRef.current.add(tid);
         }
         return;
       }
@@ -1200,10 +1168,14 @@ export const MarkdownPreview = memo(forwardRef<MarkdownPreviewHandle, MarkdownPr
         navigator.clipboard?.writeText(codeText);
         copyBtn.textContent = t("preview.copied");
         copyBtn.classList.add("copied");
-        setTimeout(() => {
-          copyBtn.textContent = t("preview.copy");
-          copyBtn.classList.remove("copied");
+        const tid = window.setTimeout(() => {
+          buttonResetTimersRef.current.delete(tid);
+          if (copyBtn.isConnected) {
+            copyBtn.textContent = t("preview.copy");
+            copyBtn.classList.remove("copied");
+          }
         }, 1200);
+        buttonResetTimersRef.current.add(tid);
         return;
       }
 

@@ -145,4 +145,20 @@ describe("Markdown visual table editor", () => {
     };
     expect(deleteLiveTableColumn(singleCol, 0).headers).toEqual(["Only"]);
   });
+
+  it("rejects plain horizontal rules as table separators and ignores fenced code blocks", () => {
+    const hrDoc = "a | b\n---\nc | d";
+    const hrState = EditorState.create({ doc: hrDoc });
+    expect(parseMarkdownTableAtPos(hrState, 0)).toBeNull();
+
+    const fencedDoc = [
+      "```markdown",
+      "| Col A | Col B |",
+      "| --- | --- |",
+      "| 1 | 2 |",
+      "```",
+    ].join("\n");
+    const fencedState = EditorState.create({ doc: fencedDoc });
+    expect(parseMarkdownTableAtPos(fencedState, fencedDoc.indexOf("Col A"))).toBeNull();
+  });
 });

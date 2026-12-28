@@ -303,4 +303,51 @@ describe("previewCopy", () => {
     expect(html).toBe('  "next_cursor": "abc"');
     expect(text).toBe('  "next_cursor": "abc"');
   });
+
+  it("preserves Dataview query note link buttons and serializes task checkboxes", () => {
+    const root = new MockElement("div", {}, [
+      new MockElement("table", { class: "cm-md-table" }, [
+        new MockElement("tbody", {}, [
+          new MockElement("tr", {}, [
+            new MockElement("td", {}, [
+              new MockElement("button", { class: "cm-md-query-note-link" }, [
+                new MockText("Architecture"),
+              ]),
+            ]),
+            new MockElement("td", {}, [new MockText("active")]),
+          ]),
+        ]),
+      ]),
+    ]);
+
+    const { text } = buildCleanPreviewClipboardData(root as unknown as HTMLElement);
+    expect(text).toContain("Architecture\tactive");
+    expect(PREVIEW_UI_SELECTOR.split(",").map((s) => s.trim())).not.toContain("button");
+
+    const taskRoot = elNode("ul", [
+      elNode("li", [
+        {
+          nodeType: 1,
+          nodeName: "INPUT",
+          textContent: "",
+          childNodes: [],
+          type: "checkbox",
+          checked: true,
+        } as PlainTextNodeLike,
+        textNode("Done task"),
+      ]),
+      elNode("li", [
+        {
+          nodeType: 1,
+          nodeName: "INPUT",
+          textContent: "",
+          childNodes: [],
+          type: "checkbox",
+          checked: false,
+        } as PlainTextNodeLike,
+        textNode("Open task"),
+      ]),
+    ]);
+    expect(serializeNodeToPlainText(taskRoot)).toBe("- [x] Done task\n- [ ] Open task");
+  });
 });

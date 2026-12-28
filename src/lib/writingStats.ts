@@ -30,11 +30,14 @@ export function buildHeatmapDays(
   }
 
   const startYmd = addDaysToYmd(todayYmd, -(days - 1));
+  const [sy, sm, sd] = startYmd.split("-").map(Number);
+  const cursor = new Date(sy || 2026, (sm || 1) - 1, sd || 1, 12, 0, 0);
   const result: HeatmapDay[] = [];
   const scaleMax = Math.max(200, maxWords);
 
   for (let i = 0; i < days; i++) {
-    const date = addDaysToYmd(startYmd, i);
+    const date = formatLocalYmd(cursor);
+    cursor.setDate(cursor.getDate() + 1);
     const entry = byDate.get(date);
     const words = entry?.words ?? 0;
     const notesCount = entry?.notes_count ?? 0;

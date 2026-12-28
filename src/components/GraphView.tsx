@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Maximize2, Minus, Plus, LocateFixed, Search, X } from "lucide-react";
 import { t, useLanguage } from "../i18n";
+import { fnv1a32Number } from "../lib/ids";
 import type { GraphEdge, GraphNode } from "../types";
 
 interface SimNode extends GraphNode {
@@ -36,21 +37,12 @@ const CLUSTER_COLORS_LIGHT = [
   "#475569",
 ];
 
-function hashString(s: string): number {
-  let h = 2166136261;
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return Math.abs(h);
-}
-
 function pickNodeColor(node: GraphNode, isDark: boolean): string {
   const key =
     node.tags[0] ||
     (node.id.includes("/") ? node.id.split("/")[0] : node.label);
   const palette = isDark ? CLUSTER_COLORS_DARK : CLUSTER_COLORS_LIGHT;
-  return palette[hashString(key.toLowerCase()) % palette.length];
+  return palette[fnv1a32Number(key.toLowerCase()) % palette.length];
 }
 
 interface GraphViewProps {
@@ -200,14 +192,20 @@ export const GraphView = memo(function GraphView({
   const [localDepth, setLocalDepth] = useState<1 | 2 | 3>(1);
   const [hideOrphans, setHideOrphans] = useState(false);
   const [folderFilter, setFolderFilter] = useState("");
-  const [cursorStyle, setCursorStyle] = useState<"grab" | "pointer" | "grabbing">("grab");
+
+  const setCanvasCursor = useCallback((cursor: "grab" | "pointer" | "grabbing") => {
+    const el = canvasRef.current;
+    if (el && el.style.cursor !== cursor) {
+      el.style.cursor = cursor;
+    }
+  }, []);
 
   const hoveredIdRef = useRef<string | null>(null);
   const activeIdRef = useRef<string | null>(activeNoteId);
   const simNodesRef = useRef<SimNode[]>([]);
   const dragNodeRef = useRef<SimNode | null>(null);
   const sizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
-  const paletteRef = useRef<CachedPalette>(readPalette());
+  const paletteRef = useRef<CachedPalette | null>(null);
   const scheduleRenderRef = useRef<() => void>(() => {});
   const pointerDownRef = useRef<{ x: number; y: number; moved: boolean }>({
     x: 0,
@@ -613,7 +611,8 @@ export const GraphView = memo(function GraphView({
       const elapsed = now - mountTime;
       const globalReveal = revealDuration > 0 ? easeOutCubic(elapsed / revealDuration) : 1;
 
-      const { accent, textCol, mutedCol, borderCol, bgApp, isDark } = paletteRef.current;
+      const { accent, textCol, mutedCol, borderCol, bgApp, isDark } =
+        paletteRef.current ?? (paletteRef.current = readPalette());
       const hoveredId = hoveredIdRef.current;
       const activeId = activeIdRef.current;
       const focusId = hoveredId || null;
@@ -915,7 +914,12 @@ export const GraphView = memo(function GraphView({
     ro.observe(canvas);
 
     const mo = new MutationObserver(() => {
-      paletteRef.current = readPalette();
+      const nextPalette = readPalette();
+      paletteRef.current = nextPalette;
+      cachedBgGrad = null;
+      for (const n of simNodes) {
+        n.color = pickNodeColor(n, nextPalette.isDark);
+      }
       scheduleRender();
     });
     mo.observe(document.documentElement, {
@@ -1015,7 +1019,7 @@ export const GraphView = memo(function GraphView({
     const nextHover = hit ? hit.id : null;
     if (hoveredIdRef.current !== nextHover) {
       hoveredIdRef.current = nextHover;
-      setCursorStyle(nextHover ? "pointer" : "grab");
+      setCanvasCursor(nextHover ? "pointer" : "grab");
       scheduleRenderRef.current();
     }
   };
@@ -1031,13 +1035,13 @@ export const GraphView = memo(function GraphView({
     const hit = findNodeAt(x, y);
     if (hit) {
       dragNodeRef.current = hit;
-      setCursorStyle("grabbing");
+      setCanvasCursor("grabbing");
       scheduleRenderRef.current();
     } else {
       panRef.current.dragging = true;
       panRef.current.lastX = e.clientX;
       panRef.current.lastY = e.clientY;
-      setCursorStyle("grabbing");
+      setCanvasCursor("grabbing");
     }
   };
 
@@ -1051,7 +1055,7 @@ export const GraphView = memo(function GraphView({
       scheduleRenderRef.current();
     }
     panRef.current.dragging = false;
-    setCursorStyle(hoveredIdRef.current ? "pointer" : "grab");
+    setCanvasCursor(hoveredIdRef.current ? "pointer" : "grab");
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
@@ -1075,6 +1079,7 @@ export const GraphView = memo(function GraphView({
     const tag = (e.target as HTMLElement | null)?.tagName;
     if (e.key === "Escape" && isModal) {
       e.preventDefault();
+      e.stopPropagation();
       onClose?.();
       return;
     }
@@ -1106,7 +1111,11 @@ export const GraphView = memo(function GraphView({
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Escape") onClose?.();
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onClose?.();
+                }
                 if (e.key === "Enter" && filteredNodes.length > 0) {
                   onSelectNode(filteredNodes[0]);
                 }
@@ -1180,7 +1189,7 @@ export const GraphView = memo(function GraphView({
         <canvas
           ref={canvasRef}
           className="graph-canvas"
-          style={{ cursor: cursorStyle }}
+          style={{ cursor: "grab" }}
           onMouseEnter={() => {
             const canvas = canvasRef.current;
             if (canvas) {
@@ -1208,7 +1217,7 @@ export const GraphView = memo(function GraphView({
             if (hadState) {
               scheduleRenderRef.current();
             }
-            setCursorStyle("grab");
+            setCanvasCursor("grab");
           }}
           onWheel={handleWheel}
         />
@@ -1285,7 +1294,13 @@ export const GraphView = memo(function GraphView({
   if (isModal) {
     return (
       <div className="modal-backdrop" onMouseDown={onClose}>
-        <div onMouseDown={(e) => e.stopPropagation()} className="graph-modal-wrap">
+        <div
+          onMouseDown={(e) => e.stopPropagation()}
+          className="graph-modal-wrap"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t("graph.global")}
+        >
           {content}
         </div>
       </div>

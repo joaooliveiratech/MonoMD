@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -15,6 +15,9 @@ import {
   executeDataviewQuery,
   getNoteFieldValue,
 } from "../lib/dataview";
+import { extractSortedFolders } from "../lib/paths";
+import { useDismissiblePopover } from "../hooks/useDismissiblePopover";
+import { ModalShell } from "./ui/ModalShell";
 import type { NoteMeta } from "../types";
 import { t, useLanguage } from "../i18n";
 
@@ -42,7 +45,10 @@ export function PropertiesTableModal({
   onSelectNote,
 }: PropertiesTableModalProps) {
   useLanguage();
-  const propertyKeys = useMemo(() => collectVaultPropertyKeys(notes), [notes]);
+  const propertyKeys = useMemo(
+    () => (open ? collectVaultPropertyKeys(notes) : []),
+    [open, notes]
+  );
   const defaultPropKey = useMemo(() => {
     if (propertyKeys.includes("status")) return "status";
     return propertyKeys[0] || "";
@@ -63,17 +69,27 @@ export function PropertiesTableModal({
   const nextFilterIdRef = useRef(2);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const colPickerRef = useRef<HTMLDivElement | null>(null);
+  const copyQueryTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyQueryTimerRef.current !== null) {
+        window.clearTimeout(copyQueryTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (open) {
-      setTimeout(() => inputRef.current?.focus(), 20);
       setSelectedRowIdx(0);
-    } else {
-      setShowColumnPicker(false);
+      const timer = window.setTimeout(() => inputRef.current?.focus(), 20);
+      return () => window.clearTimeout(timer);
     }
+    setShowColumnPicker(false);
   }, [open]);
 
   useEffect(() => {
+    if (!open) return;
     if (propertyKeys.length === 0) {
       setPropFilters([]);
       return;
@@ -86,28 +102,18 @@ export function PropertiesTableModal({
         propertyKeys.includes(f.key) ? f : { ...f, key: defaultPropKey, val: "" }
       );
     });
-  }, [propertyKeys, defaultPropKey]);
+  }, [open, propertyKeys, defaultPropKey]);
 
-  useEffect(() => {
-    if (!showColumnPicker) return;
-    const onDown = (e: MouseEvent) => {
-      if (colPickerRef.current && !colPickerRef.current.contains(e.target as Node)) {
-        setShowColumnPicker(false);
-      }
-    };
-    window.addEventListener("mousedown", onDown);
-    return () => window.removeEventListener("mousedown", onDown);
-  }, [showColumnPicker]);
+  const closeColumnPicker = useCallback(() => setShowColumnPicker(false), []);
+  useDismissiblePopover(colPickerRef, showColumnPicker, closeColumnPicker);
 
-  const folders = useMemo(() => {
-    const set = new Set<string>();
-    for (const n of notes) {
-      if (n.folder) set.add(n.folder);
-    }
-    return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [notes]);
+  const folders = useMemo(
+    () => (open ? extractSortedFolders(notes) : []),
+    [open, notes]
+  );
 
   const valuesByProperty = useMemo(() => {
+    if (!open) return new Map<string, string[]>();
     const map = new Map<string, string[]>();
     for (const key of propertyKeys) {
       const set = new Set<string>();
@@ -119,7 +125,7 @@ export function PropertiesTableModal({
       map.set(key, Array.from(set).sort((a, b) => a.localeCompare(b)));
     }
     return map;
-  }, [notes, propertyKeys]);
+  }, [open, notes, propertyKeys]);
 
   const allAvailableColumns = useMemo(() => {
     const cols = [...propertyKeys];
@@ -151,6 +157,7 @@ export function PropertiesTableModal({
   );
 
   const result = useMemo(() => {
+    if (!open) return { notes: [] as NoteMeta[], totalMatched: 0 };
     return executeDataviewQuery(notes, {
       tags: tag ? [tag] : [],
       folder: folder || null,
@@ -161,7 +168,7 @@ export function PropertiesTableModal({
       sortDir,
       limit: 300,
     });
-  }, [notes, tag, folder, search, activeFilters, columns, sortBy, sortDir]);
+  }, [open, notes, tag, folder, search, activeFilters, columns, sortBy, sortDir]);
 
   useEffect(() => {
     setSelectedRowIdx((prev) =>
@@ -201,15 +208,6 @@ export function PropertiesTableModal({
     ]);
   };
 
-  const copyQueryTimerRef = useRef<number | null>(null);
-  useEffect(() => {
-    return () => {
-      if (copyQueryTimerRef.current !== null) {
-        window.clearTimeout(copyQueryTimerRef.current);
-      }
-    };
-  }, []);
-
   const handleCopyQueryBlock = () => {
     const lines: string[] = ["```query"];
     if (folder) lines.push(`folder: ${folder}`);
@@ -233,41 +231,33 @@ export function PropertiesTableModal({
   };
 
   return (
-    <div className="modal-backdrop" onMouseDown={onClose}>
-      <div
-        className="modal-card dataview-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-label={t("dataview.modalTitle")}
-        onMouseDown={(e) => e.stopPropagation()}
-        onKeyDown={(e) => {
-          if (e.key === "Escape") {
-            e.preventDefault();
-            if (showColumnPicker) {
-              setShowColumnPicker(false);
-            } else {
-              onClose();
-            }
-          } else if (e.key === "ArrowDown" && result.notes.length > 0) {
-            if ((e.target as HTMLElement)?.tagName === "SELECT") return;
-            e.preventDefault();
-            setSelectedRowIdx((idx) => (idx + 1) % result.notes.length);
-          } else if (e.key === "ArrowUp" && result.notes.length > 0) {
-            if ((e.target as HTMLElement)?.tagName === "SELECT") return;
-            e.preventDefault();
-            setSelectedRowIdx((idx) => (idx - 1 + result.notes.length) % result.notes.length);
-          } else if (e.key === "Enter" && result.notes.length > 0) {
-            const tagName = (e.target as HTMLElement)?.tagName;
-            if (tagName === "BUTTON" || tagName === "SELECT") return;
-            e.preventDefault();
-            const picked = result.notes[selectedRowIdx];
-            if (picked) {
-              onSelectNote(picked.path);
-              onClose();
-            }
+    <ModalShell
+      open={open}
+      onClose={onClose}
+      ariaLabel={t("dataview.modalTitle")}
+      cardClassName="modal-card dataview-modal"
+      closeOnEscape={!showColumnPicker}
+      onKeyDown={(e) => {
+        if (e.key === "ArrowDown" && result.notes.length > 0) {
+          if ((e.target as HTMLElement)?.tagName === "SELECT") return;
+          e.preventDefault();
+          setSelectedRowIdx((idx) => (idx + 1) % result.notes.length);
+        } else if (e.key === "ArrowUp" && result.notes.length > 0) {
+          if ((e.target as HTMLElement)?.tagName === "SELECT") return;
+          e.preventDefault();
+          setSelectedRowIdx((idx) => (idx - 1 + result.notes.length) % result.notes.length);
+        } else if (e.key === "Enter" && result.notes.length > 0) {
+          const tagName = (e.target as HTMLElement)?.tagName;
+          if (tagName === "BUTTON" || tagName === "SELECT") return;
+          e.preventDefault();
+          const picked = result.notes[selectedRowIdx];
+          if (picked) {
+            onSelectNote(picked.path);
+            onClose();
           }
-        }}
-      >
+        }
+      }}
+    >
         <div className="dataview-modal-header">
           <div className="dataview-modal-title">
             <Table2 size={16} />
@@ -505,7 +495,6 @@ export function PropertiesTableModal({
             </table>
           )}
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }

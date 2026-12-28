@@ -1,4 +1,4 @@
-import { lazy, memo, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowDownAZ,
@@ -35,6 +35,7 @@ import {
   Quote,
   Rows2,
   Search,
+  Sparkles,
   Star,
   Trash2,
   X,
@@ -43,6 +44,20 @@ const GraphView = lazy(() =>
   import("./GraphView").then((m) => ({ default: m.GraphView }))
 );
 import { t, useLanguage } from "../i18n";
+import { useDismissiblePopover } from "../hooks/useDismissiblePopover";
+
+interface TagTreeNode {
+  segment: string;
+  fullPath: string;
+  directNotes: string[];
+  allNotes: string[];
+  children: TagTreeNode[];
+}
+
+interface MutableTagTreeNode extends TagTreeNode {
+  _childMap: Map<string, MutableTagTreeNode>;
+  _noteSet: Set<string>;
+}
 import {
   DockConfig,
   DockSide,
@@ -59,6 +74,7 @@ import type {
   GraphEdge,
   GraphNode,
   HeadingItem,
+  RelatedNote,
   UnlinkedMention,
 } from "../types";
 
@@ -94,6 +110,7 @@ export interface DockPanelProps {
   activeTag: string | null;
   backlinks: BacklinkItem[];
   unlinkedMentions: UnlinkedMention[];
+  relatedNotes?: RelatedNote[];
   outgoingLinks: string[];
   existingNoteKeys: Set<string>;
   bookmarks: string[];
@@ -138,6 +155,7 @@ export interface DockPanelProps {
   onOpenCloudSettings: () => void;
   onFollowLink: (target: string) => void;
   onLinkUnlinkedMention: (mention: UnlinkedMention) => void;
+  onInsertRelatedLink?: (noteName: string) => void;
   onJumpToHeading: (line: number) => void;
   onSelectGraphNode: (node: GraphNode) => void;
   onOpenGlobalGraph: () => void;
@@ -159,6 +177,7 @@ export const DockPanel = memo(function DockPanel({
   activeTag,
   backlinks,
   unlinkedMentions,
+  relatedNotes = [],
   outgoingLinks,
   existingNoteKeys,
   bookmarks,
@@ -198,6 +217,7 @@ export const DockPanel = memo(function DockPanel({
   onOpenCloudSettings,
   onFollowLink,
   onLinkUnlinkedMention,
+  onInsertRelatedLink,
   onJumpToHeading,
   onSelectGraphNode,
   onOpenGlobalGraph,
@@ -267,23 +287,8 @@ export const DockPanel = memo(function DockPanel({
     };
   }, [treeCtxMenu]);
 
-  useEffect(() => {
-    if (!showVaultMenu) return;
-    const onDown = (e: MouseEvent) => {
-      if (vaultMenuRef.current && !vaultMenuRef.current.contains(e.target as Node)) {
-        setShowVaultMenu(false);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setShowVaultMenu(false);
-    };
-    window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [showVaultMenu]);
+  const closeVaultMenu = useCallback(() => setShowVaultMenu(false), []);
+  useDismissiblePopover(vaultMenuRef, showVaultMenu, closeVaultMenu);
   const suppressNextClickRef = useRef(false);
   const treeRef = useRef<HTMLDivElement | null>(null);
   const addMenuRef = useRef<HTMLDivElement | null>(null);
@@ -297,18 +302,14 @@ export const DockPanel = memo(function DockPanel({
     };
   }, []);
 
-  useEffect(() => {
-    if (!showAddMenu) return;
-    const onDocDown = (e: MouseEvent) => {
-      if (addMenuRef.current && !addMenuRef.current.contains(e.target as Node)) {
-        setShowAddMenu(false);
-      }
-    };
-    document.addEventListener("mousedown", onDocDown);
-    return () => document.removeEventListener("mousedown", onDocDown);
-  }, [showAddMenu]);
+  const closeAddMenu = useCallback(() => setShowAddMenu(false), []);
+  useDismissiblePopover(addMenuRef, showAddMenu, closeAddMenu);
+
+  const hasFilesModule = config.modules.includes("files");
+  const hasTagsModule = config.modules.includes("tags");
 
   const flatItems = useMemo<FlatItem[]>(() => {
+    if (!hasFilesModule) return [];
     const res: FlatItem[] = [];
     const walk = (nodes: FileNode[], depth: number) => {
       for (const node of nodes) {
@@ -320,7 +321,7 @@ export const DockPanel = memo(function DockPanel({
     };
     walk(tree, 0);
     return res;
-  }, [tree, expandedDirs]);
+  }, [hasFilesModule, tree, expandedDirs]);
 
   const dockAsideRef = useRef<HTMLElement | null>(null);
 
@@ -703,26 +704,20 @@ export const DockPanel = memo(function DockPanel({
   };
 
   const vaultName = vaultPath.split("/").filter(Boolean).pop() || "Vault";
-  interface TagTreeNode {
-    segment: string;
-    fullPath: string;
-    directNotes: string[];
-    allNotes: string[];
-    children: TagTreeNode[];
-  }
 
   const tagTree = useMemo<TagTreeNode[]>(() => {
+    if (!hasTagsModule) return [];
     const q = tagFilter.trim().toLowerCase().replace(/^#/, "");
     const filtered = Object.entries(tags).filter(
       ([tag]) => !q || tag.toLowerCase().includes(q)
     );
-    const rootMap = new Map<string, TagTreeNode & { _childMap: Map<string, TagTreeNode & { _childMap: Map<string, unknown> }>; _noteSet: Set<string> }>();
+    const rootMap = new Map<string, MutableTagTreeNode>();
 
     const ensureNode = (
-      map: Map<string, any>,
+      map: Map<string, MutableTagTreeNode>,
       segment: string,
       fullPath: string
-    ) => {
+    ): MutableTagTreeNode => {
       let node = map.get(segment);
       if (!node) {
         node = {
@@ -742,9 +737,9 @@ export const DockPanel = memo(function DockPanel({
     for (const [tag, notePaths] of filtered) {
       const parts = tag.split("/").filter(Boolean);
       if (parts.length === 0) continue;
-      let curMap: Map<string, any> = rootMap;
+      let curMap: Map<string, MutableTagTreeNode> = rootMap;
       let acc = "";
-      let lastNode: any = null;
+      let lastNode: MutableTagTreeNode | null = null;
       for (const seg of parts) {
         acc = acc ? `${acc}/${seg}` : seg;
         const node = ensureNode(curMap, seg, acc);
@@ -757,7 +752,7 @@ export const DockPanel = memo(function DockPanel({
       }
     }
 
-    const finalize = (map: Map<string, any>): TagTreeNode[] => {
+    const finalize = (map: Map<string, MutableTagTreeNode>): TagTreeNode[] => {
       const list: TagTreeNode[] = Array.from(map.values()).map((n) => ({
         segment: n.segment,
         fullPath: n.fullPath,
@@ -774,7 +769,7 @@ export const DockPanel = memo(function DockPanel({
     };
 
     return finalize(rootMap);
-  }, [tags, tagFilter, tagSort]);
+  }, [hasTagsModule, tags, tagFilter, tagSort]);
   const hiddenModules = ALL_MODULES.filter(
     (m) => !config.modules.includes(m) && !otherSideModules.includes(m)
   );
@@ -1012,7 +1007,8 @@ export const DockPanel = memo(function DockPanel({
                       e.dataTransfer.dropEffect = "move";
                       if (dropFolderTarget !== node.path) setDropFolderTarget(node.path);
                     }}
-                    onDragLeave={() => {
+                    onDragLeave={(e) => {
+                      if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
                       if (dropFolderTarget === node.path) setDropFolderTarget(null);
                     }}
                     onDrop={(e) => {
@@ -1198,7 +1194,8 @@ export const DockPanel = memo(function DockPanel({
                                 return next;
                               });
                             }}
-                            aria-label={isCollapsed ? "Expand" : "Collapse"}
+                            aria-label={node.fullPath}
+                            aria-expanded={!isCollapsed}
                           >
                             {isCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
                           </button>
@@ -1300,11 +1297,13 @@ export const DockPanel = memo(function DockPanel({
               setBmCursorIdx((i) => Math.max(i - 1, 0));
             } else if (e.key === "Enter") {
               e.preventDefault();
-              const cur = filteredItems[bmCursorIdx];
+              const clampedIdx = Math.min(bmCursorIdx, filteredItems.length - 1);
+              const cur = filteredItems[clampedIdx];
               if (cur) activateBookmarkItem(cur);
             } else if (e.key === "Backspace" && (e.metaKey || e.ctrlKey)) {
               e.preventDefault();
-              const cur = filteredItems[bmCursorIdx];
+              const clampedIdx = Math.min(bmCursorIdx, filteredItems.length - 1);
+              const cur = filteredItems[clampedIdx];
               if (cur) onRemoveBookmarkItem?.(cur.id);
             } else if (e.key === "Escape") {
               e.preventDefault();
@@ -1467,7 +1466,11 @@ export const DockPanel = memo(function DockPanel({
                       ) : (
                         groupItems.map((item) => {
                           const flatIdx = filteredItems.indexOf(item);
-                          const isCursor = flatIdx === bmCursorIdx;
+                          const effectiveBmCursor = Math.min(
+                            bmCursorIdx,
+                            Math.max(0, filteredItems.length - 1)
+                          );
+                          const isCursor = flatIdx === effectiveBmCursor;
                           return (
                             <div
                               key={item.id}
@@ -1500,7 +1503,8 @@ export const DockPanel = memo(function DockPanel({
                                 <button
                                   type="button"
                                   className="bm-remove-btn"
-                                  title={t("app.copy")}
+                                  title={t("preview.copy")}
+                                  aria-label={t("preview.copy")}
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     onCopyText(item.snippet!);
@@ -1593,6 +1597,65 @@ export const DockPanel = memo(function DockPanel({
                 >
                   {um.snippet}
                 </div>
+              </div>
+            ))
+          )}
+          <div className="section-label" style={{ marginTop: 14 }}>
+            <Sparkles size={12} /> {t("dock.relatedNotes", { count: relatedNotes.length })}
+          </div>
+          {relatedNotes.length === 0 ? (
+            <div className="empty-hint">{t("dock.noRelatedNotes")}</div>
+          ) : (
+            relatedNotes.map((rn) => (
+              <div
+                key={`rel-${rn.path}`}
+                className="backlink-card related-card"
+              >
+                <div className="backlink-title">
+                  <button
+                    type="button"
+                    className="unlinked-open-btn truncate"
+                    onClick={() => onSelectNote(rn.path)}
+                    title={rn.folder ? `${rn.folder}/${rn.name}` : rn.name}
+                  >
+                    {rn.name}
+                  </button>
+                  <span className="related-score">{rn.score}%</span>
+                  {rn.already_linked ? (
+                    <span className="related-linked-badge">
+                      {t("dock.relatedLinkedBadge")}
+                    </span>
+                  ) : (
+                    onInsertRelatedLink && (
+                      <button
+                        type="button"
+                        className="unlinked-link-btn"
+                        title={t("dock.insertRelatedLink", { name: rn.name })}
+                        onClick={() => onInsertRelatedLink(rn.name)}
+                      >
+                        <Link2 size={11} />
+                        <span>{t("dock.linkMention")}</span>
+                      </button>
+                    )
+                  )}
+                </div>
+                {(rn.shared_tags.length > 0 || rn.shared_terms.length > 0) && (
+                  <div
+                    className="related-reasons"
+                    onClick={() => onSelectNote(rn.path)}
+                  >
+                    {rn.shared_tags.map((tg) => (
+                      <span key={`rt-${tg}`} className="related-tag-chip">
+                        #{tg}
+                      </span>
+                    ))}
+                    {rn.shared_terms.map((term) => (
+                      <span key={`rw-${term}`} className="related-term-chip">
+                        {term}
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
             ))
           )}

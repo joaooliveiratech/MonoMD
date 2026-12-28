@@ -1,27 +1,49 @@
-use once_cell::sync::Lazy;
+use crate::related::{compute_related_notes, extract_note_term_profile, RelatedNote};
+use crate::search_query::{
+    note_matches_operators, parse_search_query, pick_operator_match_snippet,
+};
+use crate::util::{is_image_extension as util_is_image_extension, percent_decode, walk_visible_entries};
+use crate::vault::{extract_ymd_from_name, unix_secs_to_ymd, WritingDayActivity};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use walkdir::WalkDir;
+use std::sync::{Arc, LazyLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-static WIKILINK_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"\[\[([^\]\|#\n]+)(?:#([^\]\|\n]+))?(?:\|([^\]\n]+))?\]\]").unwrap());
-static MD_LINK_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"\[[^\]\n]+\]\([^\)\n]+\)").unwrap());
-static BARE_URL_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"https?://[^\s<>\[\]()\x22'`]+").unwrap());
-static TAG_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?:^|[\s(])#([A-Za-zÀ-ÿ0-9][A-Za-zÀ-ÿ0-9_\-/]*)").unwrap());
-static HEADING_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(#{1,6})\s+(.+?)\s*$").unwrap());
-static TASK_LINE_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^\s*[-*+]\s+\[([ xX])\]\s+(.+)$").unwrap());
-static DUE_DATE_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?:📅|due:|@due\()\s*(\d{4}-\d{2}-\d{2})").unwrap());
-static ASSET_REF_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"(?i)([^\[\]()\r\n"'<>|]+\.(?:png|jpe?g|gif|webp|svg|avif|bmp|ico))"#).unwrap()
+static WIKILINK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\[\[([^\]\|#\n]+)(?:#([^\]\|\n]+))?(?:\|([^\]\n]+))?\]\]")
+        .expect("valid WIKILINK_RE")
+});
+static MD_LINK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[[^\]\n]+\]\([^\)\n]+\)").expect("valid MD_LINK_RE"));
+static BARE_URL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"https?://[^\s<>\[\]()\x22'`]+").expect("valid BARE_URL_RE"));
+static TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[\s(])#([\p{L}\p{N}][\p{L}\p{N}_\-/]*)").expect("valid TAG_RE")
+});
+static HEADING_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(#{1,6})\s+(.+?)\s*$").expect("valid HEADING_RE"));
+static TASK_LINE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*[-*+]\s+\[([ xX])\]\s+(.+)$").expect("valid TASK_LINE_RE"));
+static DUE_DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:📅|due:|@due\()\s*(\d{4}-\d{2}-\d{2})").expect("valid DUE_DATE_RE")
+});
+static RECURRENCE_EMOJI_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)🔁\s*(?:(?:every|a\s+cada)\s+(\d+)\s*(days?|dias?|weeks?|semanas?|months?|m[eê]s(?:es)?|years?|anos?)|(?:every|tod[oa])\s+(day|dia|week|semana|month|m[eê]s|year|ano)|(daily|weekly|monthly|yearly|diariamente|semanalmente|mensalmente|anualmente))",
+    )
+    .expect("valid RECURRENCE_EMOJI_RE")
+});
+static RECURRENCE_TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\brepeat:(?:(\d+)\s*([dwmy])|(daily|weekly|monthly|yearly))")
+        .expect("valid RECURRENCE_TAG_RE")
+});
+static ASSET_REF_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)([^\[\]()\r\n"'<>|]+\.(?:png|jpe?g|gif|webp|svg|avif|bmp|ico))"#)
+        .expect("valid ASSET_REF_RE")
 });
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +87,8 @@ pub struct TaskItem {
     pub done: bool,
     pub tags: Vec<String>,
     pub due_date: Option<String>,
+    #[serde(default)]
+    pub recurrence: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,11 +152,15 @@ pub struct VaultIndex {
     pub assets: HashMap<String, String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultNoteContentItem {
+    pub path: String,
+    pub name: String,
+    pub content: String,
+}
+
 pub fn is_image_extension(ext: &str) -> bool {
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "avif" | "bmp" | "ico"
-    )
+    util_is_image_extension(ext)
 }
 
 fn is_image_filename(target: &str) -> bool {
@@ -321,16 +349,17 @@ pub fn parse_links_and_tags(content: &str) -> (Vec<(String, usize, String)>, Vec
                 }
                 if idx > 0 && idx < end {
                     let trimmed = line.trim();
-                    if let Some(rest) = trimmed
-                        .strip_prefix("tags:")
-                        .or_else(|| trimmed.strip_prefix("Tags:"))
-                    {
-                        let val = rest.trim();
+                    let lower_trimmed = trimmed.to_ascii_lowercase();
+                    if lower_trimmed.starts_with("tags:") {
+                        let val = trimmed[5..].trim();
                         if val.is_empty() {
                             in_fm_tags_list = true;
                         } else {
                             in_fm_tags_list = false;
-                            let cleaned = val.trim_start_matches('[').trim_end_matches(']');
+                            let val_no_comment = val.split('#').next().unwrap_or(val).trim();
+                            let cleaned = val_no_comment
+                                .trim_start_matches('[')
+                                .trim_end_matches(']');
                             for part in cleaned.split([',', ' ']) {
                                 let t = part
                                     .trim()
@@ -392,7 +421,12 @@ pub fn parse_links_and_tags(content: &str) -> (Vec<(String, usize, String)>, Vec
         }
 
         if has_tags && without_inline_code.contains('#') {
-            for caps in TAG_RE.captures_iter(&without_inline_code) {
+            let tag_haystack = if without_inline_code.contains("](") {
+                MD_LINK_RE.replace_all(&without_inline_code, " ")
+            } else {
+                Cow::Borrowed(without_inline_code.as_ref())
+            };
+            for caps in TAG_RE.captures_iter(&tag_haystack) {
                 if let Some(tag) = caps.get(1) {
                     tags_set.insert(tag.as_str().to_lowercase());
                 }
@@ -479,6 +513,52 @@ pub struct CachedNoteEntry {
     pub content: String,
     pub content_lower: String,
     pub referenced_assets: HashSet<String>,
+    pub term_freqs: HashMap<String, u32>,
+    pub token_len: u32,
+    pub has_open_tasks: bool,
+    pub has_done_tasks: bool,
+}
+
+fn scan_task_presence(content: &str) -> (bool, bool) {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut idx = 0usize;
+    if lines.first().map(|l| l.trim() == "---").unwrap_or(false) {
+        idx = 1;
+        while idx < lines.len() {
+            let t = lines[idx].trim();
+            idx += 1;
+            if t == "---" || t == "..." {
+                break;
+            }
+        }
+    }
+    let mut in_fence = false;
+    let mut has_open = false;
+    let mut has_done = false;
+    while idx < lines.len() {
+        let line = lines[idx];
+        let trimmed = line.trim_start();
+        idx += 1;
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some(caps) = TASK_LINE_RE.captures(line) {
+            let marker = caps.get(1).map(|m| m.as_str()).unwrap_or(" ");
+            if marker.eq_ignore_ascii_case("x") {
+                has_done = true;
+            } else {
+                has_open = true;
+            }
+            if has_open && has_done {
+                break;
+            }
+        }
+    }
+    (has_open, has_done)
 }
 
 #[derive(Debug, Clone)]
@@ -486,7 +566,7 @@ pub struct VaultCache {
     pub vault_root: PathBuf,
     pub notes_by_path: HashMap<String, CachedNoteEntry>,
     pub assets: HashMap<String, String>,
-    pub index: VaultIndex,
+    pub index: Arc<VaultIndex>,
 }
 
 fn extract_referenced_assets(content_lower: &str) -> HashSet<String> {
@@ -502,7 +582,7 @@ fn extract_referenced_assets(content_lower: &str) -> HashSet<String> {
             if raw.is_empty() {
                 continue;
             }
-            let decoded = raw.replace("%20", " ");
+            let decoded = percent_decode(&raw).to_lowercase();
             if let Some(fname) = Path::new(&decoded).file_name().and_then(|s| s.to_str()) {
                 refs.insert(fname.to_string());
             }
@@ -534,10 +614,12 @@ fn parse_cached_note_entry(rel_path: &str, content: String) -> CachedNoteEntry {
     let word_count = content.split_whitespace().count();
     let content_lower = content.to_lowercase();
     let referenced_assets = extract_referenced_assets(&content_lower);
-    let headings = parse_headings(&content)
+    let headings: Vec<String> = parse_headings(&content)
         .into_iter()
         .map(|h| h.text)
         .collect();
+    let (term_freqs, token_len) = extract_note_term_profile(&name, &headings, &content);
+    let (has_open_tasks, has_done_tasks) = scan_task_presence(&content);
 
     CachedNoteEntry {
         meta: NoteMeta {
@@ -554,18 +636,25 @@ fn parse_cached_note_entry(rel_path: &str, content: String) -> CachedNoteEntry {
         content,
         content_lower,
         referenced_assets,
+        term_freqs,
+        token_len,
+        has_open_tasks,
+        has_done_tasks,
     }
 }
 
 fn assemble_vault_index(
     notes_by_path: &HashMap<String, CachedNoteEntry>,
     assets: &HashMap<String, String>,
-) -> VaultIndex {
-    let mut notes: Vec<NoteMeta> = Vec::with_capacity(notes_by_path.len());
-    let mut name_to_path: HashMap<String, &str> = HashMap::with_capacity(notes_by_path.len() * 2);
+) -> Arc<VaultIndex> {
+    let mut sorted_entries: Vec<&CachedNoteEntry> = notes_by_path.values().collect();
+    sorted_entries.sort_by_cached_key(|e| e.meta.path.to_lowercase());
+
+    let mut notes: Vec<NoteMeta> = Vec::with_capacity(sorted_entries.len());
+    let mut name_to_path: HashMap<String, &str> = HashMap::with_capacity(sorted_entries.len() * 2);
     let mut tags_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
-    for entry in notes_by_path.values() {
+    for entry in &sorted_entries {
         let rel_path = entry.meta.path.as_str();
         let name = entry.meta.name.as_str();
 
@@ -576,24 +665,21 @@ fn assemble_vault_index(
                 .push(rel_path.to_string());
         }
 
-        name_to_path.insert(normalize_note_key(name), rel_path);
+        name_to_path
+            .entry(normalize_note_key(name))
+            .or_insert(rel_path);
         name_to_path.insert(normalize_note_key(rel_path), rel_path);
 
         notes.push(entry.meta.clone());
-    }
-
-    notes.sort_by_cached_key(|a| a.path.to_lowercase());
-    for paths in tags_map.values_mut() {
-        paths.sort_by_cached_key(|p| p.to_lowercase());
     }
 
     let mut backlinks: HashMap<String, Vec<BacklinkItem>> = HashMap::new();
     let mut graph_edges: Vec<GraphEdge> = Vec::new();
     let mut edge_set: HashSet<(String, String)> = HashSet::new();
     let mut link_counts: HashMap<String, usize> = HashMap::new();
-    let mut ghost_nodes: HashMap<String, String> = HashMap::new();
+    let mut ghost_nodes: BTreeMap<String, String> = BTreeMap::new();
 
-    for entry in notes_by_path.values() {
+    for entry in &sorted_entries {
         let source_path = &entry.meta.path;
         let source_name = &entry.meta.name;
         for (target_raw, line, snippet) in &entry.raw_links {
@@ -652,14 +738,14 @@ fn assemble_vault_index(
         });
     }
 
-    VaultIndex {
+    Arc::new(VaultIndex {
         notes,
         backlinks,
         tags: tags_map,
         graph_nodes,
         graph_edges,
         assets: assets.clone(),
-    }
+    })
 }
 
 impl VaultCache {
@@ -667,14 +753,7 @@ impl VaultCache {
         let mut notes_by_path: HashMap<String, CachedNoteEntry> = HashMap::new();
         let mut assets: HashMap<String, String> = HashMap::new();
 
-        for entry in WalkDir::new(vault_root)
-            .into_iter()
-            .filter_entry(|e| {
-                let name = e.file_name().to_string_lossy();
-                e.depth() == 0 || !name.starts_with('.')
-            })
-            .filter_map(|e| e.ok())
-        {
+        for entry in walk_visible_entries(vault_root) {
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -715,6 +794,9 @@ impl VaultCache {
 
     pub fn upsert_note(&mut self, rel_path: &str, content: &str) {
         let normalized = rel_path.replace('\\', "/");
+        if !normalized.to_ascii_lowercase().ends_with(".md") {
+            return;
+        }
         if let Some(existing) = self.notes_by_path.get(&normalized) {
             if existing.content == content {
                 return;
@@ -725,20 +807,47 @@ impl VaultCache {
         self.index = assemble_vault_index(&self.notes_by_path, &self.assets);
     }
 
-    pub fn remove_entry(&mut self, rel_path: &str) {
-        let normalized = rel_path.replace('\\', "/").trim_end_matches('/').to_string();
-        let prefix = format!("{}/", normalized);
-        let before_notes = self.notes_by_path.len();
-        self.notes_by_path
-            .retain(|k, _| k != &normalized && !k.starts_with(&prefix));
-
-        let before_assets = self.assets.len();
-        self.assets
-            .retain(|_, v| v != &normalized && !v.starts_with(&prefix));
-
-        if self.notes_by_path.len() != before_notes || self.assets.len() != before_assets {
+    pub fn apply_batch(&mut self, updates: Vec<(String, Option<String>)>) {
+        let mut dirty = false;
+        for (rel_path, maybe_content) in updates {
+            let normalized = rel_path.replace('\\', "/").trim_end_matches('/').to_string();
+            match maybe_content {
+                Some(content) => {
+                    if !normalized.to_ascii_lowercase().ends_with(".md") {
+                        continue;
+                    }
+                    let unchanged = self
+                        .notes_by_path
+                        .get(&normalized)
+                        .map(|e| e.content == content)
+                        .unwrap_or(false);
+                    if !unchanged {
+                        let cached = parse_cached_note_entry(&normalized, content);
+                        self.notes_by_path.insert(normalized, cached);
+                        dirty = true;
+                    }
+                }
+                None => {
+                    let prefix = format!("{}/", normalized);
+                    let before_n = self.notes_by_path.len();
+                    self.notes_by_path
+                        .retain(|k, _| k != &normalized && !k.starts_with(&prefix));
+                    let before_a = self.assets.len();
+                    self.assets
+                        .retain(|_, v| v != &normalized && !v.starts_with(&prefix));
+                    if self.notes_by_path.len() != before_n || self.assets.len() != before_a {
+                        dirty = true;
+                    }
+                }
+            }
+        }
+        if dirty {
             self.index = assemble_vault_index(&self.notes_by_path, &self.assets);
         }
+    }
+
+    pub fn remove_entry(&mut self, rel_path: &str) {
+        self.apply_batch(vec![(rel_path.to_string(), None)]);
     }
 
     pub fn register_asset(&mut self, rel_path: &str) {
@@ -756,7 +865,64 @@ impl VaultCache {
                 .entry(fname.to_lowercase())
                 .or_insert_with(|| rel_str.clone());
         }
-        self.index.assets = self.assets.clone();
+        let mut next_index = (*self.index).clone();
+        next_index.assets = self.assets.clone();
+        self.index = Arc::new(next_index);
+    }
+
+    pub fn list_markdown_contents(&self) -> Vec<VaultNoteContentItem> {
+        let mut items: Vec<VaultNoteContentItem> = self
+            .notes_by_path
+            .values()
+            .map(|entry| VaultNoteContentItem {
+                path: entry.meta.path.clone(),
+                name: entry.meta.name.clone(),
+                content: entry.content.clone(),
+            })
+            .collect();
+        items.sort_by(|a, b| a.path.cmp(&b.path));
+        items
+    }
+
+    pub fn get_writing_activity(&self, days: u32) -> Vec<WritingDayActivity> {
+        let clamped_days = days.clamp(2, 365) as i64;
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let today_ymd = unix_secs_to_ymd(now_secs);
+        let cutoff_ymd = unix_secs_to_ymd(now_secs - clamped_days * 86_400);
+
+        let mut by_date: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        for entry in self.notes_by_path.values() {
+            let date_str = extract_ymd_from_name(&entry.meta.name).or_else(|| {
+                self.vault_root
+                    .join(&entry.meta.path)
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| unix_secs_to_ymd(d.as_secs() as i64))
+            });
+            let Some(ymd) = date_str else {
+                continue;
+            };
+            if ymd < cutoff_ymd || ymd > today_ymd {
+                continue;
+            }
+            let slot = by_date.entry(ymd).or_insert((0, 0));
+            slot.0 += 1;
+            slot.1 += entry.meta.word_count;
+        }
+
+        by_date
+            .into_iter()
+            .map(|(date, (notes_count, words))| WritingDayActivity {
+                date,
+                notes_count,
+                words,
+            })
+            .collect()
     }
 
     pub fn search(&self, query: &str, max_results: usize) -> Vec<SearchMatch> {
@@ -955,6 +1121,7 @@ impl VaultCache {
                         .captures(raw_text)
                         .and_then(|c| c.get(1))
                         .map(|m| m.as_str().to_string());
+                    let recurrence = parse_task_recurrence(raw_text).map(|r| r.label);
                     tasks.push(TaskItem {
                         path: entry.meta.path.clone(),
                         name: entry.meta.name.clone(),
@@ -964,6 +1131,7 @@ impl VaultCache {
                         done,
                         tags: task_tags,
                         due_date,
+                        recurrence,
                     });
                     }
                 }
@@ -971,6 +1139,10 @@ impl VaultCache {
             }
         }
         tasks
+    }
+
+    pub fn find_related_notes(&self, target_rel_path: &str, limit: usize) -> Vec<RelatedNote> {
+        compute_related_notes(&self.notes_by_path, &self.index, target_rel_path, limit)
     }
 
     pub fn search_advanced(&self, opts: &SearchOptions) -> Result<Vec<SearchMatch>, String> {
@@ -990,84 +1162,204 @@ impl VaultCache {
             .as_deref()
             .map(|s| s.trim().trim_start_matches('#').to_lowercase())
             .filter(|s| !s.is_empty());
+        let folder_prefix = folder_filter.as_ref().map(|ff| format!("{}/", ff));
 
-        let compiled_re = if opts.regex {
+        if opts.regex {
             let pat = if opts.case_sensitive {
                 q.to_string()
             } else {
                 format!("(?i){}", q)
             };
-            Some(Regex::new(&pat).map_err(|e| format!("Invalid regex: {}", e))?)
-        } else {
-            None
-        };
-        let q_lower = q.to_lowercase();
-        let folder_prefix = folder_filter.as_ref().map(|ff| format!("{}/", ff));
+            let compiled_re = Regex::new(&pat).map_err(|e| format!("Invalid regex: {}", e))?;
+            let mut matches = Vec::new();
+            for note in &self.index.notes {
+                if let Some(ref ff) = folder_filter {
+                    let nf = note.folder.to_lowercase();
+                    if nf != *ff
+                        && !folder_prefix
+                            .as_deref()
+                            .map(|p| nf.starts_with(p))
+                            .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                }
+                if let Some(ref tf) = tag_filter {
+                    let tf_prefix = format!("{}/", tf);
+                    if !note.tags.iter().any(|t| t == tf || t.starts_with(&tf_prefix)) {
+                        continue;
+                    }
+                }
+                let Some(entry) = self.notes_by_path.get(&note.path) else {
+                    continue;
+                };
+                for (idx, line) in entry.content.lines().enumerate() {
+                    if compiled_re.is_match(line) {
+                        matches.push(SearchMatch {
+                            path: entry.meta.path.clone(),
+                            name: entry.meta.name.clone(),
+                            line: idx + 1,
+                            snippet: line.trim().chars().take(160).collect(),
+                        });
+                        if matches.len() >= max_results {
+                            return Ok(matches);
+                        }
+                    }
+                }
+            }
+            return Ok(matches);
+        }
+
+        let parsed = parse_search_query(q);
+        if parsed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let terms_lower: Vec<String> = parsed
+            .include_terms
+            .iter()
+            .map(|t| t.to_lowercase())
+            .collect();
 
         let mut matches = Vec::new();
         for note in &self.index.notes {
             if let Some(ref ff) = folder_filter {
                 let nf = note.folder.to_lowercase();
-                if nf != *ff && !folder_prefix.as_deref().map(|p| nf.starts_with(p)).unwrap_or(false) {
+                if nf != *ff
+                    && !folder_prefix
+                        .as_deref()
+                        .map(|p| nf.starts_with(p))
+                        .unwrap_or(false)
+                {
                     continue;
                 }
             }
             if let Some(ref tf) = tag_filter {
-                if !note.tags.iter().any(|t| t == tf) {
+                let tf_prefix = format!("{}/", tf);
+                if !note.tags.iter().any(|t| t == tf || t.starts_with(&tf_prefix)) {
                     continue;
                 }
             }
             let Some(entry) = self.notes_by_path.get(&note.path) else {
                 continue;
             };
-            if compiled_re.is_none() {
-                if opts.case_sensitive {
-                    if !entry.content.contains(q) {
-                        continue;
-                    }
-                } else if !entry.content_lower.contains(&q_lower) {
-                    continue;
-                }
+            if !note_matches_operators(entry, &self.index, &parsed, opts.case_sensitive) {
+                continue;
             }
 
+            if parsed.include_terms.is_empty() {
+                let (line_no, snippet) = pick_operator_match_snippet(entry, &parsed);
+                matches.push(SearchMatch {
+                    path: entry.meta.path.clone(),
+                    name: entry.meta.name.clone(),
+                    line: line_no,
+                    snippet,
+                });
+                if matches.len() >= max_results {
+                    return Ok(matches);
+                }
+                continue;
+            }
+
+            let mut note_line_hits = 0usize;
             for (idx, (line, line_lower)) in entry
                 .content
                 .lines()
                 .zip(entry.content_lower.lines())
                 .enumerate()
             {
-                let is_hit = if let Some(ref re) = compiled_re {
-                    re.is_match(line)
-                } else if opts.case_sensitive {
-                    line.contains(q)
+                let line_hits_all = if opts.case_sensitive {
+                    parsed.include_terms.iter().all(|t| line.contains(t))
                 } else {
-                    line_lower.contains(&q_lower)
+                    terms_lower.iter().all(|t| line_lower.contains(t))
                 };
-                if is_hit {
+                if line_hits_all {
                     matches.push(SearchMatch {
                         path: entry.meta.path.clone(),
                         name: entry.meta.name.clone(),
                         line: idx + 1,
                         snippet: line.trim().chars().take(160).collect(),
                     });
+                    note_line_hits += 1;
                     if matches.len() >= max_results {
                         return Ok(matches);
                     }
+                }
+            }
+
+            // If multi-term query matched across different lines (or in the note title),
+            // emit up to 3 lines containing any term so the user still jumps directly to a hit.
+            if note_line_hits == 0 {
+                let mut fallback_hits = 0usize;
+                for (idx, (line, line_lower)) in entry
+                    .content
+                    .lines()
+                    .zip(entry.content_lower.lines())
+                    .enumerate()
+                {
+                    let line_hits_any = if opts.case_sensitive {
+                        parsed.include_terms.iter().any(|t| line.contains(t))
+                    } else {
+                        terms_lower.iter().any(|t| line_lower.contains(t))
+                    };
+                    if line_hits_any {
+                        matches.push(SearchMatch {
+                            path: entry.meta.path.clone(),
+                            name: entry.meta.name.clone(),
+                            line: idx + 1,
+                            snippet: line.trim().chars().take(160).collect(),
+                        });
+                        fallback_hits += 1;
+                        if matches.len() >= max_results || fallback_hits >= 3 {
+                            break;
+                        }
+                    }
+                }
+                if fallback_hits == 0 {
+                    let (line_no, snippet) = pick_operator_match_snippet(entry, &parsed);
+                    matches.push(SearchMatch {
+                        path: entry.meta.path.clone(),
+                        name: entry.meta.name.clone(),
+                        line: line_no,
+                        snippet,
+                    });
+                }
+                if matches.len() >= max_results {
+                    return Ok(matches);
                 }
             }
         }
         Ok(matches)
     }
 
-    pub fn replace_in_vault(
-        &mut self,
+    pub fn plan_replace_in_vault(
+        &self,
         opts: &SearchOptions,
         replacement: &str,
-    ) -> Result<ReplaceResult, String> {
+    ) -> Result<(Vec<(String, String)>, usize), String> {
         let q = opts.query.trim();
         if q.is_empty() {
             return Err("Search query cannot be empty".to_string());
         }
+        let parsed_ops = if opts.regex {
+            None
+        } else {
+            let p = parse_search_query(q);
+            if p.has_operators() {
+                Some(p)
+            } else {
+                None
+            }
+        };
+
+        let literal_needle = if let Some(ref p) = parsed_ops {
+            if p.include_terms.is_empty() {
+                return Err("Provide text terms alongside search operators to replace".to_string());
+            }
+            p.include_terms.join(" ")
+        } else {
+            q.to_string()
+        };
+
         let pat = if opts.regex {
             if opts.case_sensitive {
                 q.to_string()
@@ -1075,9 +1367,9 @@ impl VaultCache {
                 format!("(?i){}", q)
             }
         } else if opts.case_sensitive {
-            regex::escape(q)
+            regex::escape(&literal_needle)
         } else {
-            format!("(?i){}", regex::escape(q))
+            format!("(?i){}", regex::escape(&literal_needle))
         };
         let re = Regex::new(&pat).map_err(|e| format!("Invalid regex: {}", e))?;
 
@@ -1111,7 +1403,17 @@ impl VaultCache {
                     }
                 }
                 if let Some(ref tf) = tag_filter {
-                    if !note.tags.iter().any(|t| t == tf) {
+                    let tf_prefix = format!("{}/", tf);
+                    if !note.tags.iter().any(|t| t == tf || t.starts_with(&tf_prefix)) {
+                        return false;
+                    }
+                }
+                if let Some(ref parsed) = parsed_ops {
+                    if let Some(entry) = self.notes_by_path.get(&note.path) {
+                        if !note_matches_operators(entry, &self.index, parsed, opts.case_sensitive) {
+                            return false;
+                        }
+                    } else {
                         return false;
                     }
                 }
@@ -1120,21 +1422,65 @@ impl VaultCache {
             .map(|n| n.path.clone())
             .collect();
 
-        let mut files_updated = 0usize;
-        let mut replacements = 0usize;
-        let mut updated_paths = Vec::new();
-        let mut pending_updates: Vec<(String, String)> = Vec::new();
-        let mut write_err: Option<String> = None;
+        let mut total_replacements = 0usize;
+        let mut planned: Vec<(String, String)> = Vec::new();
 
         for rel_path in target_paths {
             let Some(entry) = self.notes_by_path.get(&rel_path) else {
                 continue;
             };
-            let count = re.find_iter(&entry.content).count();
-            if count == 0 {
-                continue;
-            }
-            let next_content = re.replace_all(&entry.content, replacement).to_string();
+            let mut file_hits = 0usize;
+            let next_content = if opts.regex {
+                let mut out = String::with_capacity(entry.content.len());
+                let mut last = 0usize;
+                for caps in re.captures_iter(&entry.content) {
+                    if let Some(m) = caps.get(0) {
+                        out.push_str(&entry.content[last..m.start()]);
+                        caps.expand(replacement, &mut out);
+                        last = m.end();
+                        file_hits += 1;
+                    }
+                }
+                if file_hits == 0 {
+                    continue;
+                }
+                out.push_str(&entry.content[last..]);
+                out
+            } else {
+                let mut out = String::with_capacity(entry.content.len());
+                let mut last = 0usize;
+                for m in re.find_iter(&entry.content) {
+                    out.push_str(&entry.content[last..m.start()]);
+                    out.push_str(replacement);
+                    last = m.end();
+                    file_hits += 1;
+                }
+                if file_hits == 0 {
+                    continue;
+                }
+                out.push_str(&entry.content[last..]);
+                out
+            };
+            total_replacements += file_hits;
+            planned.push((rel_path, next_content));
+        }
+
+        Ok((planned, total_replacements))
+    }
+
+    #[cfg(test)]
+    pub fn replace_in_vault(
+        &mut self,
+        opts: &SearchOptions,
+        replacement: &str,
+    ) -> Result<ReplaceResult, String> {
+        let (planned, replacements) = self.plan_replace_in_vault(opts, replacement)?;
+        let mut files_updated = 0usize;
+        let mut updated_paths = Vec::new();
+        let mut pending_updates: Vec<(String, Option<String>)> = Vec::new();
+        let mut write_err: Option<String> = None;
+
+        for (rel_path, next_content) in planned {
             let full = match crate::vault::safe_resolve(&self.vault_root, &rel_path) {
                 Ok(p) => p,
                 Err(e) => {
@@ -1147,17 +1493,12 @@ impl VaultCache {
                 break;
             }
             files_updated += 1;
-            replacements += count;
             updated_paths.push(rel_path.clone());
-            pending_updates.push((rel_path, next_content));
+            pending_updates.push((rel_path, Some(next_content)));
         }
 
         if !pending_updates.is_empty() {
-            for (rel_path, next_content) in pending_updates {
-                let cached = parse_cached_note_entry(&rel_path, next_content);
-                self.notes_by_path.insert(rel_path, cached);
-            }
-            self.index = assemble_vault_index(&self.notes_by_path, &self.assets);
+            self.apply_batch(pending_updates);
         }
 
         if let Some(err) = write_err {
@@ -1171,11 +1512,11 @@ impl VaultCache {
         })
     }
 
-    pub fn rename_tag_in_vault(
-        &mut self,
+    pub fn plan_rename_tag_in_vault(
+        &self,
         old_tag: &str,
         new_tag: &str,
-    ) -> Result<ReplaceResult, String> {
+    ) -> Result<(Vec<(String, String)>, usize), String> {
         let clean_old = old_tag.trim().trim_start_matches('#').trim_matches('/');
         let clean_new = new_tag.trim().trim_start_matches('#').trim_matches('/');
         if clean_old.is_empty() || clean_new.is_empty() {
@@ -1188,19 +1529,15 @@ impl VaultCache {
         if !valid_tag(clean_old) || !valid_tag(clean_new) {
             return Err("Invalid tag characters".to_string());
         }
-        if clean_old.eq_ignore_ascii_case(clean_new) && clean_old == clean_new {
-            return Ok(ReplaceResult {
-                files_updated: 0,
-                replacements: 0,
-                updated_paths: Vec::new(),
-            });
+        if clean_old == clean_new {
+            return Ok((Vec::new(), 0));
         }
 
         let old_lower = clean_old.to_lowercase();
         let old_prefix_lower = format!("{}/", old_lower);
         let escaped_old = regex::escape(clean_old);
         let body_tag_re = Regex::new(&format!(
-            r"(?i)(^|[\s(])#({})(/[A-Za-zÀ-ÿ0-9_\-/]*)?",
+            r"(?i)(^|[\s(])#({})(/[\p{{L}}\p{{N}}_\-/]*)?",
             escaped_old
         ))
         .map_err(|e| e.to_string())?;
@@ -1217,11 +1554,8 @@ impl VaultCache {
             .map(|n| n.path.clone())
             .collect();
 
-        let mut files_updated = 0usize;
-        let mut replacements = 0usize;
-        let mut updated_paths = Vec::new();
-        let mut refreshed_entries: Vec<(String, String)> = Vec::new();
-        let mut write_err: Option<String> = None;
+        let mut total_replacements = 0usize;
+        let mut planned: Vec<(String, String)> = Vec::new();
 
         for rel_path in target_paths {
             let Some(entry) = self.notes_by_path.get(&rel_path) else {
@@ -1254,73 +1588,105 @@ impl VaultCache {
                             let trimmed = line.trim();
                             let lower_trimmed = trimmed.to_lowercase();
                             if lower_trimmed.starts_with("tags:") {
-                                let colon = line.find(':').unwrap();
-                                let prefix = &line[..=colon];
-                                let rest = &line[colon + 1..];
-                                if rest.trim().is_empty() {
-                                    in_fm_tags_list = true;
-                                    out.push_str(line);
-                                    out.push_str(ending);
-                                } else {
-                                    in_fm_tags_list = false;
-                                    let is_bracket =
-                                        rest.trim().starts_with('[') && rest.trim().ends_with(']');
-                                    let inner = rest
-                                        .trim()
-                                        .trim_start_matches('[')
-                                        .trim_end_matches(']');
-                                    let parts: Vec<String> = inner
-                                        .split(',')
-                                        .map(|raw| {
-                                            let t = raw.trim();
-                                            let quote = if t.starts_with('"') && t.ends_with('"') {
-                                                "\""
-                                            } else if t.starts_with('\'') && t.ends_with('\'') {
-                                                "'"
-                                            } else {
-                                                ""
-                                            };
-                                            let unquoted = t.trim_matches('"').trim_matches('\'');
-                                            let has_hash = unquoted.starts_with('#');
-                                            let bare = unquoted.trim_start_matches('#');
-                                            let bare_low = bare.to_lowercase();
-                                            if bare_low == old_lower {
-                                                file_hits += 1;
-                                                format!(
-                                                    "{}{}{}{}",
-                                                    quote,
-                                                    if has_hash { "#" } else { "" },
-                                                    clean_new,
-                                                    quote
-                                                )
-                                            } else if let Some(rest) =
-                                                strip_prefix_case_insensitive(bare, &old_prefix_lower)
-                                            {
-                                                file_hits += 1;
-                                                format!(
-                                                    "{}{}{}/{}{}",
-                                                    quote,
-                                                    if has_hash { "#" } else { "" },
-                                                    clean_new,
-                                                    rest,
-                                                    quote
-                                                )
-                                            } else {
-                                                t.to_string()
-                                            }
-                                        })
-                                        .collect();
-                                    if is_bracket {
-                                        out.push_str(&format!("{} [{}]", prefix, parts.join(", ")));
+                                if let Some(colon) = line.find(':') {
+                                    let prefix = &line[..=colon];
+                                    let rest = &line[colon + 1..];
+                                    if rest.trim().is_empty() {
+                                        in_fm_tags_list = true;
+                                        out.push_str(line);
+                                        out.push_str(ending);
                                     } else {
-                                        out.push_str(&format!("{} {}", prefix, parts.join(", ")));
+                                        in_fm_tags_list = false;
+                                        let rest_trimmed = rest.trim();
+                                        let (val_part, comment_part) =
+                                            if let Some(cidx) = rest_trimmed.find(" #") {
+                                                (&rest_trimmed[..cidx], &rest_trimmed[cidx..])
+                                            } else {
+                                                (rest_trimmed, "")
+                                            };
+                                        let val_trimmed = val_part.trim();
+                                        let is_bracket = val_trimmed.starts_with('[')
+                                            && val_trimmed.ends_with(']');
+                                        let inner = val_trimmed
+                                            .trim_start_matches('[')
+                                            .trim_end_matches(']');
+                                        let use_comma = inner.contains(',') || is_bracket;
+                                        let raw_items: Vec<&str> = if use_comma {
+                                            inner.split(',').collect()
+                                        } else {
+                                            inner.split_whitespace().collect()
+                                        };
+                                        let parts: Vec<String> = raw_items
+                                            .into_iter()
+                                            .map(|raw| {
+                                                let t = raw.trim();
+                                                let quote =
+                                                    if t.starts_with('"') && t.ends_with('"') {
+                                                        "\""
+                                                    } else if t.starts_with('\'')
+                                                        && t.ends_with('\'')
+                                                    {
+                                                        "'"
+                                                    } else {
+                                                        ""
+                                                    };
+                                                let unquoted =
+                                                    t.trim_matches('"').trim_matches('\'');
+                                                let has_hash = unquoted.starts_with('#');
+                                                let bare = unquoted.trim_start_matches('#');
+                                                let bare_low = bare.to_lowercase();
+                                                if bare_low == old_lower {
+                                                    file_hits += 1;
+                                                    format!(
+                                                        "{}{}{}{}",
+                                                        quote,
+                                                        if has_hash { "#" } else { "" },
+                                                        clean_new,
+                                                        quote
+                                                    )
+                                                } else if let Some(rest_sub) =
+                                                    strip_prefix_case_insensitive(
+                                                        bare,
+                                                        &old_prefix_lower,
+                                                    )
+                                                {
+                                                    file_hits += 1;
+                                                    format!(
+                                                        "{}{}{}/{}{}",
+                                                        quote,
+                                                        if has_hash { "#" } else { "" },
+                                                        clean_new,
+                                                        rest_sub,
+                                                        quote
+                                                    )
+                                                } else {
+                                                    t.to_string()
+                                                }
+                                            })
+                                            .collect();
+                                        let joiner = if use_comma { ", " } else { " " };
+                                        if is_bracket {
+                                            out.push_str(&format!(
+                                                "{} [{}]{}",
+                                                prefix,
+                                                parts.join(joiner),
+                                                comment_part
+                                            ));
+                                        } else {
+                                            out.push_str(&format!(
+                                                "{} {}{}",
+                                                prefix,
+                                                parts.join(joiner),
+                                                comment_part
+                                            ));
+                                        }
+                                        out.push_str(ending);
                                     }
-                                    out.push_str(ending);
+                                    continue;
                                 }
-                                continue;
                             } else if in_fm_tags_list {
-                                if let Some(dash_pos) = line.find('-') {
-                                    if line[..dash_pos].trim().is_empty() {
+                                if trimmed.starts_with('-') {
+                                    if let Some(dash_pos) = line.find('-') {
                                         let before_val = &line[..=dash_pos];
                                         let raw_val = line[dash_pos + 1..].trim();
                                         let quote =
@@ -1350,7 +1716,7 @@ impl VaultCache {
                                             ));
                                             out.push_str(ending);
                                             continue;
-                                        } else if let Some(rest) =
+                                        } else if let Some(rest_sub) =
                                             strip_prefix_case_insensitive(bare, &old_prefix_lower)
                                         {
                                             file_hits += 1;
@@ -1360,14 +1726,14 @@ impl VaultCache {
                                                 quote,
                                                 if has_hash { "#" } else { "" },
                                                 clean_new,
-                                                rest,
+                                                rest_sub,
                                                 quote
                                             ));
                                             out.push_str(ending);
                                             continue;
                                         }
                                     }
-                                } else if trimmed.contains(':') {
+                                } else if !trimmed.is_empty() {
                                     in_fm_tags_list = false;
                                 }
                             }
@@ -1400,11 +1766,30 @@ impl VaultCache {
                     continue;
                 }
 
-                let replace_plain = |slice: &str, hits: &mut usize| -> String {
+                let md_link_spans: Vec<(usize, usize)> = if line.contains("](") {
+                    MD_LINK_RE
+                        .find_iter(line)
+                        .map(|m| (m.start(), m.end()))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+
+                let replace_plain = |slice: &str, base_offset: usize, hits: &mut usize| -> String {
                     let mut res = String::with_capacity(slice.len());
                     let mut last = 0usize;
                     for caps in body_tag_re.captures_iter(slice) {
-                        let m = caps.get(0).unwrap();
+                        let Some(m) = caps.get(0) else {
+                            continue;
+                        };
+                        let abs_start = base_offset + m.start();
+                        let abs_end = base_offset + m.end();
+                        if md_link_spans
+                            .iter()
+                            .any(|&(ls, le)| abs_start < le && abs_end > ls)
+                        {
+                            continue;
+                        }
                         let end = m.end();
                         let next_char = slice[end..].chars().next();
                         let is_boundary = next_char
@@ -1456,7 +1841,11 @@ impl VaultCache {
                             }
                         }
                         if let Some(code_end) = found_close {
-                            out.push_str(&replace_plain(&line[text_start..i], &mut file_hits));
+                            out.push_str(&replace_plain(
+                                &line[text_start..i],
+                                text_start,
+                                &mut file_hits,
+                            ));
                             out.push_str(&line[i..code_end]);
                             i = code_end;
                             text_start = code_end;
@@ -1467,37 +1856,54 @@ impl VaultCache {
                         i += 1;
                     }
                 }
-                out.push_str(&replace_plain(&line[text_start..], &mut file_hits));
+                out.push_str(&replace_plain(
+                    &line[text_start..],
+                    text_start,
+                    &mut file_hits,
+                ));
                 out.push_str(ending);
             }
 
             if file_hits > 0 && out != entry.content {
-                let full = match crate::vault::safe_resolve(&self.vault_root, &rel_path) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        write_err = Some(e);
-                        break;
-                    }
-                };
-                if let Err(e) = crate::vault::write_atomic(&full, &out) {
-                    write_err = Some(format!("Failed to update {}: {}", rel_path, e));
-                    break;
-                }
-                files_updated += 1;
-                replacements += file_hits;
-                updated_paths.push(rel_path.clone());
-                refreshed_entries.push((rel_path, out));
+                total_replacements += file_hits;
+                planned.push((rel_path, out));
             }
         }
 
-        if !refreshed_entries.is_empty() {
-            for (rel_path, new_content) in refreshed_entries {
-                self.notes_by_path.insert(
-                    rel_path.clone(),
-                    parse_cached_note_entry(&rel_path, new_content),
-                );
+        Ok((planned, total_replacements))
+    }
+
+    #[cfg(test)]
+    pub fn rename_tag_in_vault(
+        &mut self,
+        old_tag: &str,
+        new_tag: &str,
+    ) -> Result<ReplaceResult, String> {
+        let (planned, replacements) = self.plan_rename_tag_in_vault(old_tag, new_tag)?;
+        let mut files_updated = 0usize;
+        let mut updated_paths = Vec::new();
+        let mut refreshed_entries: Vec<(String, Option<String>)> = Vec::new();
+        let mut write_err: Option<String> = None;
+
+        for (rel_path, out) in planned {
+            let full = match crate::vault::safe_resolve(&self.vault_root, &rel_path) {
+                Ok(p) => p,
+                Err(e) => {
+                    write_err = Some(e);
+                    break;
+                }
+            };
+            if let Err(e) = crate::vault::write_atomic(&full, &out) {
+                write_err = Some(format!("Failed to update {}: {}", rel_path, e));
+                break;
             }
-            self.index = assemble_vault_index(&self.notes_by_path, &self.assets);
+            files_updated += 1;
+            updated_paths.push(rel_path.clone());
+            refreshed_entries.push((rel_path, Some(out)));
+        }
+
+        if !refreshed_entries.is_empty() {
+            self.apply_batch(refreshed_entries);
         }
 
         if let Some(err) = write_err {
@@ -1524,11 +1930,28 @@ impl VaultCache {
         }
         unique_assets.sort_by_cached_key(|p| p.to_lowercase());
 
+        let mut canvas_refs: HashSet<String> = HashSet::new();
+        for entry in walk_visible_entries(&self.vault_root) {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("canvas") {
+                if let Ok(raw) = fs::read_to_string(path) {
+                    let lower = raw.to_lowercase();
+                    canvas_refs.extend(extract_referenced_assets(&lower));
+                }
+            }
+        }
+
         let mut all_refs: HashSet<&str> = HashSet::new();
         for entry in self.notes_by_path.values() {
             for r in &entry.referenced_assets {
                 all_refs.insert(r.as_str());
             }
+        }
+        for r in &canvas_refs {
+            all_refs.insert(r.as_str());
         }
 
         unique_assets
@@ -1564,6 +1987,207 @@ impl VaultCache {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecurrenceUnit {
+    Day,
+    Week,
+    Month,
+    Year,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedRecurrence {
+    label: String,
+    unit: RecurrenceUnit,
+    interval: u32,
+}
+
+fn unit_from_token(token: &str) -> Option<RecurrenceUnit> {
+    let lower = token.trim().to_lowercase();
+    if lower.starts_with("day")
+        || lower.starts_with("dia")
+        || lower == "daily"
+        || lower == "diariamente"
+        || lower == "d"
+    {
+        Some(RecurrenceUnit::Day)
+    } else if lower.starts_with("week")
+        || lower.starts_with("semana")
+        || lower == "weekly"
+        || lower == "semanalmente"
+        || lower == "w"
+    {
+        Some(RecurrenceUnit::Week)
+    } else if lower.starts_with("month")
+        || lower.starts_with("mes")
+        || lower.starts_with("mês")
+        || lower == "monthly"
+        || lower == "mensalmente"
+        || lower == "m"
+    {
+        Some(RecurrenceUnit::Month)
+    } else if lower.starts_with("year")
+        || lower.starts_with("ano")
+        || lower == "yearly"
+        || lower == "anualmente"
+        || lower == "y"
+    {
+        Some(RecurrenceUnit::Year)
+    } else {
+        None
+    }
+}
+
+fn parse_task_recurrence(text: &str) -> Option<ParsedRecurrence> {
+    if text.contains('🔁') {
+        if let Some(caps) = RECURRENCE_EMOJI_RE.captures(text) {
+            let full = caps.get(0)?.as_str();
+            let label = full.trim_start_matches('🔁').trim().to_string();
+            if let (Some(num_m), Some(unit_m)) = (caps.get(1), caps.get(2)) {
+                let interval = num_m.as_str().parse::<u32>().unwrap_or(1).clamp(1, 365);
+                let unit = unit_from_token(unit_m.as_str())?;
+                return Some(ParsedRecurrence {
+                    label,
+                    unit,
+                    interval,
+                });
+            }
+            if let Some(unit_m) = caps.get(3).or_else(|| caps.get(4)) {
+                let unit = unit_from_token(unit_m.as_str())?;
+                return Some(ParsedRecurrence {
+                    label,
+                    unit,
+                    interval: 1,
+                });
+            }
+        }
+    }
+    if let Some(caps) = RECURRENCE_TAG_RE.captures(text) {
+        if let (Some(num_m), Some(unit_m)) = (caps.get(1), caps.get(2)) {
+            let interval = num_m.as_str().parse::<u32>().unwrap_or(1).clamp(1, 365);
+            let unit = unit_from_token(unit_m.as_str())?;
+            let label = format!("{}{}", interval, unit_m.as_str().to_lowercase());
+            return Some(ParsedRecurrence {
+                label,
+                unit,
+                interval,
+            });
+        }
+        if let Some(word_m) = caps.get(3) {
+            let unit = unit_from_token(word_m.as_str())?;
+            return Some(ParsedRecurrence {
+                label: word_m.as_str().to_lowercase(),
+                unit,
+                interval: 1,
+            });
+        }
+    }
+    None
+}
+
+fn is_leap_year(y: i32) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+fn days_in_month(y: i32, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(y) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = i64::from(y) - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(m);
+    let d = u64::from(d);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + (doe as i64) - 719468
+}
+
+fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + if m <= 2 { 1 } else { 0 };
+    (y as i32, m as u32, d as u32)
+}
+
+fn advance_ymd(ymd: &str, unit: RecurrenceUnit, count: u32) -> Option<String> {
+    let mut parts = ymd.split('-');
+    let y = parts.next()?.parse::<i32>().ok()?;
+    let m = parts.next()?.parse::<u32>().ok()?;
+    let d = parts.next()?.parse::<u32>().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&m) {
+        return None;
+    }
+    let max_d = days_in_month(y, m);
+    if d == 0 || d > max_d {
+        return None;
+    }
+    let step = count.clamp(1, 365);
+    let (ny, nm, nd) = match unit {
+        RecurrenceUnit::Day => civil_from_days(days_from_civil(y, m, d) + i64::from(step)),
+        RecurrenceUnit::Week => civil_from_days(days_from_civil(y, m, d) + i64::from(step) * 7),
+        RecurrenceUnit::Month => {
+            let total_months = i64::from(y) * 12 + i64::from(m - 1) + i64::from(step);
+            let ny = total_months.div_euclid(12) as i32;
+            let nm = (total_months.rem_euclid(12) + 1) as u32;
+            let nd = d.min(days_in_month(ny, nm));
+            (ny, nm, nd)
+        }
+        RecurrenceUnit::Year => {
+            let ny = y.saturating_add(step as i32);
+            let nd = d.min(days_in_month(ny, m));
+            (ny, m, nd)
+        }
+    };
+    Some(format!("{:04}-{:02}-{:02}", ny, nm, nd))
+}
+
+fn build_next_recurring_task_line(original_unchecked_line: &str, rec: &ParsedRecurrence) -> Option<String> {
+    let existing_due = DUE_DATE_RE
+        .captures(original_unchecked_line)
+        .and_then(|c| c.get(1));
+    let base_ymd = match existing_due {
+        Some(m) => m.as_str().to_string(),
+        None => {
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            unix_secs_to_ymd(now_secs)
+        }
+    };
+    let next_ymd = advance_ymd(&base_ymd, rec.unit, rec.interval)?;
+    if let Some(m) = existing_due {
+        Some(format!(
+            "{}{}{}",
+            &original_unchecked_line[..m.start()],
+            next_ymd,
+            &original_unchecked_line[m.end()..]
+        ))
+    } else {
+        Some(format!("{} 📅 {}", original_unchecked_line.trim_end(), next_ymd))
+    }
+}
+
 pub fn toggle_task_in_file(
     vault_root: &Path,
     rel_path: &str,
@@ -1578,20 +2202,38 @@ pub fn toggle_task_in_file(
     if line_no == 0 || line_no > lines.len() {
         return Err("Line number out of range".to_string());
     }
-    let line = &lines[line_no - 1];
-    let updated_line = if let Some(caps) = TASK_LINE_RE.captures(line) {
-        let state_match = caps.get(1).unwrap();
-        let replacement = if state_match.as_str() == " " { "x" } else { " " };
-        format!(
+    let original_line = lines[line_no - 1].clone();
+    let (updated_line, completing) = if let Some(caps) = TASK_LINE_RE.captures(&original_line) {
+        let Some(state_match) = caps.get(1) else {
+            return Err("No task checkbox found on target line".to_string());
+        };
+        let is_completing = state_match.as_str() == " ";
+        let replacement = if is_completing { "x" } else { " " };
+        let next = format!(
             "{}{}{}",
-            &line[..state_match.start()],
+            &original_line[..state_match.start()],
             replacement,
-            &line[state_match.end()..]
-        )
+            &original_line[state_match.end()..]
+        );
+        (next, is_completing)
     } else {
         return Err("No task checkbox found on target line".to_string());
     };
     lines[line_no - 1] = updated_line;
+
+    if completing {
+        if let Some(rec) = parse_task_recurrence(&original_line) {
+            if let Some(next_occurrence) = build_next_recurring_task_line(&original_line, &rec) {
+                let dup_above = line_no >= 2
+                    && lines[line_no - 2].trim() == next_occurrence.trim();
+                let dup_below = line_no < lines.len()
+                    && lines[line_no].trim() == next_occurrence.trim();
+                if !dup_above && !dup_below {
+                    lines.insert(line_no - 1, next_occurrence);
+                }
+            }
+        }
+    }
 
     let mut next_content = lines.join(line_ending);
     if trailing_newline {
@@ -1740,7 +2382,7 @@ pub fn link_unlinked_mention_in_file(
 
 #[allow(dead_code)]
 pub fn build_vault_index(vault_root: &Path) -> VaultIndex {
-    VaultCache::build(vault_root).index
+    (*VaultCache::build(vault_root).index).clone()
 }
 
 fn replace_wikilinks_outside_code<F>(content: &str, mut replacer: F) -> (String, bool)
@@ -1810,11 +2452,14 @@ where
                 if let Some(code_end) = found_close {
                     let plain = &line[text_start..i];
                     let replaced = WIKILINK_RE.replace_all(plain, |caps: &regex::Captures| {
+                        let orig = caps.get(0).map(|m| m.as_str()).unwrap_or("");
                         if let Some(rep) = replacer(caps) {
-                            changed = true;
+                            if rep != orig {
+                                changed = true;
+                            }
                             rep
                         } else {
-                            caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+                            orig.to_string()
                         }
                     });
                     out.push_str(replaced.as_ref());
@@ -1830,11 +2475,14 @@ where
         }
         let tail = &line[text_start..];
         let replaced = WIKILINK_RE.replace_all(tail, |caps: &regex::Captures| {
+            let orig = caps.get(0).map(|m| m.as_str()).unwrap_or("");
             if let Some(rep) = replacer(caps) {
-                changed = true;
+                if rep != orig {
+                    changed = true;
+                }
                 rep
             } else {
-                caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+                orig.to_string()
             }
         });
         out.push_str(replaced.as_ref());
@@ -1851,7 +2499,8 @@ pub fn update_wikilinks_for_rename(
 ) -> Result<usize, String> {
     let clean_old = crate::vault::normalize_rel_path(old_rel);
     let clean_new = crate::vault::normalize_rel_path(new_rel);
-    let is_folder_rename = !clean_old.ends_with(".md") && !clean_new.ends_with(".md");
+    let is_folder_rename = vault_root.join(&clean_new).is_dir()
+        || (!clean_old.ends_with(".md") && !clean_new.ends_with(".md"));
 
     let old_name = note_name_from_rel_path(&clean_old);
     let new_name = note_name_from_rel_path(&clean_new);
@@ -1861,10 +2510,7 @@ pub fn update_wikilinks_for_rename(
     let new_key_path = normalize_note_key(&clean_new);
 
     if is_folder_rename {
-        if clean_old.trim_end_matches('/').to_lowercase()
-            == clean_new.trim_end_matches('/').to_lowercase()
-            && clean_old == clean_new
-        {
+        if clean_old == clean_new {
             return Ok(0);
         }
     } else if old_key_name == new_key_name && old_key_path == new_key_path {
@@ -1876,14 +2522,7 @@ pub fn update_wikilinks_for_rename(
     let new_path_no_ext = clean_new.trim_end_matches(".md");
     let mut updated_files = 0usize;
 
-    for entry in WalkDir::new(vault_root)
-        .into_iter()
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            e.depth() == 0 || !name.starts_with('.')
-        })
-        .filter_map(|e| e.ok())
-    {
+    for entry in walk_visible_entries(vault_root) {
         if !entry.file_type().is_file() {
             continue;
         }
@@ -1903,13 +2542,9 @@ pub fn update_wikilinks_for_rename(
             let target = caps.get(1).map(|m| m.as_str()).unwrap_or("");
             let replacement_target: String = if is_folder_rename {
                 let normalized_target = target.trim().replace('\\', "/");
-                if let Some(rest) =
-                    strip_prefix_case_insensitive(&normalized_target, &old_folder_prefix_lower)
-                {
-                    format!("{}{}", new_folder_prefix, rest)
-                } else {
-                    return None;
-                }
+                let rest =
+                    strip_prefix_case_insensitive(&normalized_target, &old_folder_prefix_lower)?;
+                format!("{}{}", new_folder_prefix, rest)
             } else {
                 let target_key = normalize_note_key(target);
                 if target_key == old_key_path && target.contains('/') {
@@ -1940,58 +2575,6 @@ pub fn update_wikilinks_for_rename(
     }
 
     Ok(updated_files)
-}
-
-#[allow(dead_code)]
-pub fn search_vault_content(
-    vault_root: &Path,
-    query: &str,
-    max_results: usize,
-) -> Vec<SearchMatch> {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        return Vec::new();
-    }
-
-    let mut matches = Vec::new();
-    for entry in WalkDir::new(vault_root)
-        .into_iter()
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            e.depth() == 0 || !name.starts_with('.')
-        })
-        .filter_map(|e| e.ok())
-    {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("md") {
-            continue;
-        }
-        let rel_path = match path.strip_prefix(vault_root) {
-            Ok(p) => p.to_string_lossy().replace('\\', "/"),
-            Err(_) => continue,
-        };
-        let name = note_name_from_rel_path(&rel_path);
-        let content = fs::read_to_string(path).unwrap_or_default();
-
-        for (idx, line) in content.lines().enumerate() {
-            if line.to_lowercase().contains(&q) {
-                matches.push(SearchMatch {
-                    path: rel_path.clone(),
-                    name: name.clone(),
-                    line: idx + 1,
-                    snippet: line.trim().chars().take(160).collect(),
-                });
-                if matches.len() >= max_results {
-                    return matches;
-                }
-            }
-        }
-    }
-
-    matches
 }
 
 #[cfg(test)]
@@ -2352,6 +2935,250 @@ tags:
         assert!(updated.contains("tags: [eng, eng/rust, other]"));
         assert!(updated.contains("Text #eng and #eng/rust and #workshop and `#work`."));
         assert!(updated.contains("```\n#work\n```"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn literal_replace_does_not_expand_dollar_refs() {
+        let dir = std::env::temp_dir().join("monomd_test_literal_dollar");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Budget.md"), "Price: EUR 50\n").unwrap();
+
+        let mut cache = VaultCache::build(&dir);
+        let res = cache
+            .replace_in_vault(
+                &SearchOptions {
+                    query: "EUR 50".to_string(),
+                    regex: false,
+                    case_sensitive: true,
+                    folder: None,
+                    tag: None,
+                    max_results: None,
+                },
+                "$100 ($0)",
+            )
+            .unwrap();
+        assert_eq!(res.files_updated, 1);
+        assert_eq!(res.replacements, 1);
+        assert_eq!(
+            fs::read_to_string(dir.join("Budget.md")).unwrap(),
+            "Price: $100 ($0)\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_tag_preserves_hyphenated_yaml_and_md_anchors() {
+        let dir = std::env::temp_dir().join("monomd_test_hyphen_yaml_anchors");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("Doc.md"),
+            "---\ntags:\n  - work\nrelated-items:\n  - work\n---\n\nSee [Jump](#work) and #work.\n",
+        )
+        .unwrap();
+
+        let mut cache = VaultCache::build(&dir);
+        let res = cache.rename_tag_in_vault("work", "eng").unwrap();
+        assert_eq!(res.files_updated, 1);
+        assert_eq!(res.replacements, 2);
+
+        let updated = fs::read_to_string(dir.join("Doc.md")).unwrap();
+        assert!(updated.contains("tags:\n  - eng\n"));
+        assert!(updated.contains("related-items:\n  - work\n"));
+        assert!(updated.contains("See [Jump](#work) and #eng."));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canvas_files_not_indexed_and_keep_referenced_assets() {
+        let dir = std::env::temp_dir().join("monomd_test_canvas_cache_assets");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("assets")).unwrap();
+        fs::write(dir.join("assets/board.png"), b"png").unwrap();
+        fs::write(dir.join("assets/gráfico.png"), b"png").unwrap();
+        fs::write(dir.join("Note.md"), "![](assets/gr%C3%A1fico.png)\n").unwrap();
+        fs::write(
+            dir.join("Board.canvas"),
+            "{\"nodes\":[{\"id\":\"1\",\"type\":\"file\",\"file\":\"assets/board.png\"}],\"edges\":[]}",
+        )
+        .unwrap();
+
+        let mut cache = VaultCache::build(&dir);
+        cache.upsert_note("Board.canvas", "{\"nodes\":[],\"edges\":[]}");
+        assert!(!cache.notes_by_path.contains_key("Board.canvas"));
+        assert!(cache.find_orphan_attachments().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn structured_search_operators_filter_and_scope_replace() {
+        let dir = std::env::temp_dir().join("monomd_test_structured_search");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Projects")).unwrap();
+        fs::create_dir_all(dir.join("Archive")).unwrap();
+
+        fs::write(
+            dir.join("Projects/Alpha.md"),
+            "---\nstatus: active\npriority: high\ntags: [work/backend]\n---\n# Alpha Roadmap\n\n- [ ] Ship legacy module\nSee [[Beta]]\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Projects/Beta.md"),
+            "---\nstatus: draft\ntags: [work/frontend]\n---\n# Beta\n\n- [x] Done legacy task\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Archive/Lonely.md"),
+            "---\nstatus: archived\n---\n# Lonely Note\n\nNo links here, legacy text.\n",
+        )
+        .unwrap();
+
+        let mut cache = VaultCache::build(&dir);
+
+        // Pure operator search: open tasks + active status + parent tag hierarchy
+        let hits = cache
+            .search_advanced(&SearchOptions {
+                query: "tag:#work status:active has:open-task".into(),
+                regex: false,
+                case_sensitive: false,
+                folder: None,
+                tag: None,
+                max_results: None,
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "Projects/Alpha.md");
+        assert!(hits[0].snippet.contains("Ship legacy module"));
+
+        // Orphan filter
+        let orphans = cache
+            .search_advanced(&SearchOptions {
+                query: "is:orphan".into(),
+                regex: false,
+                case_sensitive: false,
+                folder: None,
+                tag: None,
+                max_results: None,
+            })
+            .unwrap();
+        assert_eq!(orphans.len(), 1);
+        assert_eq!(orphans[0].path, "Archive/Lonely.md");
+
+        // Exclusion + phrase + scoped replace
+        let excluded = cache
+            .search_advanced(&SearchOptions {
+                query: "legacy -folder:Archive -status:draft".into(),
+                regex: false,
+                case_sensitive: false,
+                folder: None,
+                tag: None,
+                max_results: None,
+            })
+            .unwrap();
+        assert_eq!(excluded.len(), 1);
+        assert_eq!(excluded[0].path, "Projects/Alpha.md");
+
+        let rep = cache
+            .replace_in_vault(
+                &SearchOptions {
+                    query: "folder:Projects status:active legacy".into(),
+                    regex: false,
+                    case_sensitive: false,
+                    folder: None,
+                    tag: None,
+                    max_results: None,
+                },
+                "modern",
+            )
+            .unwrap();
+        assert_eq!(rep.files_updated, 1);
+        assert_eq!(rep.updated_paths, vec!["Projects/Alpha.md"]);
+        assert!(fs::read_to_string(dir.join("Projects/Alpha.md"))
+            .unwrap()
+            .contains("modern module"));
+        assert!(fs::read_to_string(dir.join("Archive/Lonely.md"))
+            .unwrap()
+            .contains("legacy text"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn advance_ymd_handles_days_weeks_month_end_and_leap_years() {
+        assert_eq!(
+            advance_ymd("2026-01-31", RecurrenceUnit::Month, 1).as_deref(),
+            Some("2026-02-28")
+        );
+        assert_eq!(
+            advance_ymd("2024-01-31", RecurrenceUnit::Month, 1).as_deref(),
+            Some("2024-02-29")
+        );
+        assert_eq!(
+            advance_ymd("2024-02-29", RecurrenceUnit::Year, 1).as_deref(),
+            Some("2025-02-28")
+        );
+        assert_eq!(
+            advance_ymd("2026-04-01", RecurrenceUnit::Week, 2).as_deref(),
+            Some("2026-04-15")
+        );
+        assert_eq!(
+            advance_ymd("2026-12-30", RecurrenceUnit::Day, 3).as_deref(),
+            Some("2027-01-02")
+        );
+        assert!(advance_ymd("2026-02-30", RecurrenceUnit::Day, 1).is_none());
+    }
+
+    #[test]
+    fn recurring_tasks_parse_and_spawn_next_occurrence_on_completion() {
+        let dir = std::env::temp_dir().join("monomd_test_recurring_tasks");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("Routine.md"),
+            "# Routine\n\n- [ ] Weekly review 🔁 every 2 weeks 📅 2026-04-01 #ops\n- [ ] Backup mensal 🔁 todo mês due:2026-01-31\n- [ ] Standup repeat:daily 📅 2026-04-10\n- [ ] One-off task 📅 2026-04-12\n",
+        )
+        .unwrap();
+
+        let cache = VaultCache::build(&dir);
+        let tasks = cache.list_tasks();
+        assert_eq!(tasks.len(), 4);
+        assert_eq!(tasks[0].recurrence.as_deref(), Some("every 2 weeks"));
+        assert_eq!(tasks[1].recurrence.as_deref(), Some("todo mês"));
+        assert_eq!(tasks[2].recurrence.as_deref(), Some("daily"));
+        assert_eq!(tasks[3].recurrence, None);
+
+        // Completing line 3 (Weekly review) spawns next occurrence directly above it
+        let updated1 = toggle_task_in_file(&dir, "Routine.md", 3).unwrap();
+        let lines1: Vec<&str> = updated1.lines().collect();
+        assert_eq!(
+            lines1[2],
+            "- [ ] Weekly review 🔁 every 2 weeks 📅 2026-04-15 #ops"
+        );
+        assert_eq!(
+            lines1[3],
+            "- [x] Weekly review 🔁 every 2 weeks 📅 2026-04-01 #ops"
+        );
+
+        // Completing line 5 (Backup mensal, now shifted down by 1) clamps Jan 31 -> Feb 28
+        let updated2 = toggle_task_in_file(&dir, "Routine.md", 5).unwrap();
+        let lines2: Vec<&str> = updated2.lines().collect();
+        assert_eq!(
+            lines2[4],
+            "- [ ] Backup mensal 🔁 todo mês due:2026-02-28"
+        );
+        assert_eq!(
+            lines2[5],
+            "- [x] Backup mensal 🔁 todo mês due:2026-01-31"
+        );
+
+        // Unchecking a completed recurring task does NOT spawn another copy
+        let len_before_uncheck = lines2.len();
+        let updated3 = toggle_task_in_file(&dir, "Routine.md", 4).unwrap();
+        assert_eq!(updated3.lines().count(), len_before_uncheck);
 
         let _ = fs::remove_dir_all(&dir);
     }

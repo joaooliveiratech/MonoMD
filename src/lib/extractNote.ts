@@ -52,7 +52,7 @@ export function ensureBlockIdOnLine(lineText: string): {
   blockId: string;
   added: boolean;
 } {
-  const existing = lineText.match(/\s\^([a-zA-Z0-9-]+)\s*$/);
+  const existing = lineText.match(/\s\^([a-zA-Z0-9_-]+)\s*$/);
   if (existing) {
     return { nextLine: lineText, blockId: existing[1], added: false };
   }

@@ -24,6 +24,8 @@ export interface DataviewResult {
 }
 
 const PRIORITY_COLUMNS = ["status", "priority", "due", "type", "owner", "tags", "folder"];
+const PRIORITY_COL_RANK = new Map(PRIORITY_COLUMNS.map((c, idx) => [c, idx]));
+const NUMERIC_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
 export function parseQueryBlock(source: string): DataviewQuery {
   const query: DataviewQuery = {
@@ -73,33 +75,37 @@ export function parseQueryBlock(source: string): DataviewQuery {
       }
     } else {
       if (val.startsWith("<=")) {
-        query.filters.push({ field: key, op: "lte", values: [val.slice(2).trim()] });
+        const rhs = val.slice(2).trim();
+        if (rhs) query.filters.push({ field: key, op: "lte", values: [rhs] });
       } else if (val.startsWith(">=")) {
-        query.filters.push({ field: key, op: "gte", values: [val.slice(2).trim()] });
+        const rhs = val.slice(2).trim();
+        if (rhs) query.filters.push({ field: key, op: "gte", values: [rhs] });
       } else if (val.startsWith("<")) {
-        query.filters.push({ field: key, op: "lt", values: [val.slice(1).trim()] });
+        const rhs = val.slice(1).trim();
+        if (rhs) query.filters.push({ field: key, op: "lt", values: [rhs] });
       } else if (val.startsWith(">")) {
-        query.filters.push({ field: key, op: "gt", values: [val.slice(1).trim()] });
+        const rhs = val.slice(1).trim();
+        if (rhs) query.filters.push({ field: key, op: "gt", values: [rhs] });
       } else if (val.startsWith("~")) {
         const vals = val
           .slice(1)
           .split("|")
           .map((s) => s.trim().toLowerCase())
           .filter(Boolean);
-        query.filters.push({ field: key, op: "contains", values: vals });
+        if (vals.length > 0) query.filters.push({ field: key, op: "contains", values: vals });
       } else if (val.startsWith("!")) {
         const vals = val
           .slice(1)
           .split("|")
           .map((s) => s.trim().toLowerCase())
           .filter(Boolean);
-        query.filters.push({ field: key, op: "neq", values: vals });
+        if (vals.length > 0) query.filters.push({ field: key, op: "neq", values: vals });
       } else {
         const vals = val
           .split("|")
           .map((s) => s.trim().toLowerCase())
           .filter(Boolean);
-        query.filters.push({ field: key, op: "eq", values: vals });
+        if (vals.length > 0) query.filters.push({ field: key, op: "eq", values: vals });
       }
     }
   }
@@ -128,8 +134,25 @@ function compareOrderedValues(actual: string, expected: string): number {
   return lowA < lowB ? -1 : lowA > lowB ? 1 : 0;
 }
 
+function getFilterValues(note: NoteMeta, field: string): string[] {
+  const f = field.toLowerCase();
+  if (f === "name" || f === "title" || f === "note") {
+    return note.name ? [note.name.trim().toLowerCase()] : [];
+  }
+  if (f === "folder" || f === "path") {
+    return [note.folder ? note.folder.trim().toLowerCase() : "/"];
+  }
+  if (f === "words" || f === "word_count") {
+    return [String(note.word_count)];
+  }
+  if (f === "tags") {
+    return note.tags.map((t) => t.trim().toLowerCase());
+  }
+  return (note.frontmatter?.[f] || []).map((v) => v.trim().toLowerCase());
+}
+
 function matchesFilter(note: NoteMeta, filter: DataviewFilter): boolean {
-  const rawVals = (note.frontmatter?.[filter.field] || []).map((v) => v.trim().toLowerCase());
+  const rawVals = getFilterValues(note, filter.field);
   const first = rawVals[0] || "";
 
   switch (filter.op) {
@@ -166,11 +189,11 @@ export function collectVaultPropertyKeys(notes: NoteMeta[]): string[] {
   }
   return Array.from(counts.entries())
     .sort((a, b) => {
-      const pa = PRIORITY_COLUMNS.indexOf(a[0]);
-      const pb = PRIORITY_COLUMNS.indexOf(b[0]);
-      if (pa !== -1 && pb !== -1) return pa - pb;
-      if (pa !== -1) return -1;
-      if (pb !== -1) return 1;
+      const pa = PRIORITY_COL_RANK.get(a[0]);
+      const pb = PRIORITY_COL_RANK.get(b[0]);
+      if (pa !== undefined && pb !== undefined) return pa - pb;
+      if (pa !== undefined) return -1;
+      if (pb !== undefined) return 1;
       return b[1] - a[1] || a[0].localeCompare(b[0]);
     })
     .map(([k]) => k);
@@ -202,10 +225,11 @@ export function executeDataviewQuery(
       const q = query.search;
       const inName = note.name.toLowerCase().includes(q);
       const inPath = note.path.toLowerCase().includes(q);
-      const inTags = note.tags.some((tg) => tg.includes(q));
+      const inTags = note.tags.some((tg) => tg.toLowerCase().includes(q));
       const inFm = note.frontmatter
         ? Object.entries(note.frontmatter).some(
-            ([k, vs]) => k.includes(q) || vs.some((v) => v.toLowerCase().includes(q))
+            ([k, vs]) =>
+              k.toLowerCase().includes(q) || vs.some((v) => v.toLowerCase().includes(q))
           )
         : false;
       if (!inName && !inPath && !inTags && !inFm) return false;
@@ -218,17 +242,20 @@ export function executeDataviewQuery(
     return true;
   });
 
-  const sorted = [...matched].sort((a, b) => {
-    const dir = query.sortDir === "desc" ? -1 : 1;
-    if (query.sortBy === "words" || query.sortBy === "word_count") {
-      return (a.word_count - b.word_count) * dir;
-    }
-    const va = getNoteFieldValue(a, query.sortBy).toLowerCase();
-    const vb = getNoteFieldValue(b, query.sortBy).toLowerCase();
-    if (!va && vb) return 1;
-    if (va && !vb) return -1;
-    return va.localeCompare(vb, undefined, { numeric: true }) * dir;
-  });
+  const dir = query.sortDir === "desc" ? -1 : 1;
+  let sorted: NoteMeta[];
+  if (query.sortBy === "words" || query.sortBy === "word_count") {
+    sorted = [...matched].sort((a, b) => (a.word_count - b.word_count) * dir);
+  } else {
+    sorted = matched
+      .map((note) => ({ note, key: getNoteFieldValue(note, query.sortBy).toLowerCase() }))
+      .sort((a, b) => {
+        if (!a.key && b.key) return 1;
+        if (a.key && !b.key) return -1;
+        return NUMERIC_COLLATOR.compare(a.key, b.key) * dir;
+      })
+      .map((item) => item.note);
+  }
 
   const limited = sorted.slice(0, query.limit);
 

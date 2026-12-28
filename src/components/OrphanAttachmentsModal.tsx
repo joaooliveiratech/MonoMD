@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import { ImageOff, Trash2, X } from "lucide-react";
 import { deleteVaultEntry, findOrphanAttachments } from "../lib/vaultApi";
-import { buildVaultAssetUrl } from "../lib/vaultAssets";
+import { buildVaultAssetUrl, isImageTarget } from "../lib/vaultAssets";
+import { formatBytes } from "../lib/dates";
+import { ModalShell } from "./ui/ModalShell";
 import type { OrphanAttachment } from "../types";
 import { t, useLanguage } from "../i18n";
 
@@ -10,12 +12,6 @@ interface OrphanAttachmentsModalProps {
   vaultPath: string;
   onChanged: () => void;
   onClose: () => void;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 export function OrphanAttachmentsModal({
@@ -29,12 +25,14 @@ export function OrphanAttachmentsModal({
   const [loading, setLoading] = useState(false);
   const [confirmAll, setConfirmAll] = useState(false);
   const [busyPath, setBusyPath] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open || !vaultPath) return;
     let active = true;
     setLoading(true);
     setConfirmAll(false);
+    setError(null);
     findOrphanAttachments(vaultPath)
       .then((res) => {
         if (active) {
@@ -42,9 +40,10 @@ export function OrphanAttachmentsModal({
           setLoading(false);
         }
       })
-      .catch(() => {
+      .catch((err) => {
         if (active) {
           setOrphans([]);
+          setError(String(err));
           setLoading(false);
         }
       });
@@ -59,10 +58,13 @@ export function OrphanAttachmentsModal({
 
   const handleDeleteOne = async (item: OrphanAttachment) => {
     setBusyPath(item.rel_path);
+    setError(null);
     try {
       await deleteVaultEntry(vaultPath, item.rel_path);
       setOrphans((prev) => prev.filter((o) => o.rel_path !== item.rel_path));
       onChanged();
+    } catch (err) {
+      setError(String(err));
     } finally {
       setBusyPath(null);
     }
@@ -70,33 +72,38 @@ export function OrphanAttachmentsModal({
 
   const handleDeleteAll = async () => {
     setBusyPath("__all__");
+    setError(null);
+    const deleted = new Set<string>();
+    const failures: string[] = [];
     try {
       for (const item of orphans) {
-        await deleteVaultEntry(vaultPath, item.rel_path);
+        try {
+          await deleteVaultEntry(vaultPath, item.rel_path);
+          deleted.add(item.rel_path);
+        } catch (err) {
+          failures.push(`${item.file_name}: ${String(err)}`);
+        }
       }
-      setOrphans([]);
+      if (deleted.size > 0) {
+        setOrphans((prev) => prev.filter((o) => !deleted.has(o.rel_path)));
+        onChanged();
+      }
+      if (failures.length > 0) {
+        setError(failures.join("; "));
+      }
       setConfirmAll(false);
-      onChanged();
     } finally {
       setBusyPath(null);
     }
   };
 
   return (
-    <div className="modal-backdrop" onMouseDown={onClose}>
-      <div
-        className="modal-card dataview-modal orphans-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-label={t("orphans.modalTitle")}
-        onMouseDown={(e) => e.stopPropagation()}
-        onKeyDown={(e) => {
-          if (e.key === "Escape") {
-            e.preventDefault();
-            onClose();
-          }
-        }}
-      >
+    <ModalShell
+      open={open}
+      onClose={onClose}
+      ariaLabel={t("orphans.modalTitle")}
+      cardClassName="modal-card dataview-modal orphans-modal"
+    >
         <div className="dataview-modal-header">
           <div className="dataview-modal-title">
             <ImageOff size={16} />
@@ -154,6 +161,11 @@ export function OrphanAttachmentsModal({
         </div>
 
         <div className="tasks-list-scroll">
+          {error && (
+            <div className="sync-banner err" style={{ margin: "8px 12px" }}>
+              <span>{error}</span>
+            </div>
+          )}
           {loading ? (
             <div className="dataview-empty">{t("wikilink.loading")}</div>
           ) : orphans.length === 0 ? (
@@ -161,12 +173,18 @@ export function OrphanAttachmentsModal({
           ) : (
             orphans.map((item) => (
               <div key={item.rel_path} className="orphan-row">
-                <img
-                  className="orphan-thumb"
-                  src={buildVaultAssetUrl(item.rel_path)}
-                  alt={item.file_name}
-                  loading="lazy"
-                />
+                {isImageTarget(item.rel_path) ? (
+                  <img
+                    className="orphan-thumb"
+                    src={buildVaultAssetUrl(item.rel_path)}
+                    alt={item.file_name}
+                    loading="lazy"
+                  />
+                ) : (
+                  <div className="orphan-thumb" aria-hidden="true">
+                    <ImageOff size={16} />
+                  </div>
+                )}
                 <div className="orphan-info">
                   <div className="orphan-name truncate">{item.file_name}</div>
                   <div className="orphan-meta truncate">
@@ -179,6 +197,7 @@ export function OrphanAttachmentsModal({
                   disabled={busyPath !== null}
                   onClick={() => void handleDeleteOne(item)}
                   title={t("orphans.moveToTrash")}
+                  aria-label={t("orphans.moveToTrash")}
                 >
                   <Trash2 size={14} />
                 </button>
@@ -186,7 +205,6 @@ export function OrphanAttachmentsModal({
             ))
           )}
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }

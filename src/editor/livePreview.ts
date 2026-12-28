@@ -28,8 +28,16 @@ import {
 import { tags as t } from "@lezer/highlight";
 import { CompletionContext, CompletionResult } from "@codemirror/autocomplete";
 import { CODE_LANGUAGES, formatCodeBlock } from "./codeUtils";
-import { getCachedMermaidSvg, renderMermaidSvg } from "./mermaidRenderer";
+import {
+  getCachedMermaidSvg,
+  getMermaidCacheVersion,
+  makeUniqueMermaidSvg,
+  renderMermaidSvg,
+  subscribeMermaidCache,
+} from "./mermaidRenderer";
 import { INLINE_MATH_RE, renderMathBlock, renderMathInline } from "./mathRenderer";
+import { escapeHtml, normalizeNoteKey, trimBareUrl as sharedTrimBareUrl, unescapeHtml } from "../markdown/html";
+import { detectFenceOpen as sharedDetectFenceOpen, isFenceClose as sharedIsFenceClose } from "../markdown/structure";
 import { isImageTarget, parseImageEmbedMeta, resolveImageSrc } from "../lib/vaultAssets";
 import {
   inferFrontmatterFieldKind,
@@ -74,6 +82,7 @@ export const setVaultAssetsEffect = StateEffect.define<{
   notePath: string;
 }>();
 export const setPointerSelectingEffect = StateEffect.define<boolean>();
+export const bumpMermaidVersionEffect = StateEffect.define<number>();
 
 export const transclusionLoaderFacet = Facet.define<
   TransclusionLoader | null,
@@ -116,7 +125,19 @@ const existingNotesVersionField = StateField.define<number>({
   create: () => 0,
   update(value, tr) {
     for (const e of tr.effects) {
-      if (e.is(setExistingNotesEffect)) return value + 1;
+      if (e.is(setExistingNotesEffect) || e.is(setVaultNotesEffect)) {
+        return value + 1;
+      }
+    }
+    return value;
+  },
+});
+
+const mermaidVersionField = StateField.define<number>({
+  create: () => getMermaidCacheVersion(),
+  update(value, tr) {
+    for (const e of tr.effects) {
+      if (e.is(bumpMermaidVersionEffect)) return e.value;
     }
     return value;
   },
@@ -161,21 +182,11 @@ export const monoHighlightStyle = HighlightStyle.define([
 export function detectFenceOpen(
   text: string
 ): { char: string; len: number; lang: string } | null {
-  const m = /^\s*(`{3,}|~{3,})(.*)$/.exec(text);
-  if (!m) return null;
-  const fence = m[1];
-  const info = m[2].trim();
-  if (fence[0] === "`" && info.includes("`")) return null;
-  return { char: fence[0], len: fence.length, lang: info.split(/\s+/)[0] || "" };
+  return sharedDetectFenceOpen(text);
 }
 
 export function isFenceClose(text: string, char: string, minLen: number): boolean {
-  const trimmed = text.trim();
-  if (trimmed.length < minLen) return false;
-  for (let i = 0; i < trimmed.length; i++) {
-    if (trimmed[i] !== char) return false;
-  }
-  return true;
+  return sharedIsFenceClose(text, char, minLen);
 }
 
 export function findFrontmatterEndLine(doc: Text): number | null {
@@ -500,7 +511,7 @@ export function applyFoldedHeadingLines(view: EditorView, lines: number[]): void
 }
 
 function normalizeKey(s: string): string {
-  return s.trim().replace(/\.md$/i, "").toLowerCase();
+  return normalizeNoteKey(s);
 }
 
 export function shouldRevealRange(
@@ -540,49 +551,8 @@ function stringArraysEqual(a: string[], b: string[]): boolean {
   return true;
 }
 
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
-function unescapeHtml(text: string): string {
-  return text
-    .replace(/&quot;/g, '"')
-    .replace(/&gt;/g, ">")
-    .replace(/&lt;/g, "<")
-    .replace(/&amp;/g, "&");
-}
-
 function trimBareUrl(raw: string): string {
-  let url = raw;
-  while (url.length > 0) {
-    const last = url[url.length - 1];
-    if (/[.,;:!?'"`]/.test(last)) {
-      url = url.slice(0, -1);
-      continue;
-    }
-    if (last === ")") {
-      const opens = (url.match(/\(/g) || []).length;
-      const closes = (url.match(/\)/g) || []).length;
-      if (closes > opens) {
-        url = url.slice(0, -1);
-        continue;
-      }
-    }
-    if (last === "]") {
-      const opens = (url.match(/\[/g) || []).length;
-      const closes = (url.match(/\]/g) || []).length;
-      if (closes > opens) {
-        url = url.slice(0, -1);
-        continue;
-      }
-    }
-    break;
-  }
-  return url;
+  return sharedTrimBareUrl(raw).url;
 }
 
 const vaultPropertyKeysCache = new WeakMap<NoteMeta[], string[]>();
@@ -1456,18 +1426,33 @@ class CodeFooterWidget extends WidgetType {
   }
 }
 
+const mermaidSvgRegistry = new WeakMap<HTMLElement, string>();
+
+export function getMermaidSvgForElement(el: HTMLElement | null): string | null {
+  if (!el) return null;
+  const host = el.closest<HTMLElement>("[data-mermaid-trigger]");
+  if (!host) return null;
+  return mermaidSvgRegistry.get(host) ?? null;
+}
+
 class MermaidWidget extends WidgetType {
   readonly theme: string;
-  constructor(readonly code: string) {
+  readonly cacheVer: number;
+  constructor(readonly code: string, cacheVer = getMermaidCacheVersion()) {
     super();
     this.theme =
       typeof document !== "undefined"
         ? document.documentElement.dataset.theme || "dark"
         : "dark";
+    this.cacheVer = cacheVer;
   }
 
   eq(other: MermaidWidget): boolean {
-    return other.code === this.code && other.theme === this.theme;
+    return (
+      other.code === this.code &&
+      other.theme === this.theme &&
+      other.cacheVer === this.cacheVer
+    );
   }
 
   get estimatedHeight(): number {
@@ -1514,6 +1499,8 @@ class MermaidWidget extends WidgetType {
     zoomBtn.className = "cm-md-code-copy";
     zoomBtn.textContent = tr("editor.enlarge");
     zoomBtn.title = tr("editor.openLightbox");
+    zoomBtn.setAttribute("data-mermaid-trigger", "true");
+    zoomBtn.setAttribute("data-mermaid-title", tr("editor.mermaidTitle"));
 
     const copyBtn = document.createElement("button");
     copyBtn.type = "button";
@@ -1526,8 +1513,10 @@ class MermaidWidget extends WidgetType {
       copyBtn.textContent = tr("editor.copied");
       copyBtn.classList.add("copied");
       setTimeout(() => {
-        copyBtn.textContent = tr("editor.copy");
-        copyBtn.classList.remove("copied");
+        if (copyBtn.isConnected) {
+          copyBtn.textContent = tr("editor.copy");
+          copyBtn.classList.remove("copied");
+        }
       }, 1200);
     };
 
@@ -1539,12 +1528,19 @@ class MermaidWidget extends WidgetType {
 
     const body = document.createElement("div");
     body.className = "cm-md-mermaid-body";
+    body.setAttribute("data-mermaid-trigger", "true");
+    body.setAttribute("data-mermaid-title", tr("editor.mermaidTitle"));
+
+    const mountSvg = (rawSvg: string) => {
+      const unique = makeUniqueMermaidSvg(rawSvg);
+      body.innerHTML = unique;
+      mermaidSvgRegistry.set(body, unique);
+      mermaidSvgRegistry.set(zoomBtn, unique);
+    };
 
     const cachedSvg = getCachedMermaidSvg(this.code);
     if (cachedSvg) {
-      body.innerHTML = cachedSvg;
-      wrap.setAttribute("data-mermaid-svg", cachedSvg);
-      wrap.setAttribute("data-mermaid-title", tr("editor.mermaidTitle"));
+      mountSvg(cachedSvg);
     } else {
       body.innerHTML = `<div class="cm-md-mermaid-loading">${escapeHtml(tr("editor.mermaidLoading"))}</div>`;
     }
@@ -1556,9 +1552,7 @@ class MermaidWidget extends WidgetType {
       void renderMermaidSvg(this.code).then((res) => {
         if (!wrap.isConnected) return;
         if ("svg" in res) {
-          body.innerHTML = res.svg;
-          wrap.setAttribute("data-mermaid-svg", res.svg);
-          wrap.setAttribute("data-mermaid-title", tr("editor.mermaidTitle"));
+          mountSvg(res.svg);
         } else {
           body.innerHTML = `<div class="cm-md-mermaid-error">Mermaid: ${escapeHtml(res.error)}</div>`;
         }
@@ -1571,7 +1565,7 @@ class MermaidWidget extends WidgetType {
 
   ignoreEvent(event: Event): boolean {
     const target = event.target as HTMLElement | null;
-    if (target?.closest("[data-mermaid-svg]")) {
+    if (target?.closest?.("[data-mermaid-trigger]")) {
       return false;
     }
     return true;
@@ -1662,17 +1656,19 @@ class TransclusionWidget extends WidgetType {
 
     const body = document.createElement("div");
     body.className = "cm-md-transclusion-body";
-    const cacheKey = `${this.notePath}::${this.rawTarget}`;
+    const cacheKey = `${this.notePath}::${this.notesVersion}::${this.rawTarget}`;
     const cachedEntry = transclusionHtmlCache.get(cacheKey);
     const hasFreshCache =
       cachedEntry !== undefined && Date.now() - cachedEntry.ts < TRANSCLUSION_CACHE_TTL_MS;
     if (hasFreshCache) {
       body.innerHTML = cachedEntry.html;
-    } else {
-      body.innerHTML = `<div class="cm-md-transclusion-status">${escapeHtml(
-        tr("transclusion.loading")
-      )}</div>`;
+      wrap.appendChild(header);
+      wrap.appendChild(body);
+      return wrap;
     }
+    body.innerHTML = `<div class="cm-md-transclusion-status">${escapeHtml(
+      tr("transclusion.loading")
+    )}</div>`;
 
     wrap.appendChild(header);
     wrap.appendChild(body);
@@ -1685,41 +1681,48 @@ class TransclusionWidget extends WidgetType {
       return wrap;
     }
 
-    void loader(this.rawTarget).then((res) => {
-      if (!wrap.isConnected) return;
-      let nextHtml: string;
-      if (!res.found) {
-        nextHtml = `<div class="cm-md-transclusion-status missing">${escapeHtml(
+    void loader(this.rawTarget)
+      .then((res) => {
+        if (!wrap.isConnected) return;
+        let nextHtml: string;
+        if (!res.found) {
+          nextHtml = `<div class="cm-md-transclusion-status missing">${escapeHtml(
+            tr("transclusion.notFound", { target: parsed.noteName })
+          )}</div>`;
+        } else if (parsed.section && !res.sectionFound) {
+          nextHtml = `<div class="cm-md-transclusion-status missing">${escapeHtml(
+            tr("transclusion.sectionNotFound", {
+              section: parsed.section,
+              note: res.noteName,
+            })
+          )}</div>`;
+        } else {
+          const html = renderTranscludedMarkdownToHtml(
+            res.markdown,
+            this.existingKeys,
+            this.assets,
+            res.path || this.notePath
+          );
+          nextHtml =
+            html ||
+            `<div class="cm-md-transclusion-status">${escapeHtml(tr("transclusion.empty"))}</div>`;
+        }
+        if (transclusionHtmlCache.size >= TRANSCLUSION_CACHE_MAX) {
+          const oldestKey = transclusionHtmlCache.keys().next().value;
+          if (oldestKey !== undefined) transclusionHtmlCache.delete(oldestKey);
+        }
+        transclusionHtmlCache.set(cacheKey, { html: nextHtml, ts: Date.now() });
+        if (body.innerHTML !== nextHtml) {
+          body.innerHTML = nextHtml;
+          view.requestMeasure();
+        }
+      })
+      .catch(() => {
+        if (!wrap.isConnected) return;
+        body.innerHTML = `<div class="cm-md-transclusion-status missing">${escapeHtml(
           tr("transclusion.notFound", { target: parsed.noteName })
         )}</div>`;
-      } else if (parsed.section && !res.sectionFound) {
-        nextHtml = `<div class="cm-md-transclusion-status missing">${escapeHtml(
-          tr("transclusion.sectionNotFound", {
-            section: parsed.section,
-            note: res.noteName,
-          })
-        )}</div>`;
-      } else {
-        const html = renderTranscludedMarkdownToHtml(
-          res.markdown,
-          this.existingKeys,
-          this.assets,
-          res.path || this.notePath
-        );
-        nextHtml =
-          html ||
-          `<div class="cm-md-transclusion-status">${escapeHtml(tr("transclusion.empty"))}</div>`;
-      }
-      if (transclusionHtmlCache.size >= TRANSCLUSION_CACHE_MAX) {
-        const oldestKey = transclusionHtmlCache.keys().next().value;
-        if (oldestKey !== undefined) transclusionHtmlCache.delete(oldestKey);
-      }
-      transclusionHtmlCache.set(cacheKey, { html: nextHtml, ts: Date.now() });
-      if (body.innerHTML !== nextHtml) {
-        body.innerHTML = nextHtml;
-        view.requestMeasure();
-      }
-    });
+      });
 
     return wrap;
   }
@@ -1963,6 +1966,15 @@ function findTableRangeAtPos(doc: Text, pos: number): { from: number; to: number
 
 let activeTablePopoverCleanup: (() => void) | null = null;
 let activeTableQuickBarCleanup: (() => void) | null = null;
+let activeTableColResizeCleanup: (() => void) | null = null;
+
+function stopActiveTableColResize(): void {
+  if (activeTableColResizeCleanup) {
+    const fn = activeTableColResizeCleanup;
+    activeTableColResizeCleanup = null;
+    fn();
+  }
+}
 
 const TABLE_COL_WIDTHS_STORAGE_KEY = "monomd.tableColWidths";
 const tableColWidthsCache = new Map<string, number[]>();
@@ -2852,16 +2864,21 @@ class TableWidget extends WidgetType {
           };
 
           const onUp = () => {
+            if (activeTableColResizeCleanup) activeTableColResizeCleanup = null;
             resizer.classList.remove("is-resizing");
             document.body.style.cursor = "";
             document.body.style.userSelect = "";
             window.removeEventListener("mousemove", onMove);
             window.removeEventListener("mouseup", onUp);
+            window.removeEventListener("blur", onUp);
             setStoredTableColWidths(this.table.headers, widths);
           };
 
+          stopActiveTableColResize();
+          activeTableColResizeCleanup = onUp;
           window.addEventListener("mousemove", onMove);
           window.addEventListener("mouseup", onUp);
+          window.addEventListener("blur", onUp);
         };
         resizer.ondblclick = (e) => {
           e.preventDefault();
@@ -3034,6 +3051,7 @@ class TableWidget extends WidgetType {
   }
 
   destroy(): void {
+    stopActiveTableColResize();
     closeActiveTableQuickBar();
     closeActiveTablePopover();
   }
@@ -3331,14 +3349,32 @@ function parseDocumentBlocksAndStructure(state: EditorState): {
   return { descriptors, structure: { fmEnd, fences } };
 }
 
+const REVEALABLE_BLOCK_KINDS = new Set([
+  "mermaid",
+  "math",
+  "query",
+  "image",
+  "transclusion",
+]);
+
 function computeBlockRevealMask(
-  _state: EditorState,
+  state: EditorState,
   descriptors: BlockDescriptor[]
 ): string {
   if (descriptors.length === 0) return "";
-  // In Live Preview mode, never reveal raw Markdown for rendered blocks
-  // (frontmatter, tables, code fences, images, transclusions, mermaid, math, query).
-  return "0".repeat(descriptors.length);
+  // Self-editable widgets (frontmatter, table, code fences, hr) stay rendered in Live Preview;
+  // non-editable rendered blocks (mermaid, math, query, image, transclusion) unfold to raw
+  // Markdown when the user places the caret inside them (e.g. via their Edit button).
+  let mask = "";
+  for (let i = 0; i < descriptors.length; i++) {
+    const d = descriptors[i];
+    if (REVEALABLE_BLOCK_KINDS.has(d.kind) && shouldRevealRange(state, d.from, d.to)) {
+      mask += "1";
+    } else {
+      mask += "0";
+    }
+  }
+  return mask;
 }
 
 function materializeBlockDecorations(
@@ -3349,6 +3385,7 @@ function materializeBlockDecorations(
   if (descriptors.length === 0) return Decoration.none;
   const existingKeys = state.field(existingNotesField);
   const notesVersion = state.field(existingNotesVersionField);
+  const mermaidVer = state.field(mermaidVersionField);
   const vaultNotes = state.field(vaultNotesField);
   const { assets, notePath } = state.field(vaultAssetsField);
   const ranges: Range<Decoration>[] = [];
@@ -3374,7 +3411,7 @@ function materializeBlockDecorations(
         ranges.push(
           Decoration.replace({
             block: true,
-            widget: new MermaidWidget(d.code),
+            widget: new MermaidWidget(d.code, mermaidVer),
           }).range(d.from, d.to)
         );
         break;
@@ -3489,15 +3526,27 @@ function tryFastMapBlockState(
   });
 
   if (changeCount !== 1 || startLnA < 1) return null;
-  if (startLnA === 1 || startLnB === 1) return null;
   if (value.structure.fmEnd !== null && startLnA <= value.structure.fmEnd) return null;
-  if (value.structure.fmEnd === null && prevDoc.line(1).text.trim() === "---") return null;
+  if (
+    value.structure.fmEnd === null &&
+    (startLnA === 1 || startLnB === 1) &&
+    (prevDoc.line(1).text.trim() === "---" || nextDoc.line(1).text.trim() === "---")
+  ) {
+    return null;
+  }
 
   if (endLnA - startLnA > 6 || endLnB - startLnB > 6) return null;
 
+  // Check fences: allow fast-path inside regular code blocks as long as the edit
+  // doesn't touch the opening/closing fence lines, doesn't introduce fence chars,
+  // and isn't inside a rendered mermaid/query block.
   for (let i = 0; i < value.structure.fences.length; i++) {
     const f = value.structure.fences[i];
-    if (f.startLine <= endLnA && f.endLine >= startLnA) return null;
+    if (f.startLine <= endLnA && f.endLine >= startLnA) {
+      if (startLnA <= f.startLine || endLnA >= f.endLine) return null;
+      const openLang = detectFenceOpen(prevDoc.line(f.startLine).text)?.lang.toLowerCase() || "";
+      if (openLang === "mermaid" || openLang === "query" || openLang === "dataview") return null;
+    }
   }
 
   for (let ln = startLnA; ln <= endLnA; ln++) {
@@ -3516,11 +3565,15 @@ function tryFastMapBlockState(
   const nextFences =
     lineDelta === 0
       ? value.structure.fences
-      : value.structure.fences.map((f) =>
-          f.startLine > endLnA
-            ? { startLine: f.startLine + lineDelta, endLine: f.endLine + lineDelta }
-            : f
-        );
+      : value.structure.fences.map((f) => {
+          if (f.startLine > endLnA) {
+            return { startLine: f.startLine + lineDelta, endLine: f.endLine + lineDelta };
+          }
+          if (f.startLine < startLnA && f.endLine > endLnA) {
+            return { startLine: f.startLine, endLine: f.endLine + lineDelta };
+          }
+          return f;
+        });
   const nextStructure =
     lineDelta === 0
       ? value.structure
@@ -3576,6 +3629,10 @@ const blockLivePreviewField = StateField.define<BlockPreviewState>({
             (d) => d.kind === "query" || d.kind === "frontmatter"
           )
         ) {
+          needsRebuild = true;
+        }
+      } else if (e.is(bumpMermaidVersionEffect)) {
+        if (value.descriptors.some((d) => d.kind === "mermaid")) {
           needsRebuild = true;
         }
       } else if (e.is(setPointerSelectingEffect)) {
@@ -3848,17 +3905,19 @@ const inlineLivePreviewPlugin = ViewPlugin.fromClass(
           }
         }
 
-        const calloutMatch =
-          /^(\s*>\s*)(\[!(NOTE|TIP|WARNING|IMPORTANT|INFO|CAUTION)\])(\s*)(.*)$/i.exec(text);
-        const quoteMatch = /^(\s*>\s?)/.exec(text);
-        const nextLineIsQuote =
-          lineNo < doc.lines && /^\s*>/.test(doc.line(lineNo + 1).text);
-        const nextLineIsNewCallout =
-          lineNo < doc.lines &&
-          /^\s*>\s*\[!(NOTE|TIP|WARNING|IMPORTANT|INFO|CAUTION)\]/i.test(
-            doc.line(lineNo + 1).text
-          );
-        const continuesCalloutNext = nextLineIsQuote && !nextLineIsNewCallout;
+        const quoteMatch = text.includes(">") ? /^(\s*>\s?)/.exec(text) : null;
+        const calloutMatch = quoteMatch
+          ? /^(\s*>\s*)(\[!(NOTE|TIP|WARNING|IMPORTANT|INFO|CAUTION)\])(\s*)(.*)$/i.exec(text)
+          : null;
+        let continuesCalloutNext = false;
+        if (calloutMatch || (quoteMatch && activeCalloutKind)) {
+          const nextText = lineNo < doc.lines ? doc.line(lineNo + 1).text : "";
+          const nextLineIsQuote = /^\s*>/.test(nextText);
+          const nextLineIsNewCallout =
+            nextLineIsQuote &&
+            /^\s*>\s*\[!(NOTE|TIP|WARNING|IMPORTANT|INFO|CAUTION)\]/i.test(nextText);
+          continuesCalloutNext = nextLineIsQuote && !nextLineIsNewCallout;
+        }
 
         if (calloutMatch) {
           const kind = calloutMatch[3].toLowerCase();
@@ -4164,15 +4223,24 @@ const inlineLivePreviewPlugin = ViewPlugin.fromClass(
         }
 
         const inlineMathRanges: [number, number][] = [];
+        const rangeOverlaps = (ranges: [number, number][], s: number, e: number) =>
+          ranges.length > 0 && ranges.some(([rs, re]) => s < re && e > rs);
         if (text.includes("$")) {
           const mathRe = new RegExp(INLINE_MATH_RE.source, "g");
           while ((m = mathRe.exec(text)) !== null) {
             const start = line.from + m.index;
             const end = start + m[0].length;
-            if (inInlineCode(start) || inLink(start)) continue;
+            if (
+              rangeOverlaps(inlineCodeRanges, start, end) ||
+              rangeOverlaps(linkRanges, start, end) ||
+              rangeOverlaps(replacedRanges, start, end)
+            ) {
+              continue;
+            }
             inlineMathRanges.push([start, end]);
             const touched = shouldRevealRange(state, start, end);
             if (isLive && !touched) {
+              replacedRanges.push([start, end]);
               decos.push(
                 Decoration.replace({
                   widget: new MathInlineWidget(m[1]),
@@ -4183,9 +4251,8 @@ const inlineLivePreviewPlugin = ViewPlugin.fromClass(
             }
           }
         }
-        const inInlineMath = (pos: number) =>
-          inlineMathRanges.length > 0 &&
-          inlineMathRanges.some(([s, e]) => pos >= s && pos < e);
+        const inInlineMath = (s: number, e = s + 1) =>
+          rangeOverlaps(inlineMathRanges, s, e);
 
         if (text.includes("==")) {
           const hlRe = /==([^=\n]+)==/g;
@@ -4331,6 +4398,29 @@ const headingFoldService = foldService.of((state, lineStart) => {
   return computeHeadingFoldRange(state.doc, line.number);
 });
 
+const mermaidCacheSyncPlugin = ViewPlugin.fromClass(
+  class {
+    unsubscribe: () => void;
+    constructor(view: EditorView) {
+      this.unsubscribe = subscribeMermaidCache(() => {
+        const ver = getMermaidCacheVersion();
+        view.dispatch({ effects: bumpMermaidVersionEffect.of(ver) });
+      });
+    }
+    destroy() {
+      this.unsubscribe();
+    }
+  }
+);
+
+export function hasQueryOrFrontmatterBlock(state: EditorState): boolean {
+  const blockState = state.field(blockLivePreviewField, false);
+  if (!blockState) return false;
+  return blockState.descriptors.some(
+    (d) => d.kind === "query" || d.kind === "frontmatter"
+  );
+}
+
 export function createLivePreviewExtensions(
   initialMode: EditorMode,
   initialNotes: Set<string>,
@@ -4344,6 +4434,7 @@ export function createLivePreviewExtensions(
     existingNotesField.init(() => initialNotes),
     vaultNotesField.init(() => initialNoteMetas),
     existingNotesVersionField,
+    mermaidVersionField,
     pointerSelectingField,
     vaultAssetsField.init(() => ({ assets: initialAssets, notePath: initialNotePath })),
     transclusionLoaderFacet.of(transclusionLoader),
@@ -4366,6 +4457,7 @@ export function createLivePreviewExtensions(
     }),
     blockLivePreviewField,
     inlineLivePreviewPlugin,
+    mermaidCacheSyncPlugin,
   ];
 }
 
@@ -4686,10 +4778,11 @@ export function createVaultAutocomplete(
             label: rawLabel,
             detail: tr("editor.createNote"),
             apply: (view: EditorView, _c: unknown, from: number, to: number) => {
-              const insert = `[[${rawLabel}]]`;
+              const after = view.state.doc.sliceString(to, to + 2);
+              const insert = after === "]]" ? `[[${rawLabel}` : `[[${rawLabel}]]`;
               view.dispatch({
                 changes: { from, to, insert },
-                selection: { anchor: from + insert.length },
+                selection: { anchor: from + insert.length + (after === "]]" ? 2 : 0) },
               });
             },
           });
@@ -4699,8 +4792,17 @@ export function createVaultAutocomplete(
       return { from: wikiMatch.from, options, filter: false };
     }
 
+    const curLineNo = context.state.doc.lineAt(context.pos).number;
+    if (isLineInCachedCodeBlock(context.state, curLineNo)) {
+      return null;
+    }
+
     const tagMatch = context.matchBefore(/(?:^|\s)#[A-Za-zÀ-ÿ0-9_\-/]*/);
     if (tagMatch) {
+      const lineTextBefore = context.state.doc.line(curLineNo).text.slice(0, tagMatch.from - context.state.doc.line(curLineNo).from);
+      if (lineTextBefore.trim() === "" && /^#{1,6}$/.test(tagMatch.text.trim())) {
+        return null;
+      }
       const hashOffset = tagMatch.text.indexOf("#");
       const from = tagMatch.from + hashOffset;
       const query = tagMatch.text.slice(hashOffset + 1).toLowerCase();

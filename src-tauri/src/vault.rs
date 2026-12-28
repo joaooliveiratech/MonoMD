@@ -201,15 +201,26 @@ pub fn normalize_rel_path(rel_path: &str) -> String {
 
 pub fn safe_resolve(vault_root: &Path, rel_path: &str) -> Result<PathBuf, String> {
     let clean = normalize_rel_path(rel_path);
+    if clean.is_empty() {
+        return Err("Path cannot be empty or point to vault root".to_string());
+    }
     let rel = Path::new(&clean);
+    let mut normal_components = 0usize;
     for comp in rel.components() {
-        if matches!(
-            comp,
-            Component::ParentDir | Component::RootDir | Component::Prefix(_)
-        ) {
-            return Err("Invalid path outside vault".to_string());
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("Invalid path outside vault".to_string());
+            }
+            Component::Normal(_) => {
+                normal_components += 1;
+            }
+            Component::CurDir => {}
         }
     }
+    if normal_components == 0 {
+        return Err("Path cannot point to vault root".to_string());
+    }
+
     let candidate = vault_root.join(rel);
     if vault_root.exists() {
         let canon_root = fs::canonicalize(vault_root)
@@ -221,7 +232,7 @@ pub fn safe_resolve(vault_root: &Path, rel_path: &str) -> Result<PathBuf, String
                 if meta.file_type().is_symlink() {
                     let canon_target = fs::canonicalize(&prefix)
                         .map_err(|_| "Invalid symlink outside vault".to_string())?;
-                    if !canon_target.starts_with(&canon_root) {
+                    if !canon_target.starts_with(&canon_root) || canon_target == canon_root {
                         return Err("Invalid path outside vault".to_string());
                     }
                 }
@@ -234,6 +245,9 @@ pub fn safe_resolve(vault_root: &Path, rel_path: &str) -> Result<PathBuf, String
                     .map_err(|_| "Invalid path outside vault".to_string())?;
                 if !canon_cur.starts_with(&canon_root) {
                     return Err("Invalid path outside vault".to_string());
+                }
+                if cur == candidate.as_path() && canon_cur == canon_root {
+                    return Err("Path cannot point to vault root".to_string());
                 }
                 break;
             }
@@ -281,10 +295,8 @@ fn build_tree_recursive(
             .to_string_lossy()
             .replace('\\', "/");
 
-        let is_symlink = entry
-            .file_type()
-            .map(|ft| ft.is_symlink())
-            .unwrap_or(false);
+        let ft = entry.file_type().ok();
+        let is_symlink = ft.map(|t| t.is_symlink()).unwrap_or(false);
         let mut canon_symlink: Option<PathBuf> = None;
         if is_symlink {
             let Ok(canon_target) = fs::canonicalize(&path) else {
@@ -296,10 +308,10 @@ fn build_tree_recursive(
             canon_symlink = Some(canon_target);
         }
 
-        let is_dir = match entry.file_type() {
-            Ok(ft) if ft.is_symlink() => path.is_dir(),
-            Ok(ft) => ft.is_dir(),
-            Err(_) => path.is_dir(),
+        let is_dir = match ft {
+            Some(t) if t.is_symlink() => path.is_dir(),
+            Some(t) => t.is_dir(),
+            None => path.is_dir(),
         };
 
         if is_dir {
@@ -359,7 +371,7 @@ pub fn read_note(vault_root: &Path, rel_path: &str) -> Result<String, String> {
 }
 
 pub fn write_atomic(target: &Path, content: &str) -> Result<(), String> {
-    if let Some(parent) = target.parent() {
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -426,7 +438,7 @@ pub fn create_note(
         let title = full
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or("Nova Nota");
+            .unwrap_or("Untitled");
         let default_body = if is_canvas {
             "{\n  \"nodes\": [],\n  \"edges\": []\n}\n".to_string()
         } else {
@@ -492,22 +504,19 @@ pub fn delete_entry(vault_root: &Path, rel_path: &str) -> Result<(), String> {
         return Ok(());
     }
 
-    if trash::delete(&full).is_ok() && !full.exists() {
-        return Ok(());
+    trash::delete(&full)
+        .map_err(|e| format!("Failed to move item to Trash (permanent deletion aborted): {}", e))?;
+    if full.exists() {
+        return Err("Item could not be moved to Trash".to_string());
     }
-
-    if full.is_dir() {
-        fs::remove_dir_all(&full).map_err(|e| e.to_string())
-    } else {
-        fs::remove_file(&full).map_err(|e| e.to_string())
-    }
+    Ok(())
 }
 
 fn sanitize_attachment_filename(raw: &str) -> String {
     let base = Path::new(raw)
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("imagem.png");
+        .unwrap_or("image.png");
     let cleaned: String = base
         .chars()
         .map(|c| match c {
@@ -517,22 +526,34 @@ fn sanitize_attachment_filename(raw: &str) -> String {
         .collect();
     let trimmed = cleaned.trim().trim_matches('.');
     if trimmed.is_empty() {
-        "imagem.png".to_string()
+        "image.png".to_string()
     } else {
         trimmed.to_string()
     }
 }
 
-fn unique_attachment_path(dir: &Path, filename: &str) -> PathBuf {
+fn create_unique_attachment_file(
+    dir: &Path,
+    filename: &str,
+) -> Result<(PathBuf, fs::File), String> {
+    let try_open = |p: &Path| {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(p)
+    };
     let candidate = dir.join(filename);
-    if !candidate.exists() {
-        return candidate;
+    match try_open(&candidate) {
+        Ok(file) => return Ok((candidate, file)),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("Failed to create attachment: {}", e)),
     }
+
     let path = Path::new(filename);
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or("imagem");
+        .unwrap_or("image");
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
     for idx in 2..10000 {
         let next_name = if ext.is_empty() {
@@ -541,12 +562,14 @@ fn unique_attachment_path(dir: &Path, filename: &str) -> PathBuf {
             format!("{}_{}.{}", stem, idx, ext)
         };
         let next_path = dir.join(next_name);
-        if !next_path.exists() {
-            return next_path;
+        match try_open(&next_path) {
+            Ok(file) => return Ok((next_path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Failed to create attachment: {}", e)),
         }
     }
-    let now_nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let now_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let fallback_name = if ext.is_empty() {
@@ -554,7 +577,10 @@ fn unique_attachment_path(dir: &Path, filename: &str) -> PathBuf {
     } else {
         format!("{}_{}_{}.{}", stem, std::process::id(), now_nanos, ext)
     };
-    dir.join(fallback_name)
+    let fallback_path = dir.join(fallback_name);
+    let file = try_open(&fallback_path)
+        .map_err(|e| format!("Failed to create attachment: {}", e))?;
+    Ok((fallback_path, file))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -563,25 +589,39 @@ pub struct SavedAttachment {
     pub file_name: String,
 }
 
-pub fn save_attachment_bytes(
-    vault_root: &Path,
-    attachments_folder: &str,
-    filename: &str,
-    bytes: &[u8],
-) -> Result<SavedAttachment, String> {
-    let clean_folder = attachments_folder.trim().trim_matches('/');
-    let target_dir = if clean_folder.is_empty() {
+fn resolve_attachments_dir(vault_root: &Path, attachments_folder: &str) -> Result<PathBuf, String> {
+    let clean_folder = normalize_rel_path(attachments_folder);
+    let clean_trimmed = clean_folder.trim_matches('/');
+    let target_dir = if clean_trimmed.is_empty() {
         vault_root.to_path_buf()
     } else {
-        safe_resolve(vault_root, clean_folder)?
+        safe_resolve(vault_root, clean_trimmed)?
     };
     fs::create_dir_all(&target_dir)
         .map_err(|e| format!("Failed to create attachments folder: {}", e))?;
+    Ok(target_dir)
+}
 
+fn validate_image_filename(filename: &str) -> Result<String, String> {
     let safe_name = sanitize_attachment_filename(filename);
-    let final_path = unique_attachment_path(&target_dir, &safe_name);
-    fs::write(&final_path, bytes).map_err(|e| format!("Failed to write attachment: {}", e))?;
+    let ext = Path::new(&safe_name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if !crate::util::is_image_extension(ext) {
+        return Err(format!(
+            "Unsupported attachment file type: .{}",
+            if ext.is_empty() { "unknown" } else { ext }
+        ));
+    }
+    Ok(safe_name)
+}
 
+fn saved_attachment_from_path(
+    vault_root: &Path,
+    final_path: &Path,
+    fallback_name: &str,
+) -> Result<SavedAttachment, String> {
     let rel_path = final_path
         .strip_prefix(vault_root)
         .map_err(|e| e.to_string())?
@@ -590,18 +630,30 @@ pub fn save_attachment_bytes(
     let file_name = final_path
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or(&safe_name)
+        .unwrap_or(fallback_name)
         .to_string();
-
     Ok(SavedAttachment {
         rel_path,
         file_name,
     })
 }
 
-const ALLOWED_IMAGE_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif",
-];
+pub fn save_attachment_bytes(
+    vault_root: &Path,
+    attachments_folder: &str,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<SavedAttachment, String> {
+    use std::io::Write;
+    let safe_name = validate_image_filename(filename)?;
+    let target_dir = resolve_attachments_dir(vault_root, attachments_folder)?;
+    let (final_path, mut file) = create_unique_attachment_file(&target_dir, &safe_name)?;
+    if let Err(e) = file.write_all(bytes) {
+        let _ = fs::remove_file(&final_path);
+        return Err(format!("Failed to write attachment: {}", e));
+    }
+    saved_attachment_from_path(vault_root, &final_path, &safe_name)
+}
 
 pub fn copy_attachment_from_path(
     vault_root: &Path,
@@ -612,48 +664,20 @@ pub fn copy_attachment_from_path(
     if !src.exists() || !src.is_file() {
         return Err(format!("Source file does not exist: {}", source_path));
     }
-    let ext = src
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    if !ALLOWED_IMAGE_EXTENSIONS.contains(&ext.as_str()) {
-        return Err(format!(
-            "Unsupported attachment file type: .{}",
-            if ext.is_empty() { "unknown" } else { &ext }
-        ));
-    }
     let filename = src
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("imagem.png");
-    let clean_folder = attachments_folder.trim().trim_matches('/');
-    let target_dir = if clean_folder.is_empty() {
-        vault_root.to_path_buf()
-    } else {
-        safe_resolve(vault_root, clean_folder)?
-    };
-    fs::create_dir_all(&target_dir)
-        .map_err(|e| format!("Failed to create attachments folder: {}", e))?;
-    let safe_name = sanitize_attachment_filename(filename);
-    let final_path = unique_attachment_path(&target_dir, &safe_name);
-    fs::copy(&src, &final_path).map_err(|e| format!("Failed to copy attachment: {}", e))?;
-
-    let rel_path = final_path
-        .strip_prefix(vault_root)
-        .map_err(|e| e.to_string())?
-        .to_string_lossy()
-        .replace('\\', "/");
-    let file_name = final_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(&safe_name)
-        .to_string();
-
-    Ok(SavedAttachment {
-        rel_path,
-        file_name,
-    })
+        .unwrap_or("image.png");
+    let safe_name = validate_image_filename(filename)?;
+    let target_dir = resolve_attachments_dir(vault_root, attachments_folder)?;
+    let (final_path, mut dst_file) = create_unique_attachment_file(&target_dir, &safe_name)?;
+    let mut src_file =
+        fs::File::open(&src).map_err(|e| format!("Failed to open source attachment: {}", e))?;
+    if let Err(e) = std::io::copy(&mut src_file, &mut dst_file) {
+        let _ = fs::remove_file(&final_path);
+        return Err(format!("Failed to copy attachment: {}", e));
+    }
+    saved_attachment_from_path(vault_root, &final_path, &safe_name)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -663,7 +687,7 @@ pub struct WritingDayActivity {
     pub words: usize,
 }
 
-fn unix_secs_to_ymd(secs: i64) -> String {
+pub fn unix_secs_to_ymd(secs: i64) -> String {
     // Civil date from days since Unix epoch (Howard Hinnant's algorithm)
     let days = secs.div_euclid(86_400);
     let z = days + 719_468;
@@ -679,7 +703,7 @@ fn unix_secs_to_ymd(secs: i64) -> String {
     format!("{:04}-{:02}-{:02}", year, m, d)
 }
 
-fn extract_ymd_from_name(name: &str) -> Option<String> {
+pub fn extract_ymd_from_name(name: &str) -> Option<String> {
     let bytes = name.as_bytes();
     if bytes.len() < 10 {
         return None;
@@ -692,36 +716,39 @@ fn extract_ymd_from_name(name: &str) -> Option<String> {
             && s[5..7].iter().all(|b| b.is_ascii_digit())
             && s[8..10].iter().all(|b| b.is_ascii_digit())
         {
-            return std::str::from_utf8(s).ok().map(|v| v.to_string());
+            if let Ok(cand) = std::str::from_utf8(s) {
+                let year: u32 = cand[0..4].parse().ok()?;
+                let month: u32 = cand[5..7].parse().ok()?;
+                let day: u32 = cand[8..10].parse().ok()?;
+                if (1970..=2100).contains(&year)
+                    && (1..=12).contains(&month)
+                    && (1..=31).contains(&day)
+                {
+                    return Some(cand.to_string());
+                }
+            }
         }
     }
     None
 }
 
+#[cfg(test)]
 pub fn get_writing_activity(
     vault_root: &Path,
     days: u32,
 ) -> Result<Vec<WritingDayActivity>, String> {
     use std::collections::BTreeMap;
-    let clamped_days = days.clamp(7, 365) as i64;
+    let clamped_days = days.clamp(2, 365) as i64;
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
+    let today_ymd = unix_secs_to_ymd(now_secs);
     let cutoff_ymd = unix_secs_to_ymd(now_secs - clamped_days * 86_400);
 
     let mut by_date: BTreeMap<String, (usize, usize)> = BTreeMap::new();
 
-    for entry in walkdir::WalkDir::new(vault_root)
-        .into_iter()
-        .filter_entry(|e| {
-            if e.depth() == 0 {
-                return true;
-            }
-            !e.file_name().to_string_lossy().starts_with('.')
-        })
-        .filter_map(|e| e.ok())
-    {
+    for entry in crate::util::walk_visible_entries(vault_root) {
         if !entry.file_type().is_file() {
             continue;
         }
@@ -741,7 +768,7 @@ pub fn get_writing_activity(
         let Some(ymd) = date_str else {
             continue;
         };
-        if ymd < cutoff_ymd {
+        if ymd < cutoff_ymd || ymd > today_ymd {
             continue;
         }
         let words = fs::read_to_string(path)
@@ -796,8 +823,10 @@ pub fn append_quick_capture(
         if let Some(parent) = full.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let header = header_if_new.unwrap_or_else(|| "# Inbox\n\n");
-        if header.ends_with('\n') {
+        let header = header_if_new.unwrap_or("# Inbox\n\n");
+        if header.is_empty() {
+            format!("{}\n", trimmed_entry)
+        } else if header.ends_with('\n') {
             format!("{}{}\n", header, trimmed_entry)
         } else {
             format!("{}\n\n{}\n", header, trimmed_entry)
@@ -850,7 +879,32 @@ mod tests {
     fn rejects_path_traversal() {
         let root = PathBuf::from("/tmp/fake_vault");
         assert!(safe_resolve(&root, "../secret.md").is_err());
+        assert!(safe_resolve(&root, "").is_err());
+        assert!(safe_resolve(&root, ".").is_err());
+        assert!(safe_resolve(&root, "/").is_err());
         assert!(safe_resolve(&root, "Conceitos/nota.md").is_ok());
+    }
+
+    #[test]
+    fn delete_entry_refuses_vault_root() {
+        let dir = std::env::temp_dir().join("monomd_test_delete_root_guard");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(delete_entry(&dir, "").is_err());
+        assert!(delete_entry(&dir, ".").is_err());
+        assert!(delete_entry(&dir, "/").is_err());
+        assert!(dir.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_non_image_attachment_bytes() {
+        let dir = std::env::temp_dir().join("monomd_test_att_bytes_ext");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(save_attachment_bytes(&dir, "assets", "evil.html", b"<script>").is_err());
+        assert!(save_attachment_bytes(&dir, "assets", "ok.png", b"png").is_ok());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

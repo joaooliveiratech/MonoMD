@@ -1923,7 +1923,6 @@ version = "0.5.0"
 dependencies = [
  "dirs 6.0.0",
  "notify",
- "once_cell",
  "regex",
  "serde",
  "serde_json",
