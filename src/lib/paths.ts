@@ -1,4 +1,4 @@
-import type { NoteMeta } from "../types";
+import type { FileNode, NoteMeta } from "../types";
 import { normalizeNoteKey } from "../markdown/html";
 
 export function normalizeRelPath(relPath: string): string {
@@ -60,4 +60,10 @@ export function resolveNoteFromLookup(
   const key = normalizeNoteKey(rawTarget);
   if (!key) return null;
   return lookup.get(key) ?? null;
+}
+
+export function collectFilePaths(nodes: FileNode[]): string[] {
+  return nodes.flatMap((node) =>
+    node.is_dir ? collectFilePaths(node.children) : [node.path]
+  );
 }

@@ -1,4 +1,4 @@
-import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowDownAZ,
@@ -22,6 +22,7 @@ import {
   FolderInput,
   FolderOpen,
   FolderPlus,
+  FolderSearch,
   GripVertical,
   Hash,
   Heading,
@@ -43,6 +44,7 @@ import {
 const GraphView = lazy(() =>
   import("./GraphView").then((m) => ({ default: m.GraphView }))
 );
+import { SavedSearchResults } from "./SavedSearchResults";
 import { t, useLanguage } from "../i18n";
 import { useDismissiblePopover } from "../hooks/useDismissiblePopover";
 
@@ -76,6 +78,8 @@ import type {
   HeadingItem,
   RelatedNote,
   UnlinkedMention,
+  SearchMatch,
+  SearchOptions,
 } from "../types";
 
 const ALL_MODULES: PanelModuleId[] = [
@@ -144,6 +148,8 @@ export interface DockPanelProps {
   onBookmarkActiveHeading?: () => void;
   onBookmarkSearch?: (query: string) => void;
   onRunSavedSearch?: (query: string) => void;
+  onSearchVault: (options: SearchOptions) => Promise<SearchMatch[]>;
+  indexRevision: number;
   onInsertSnippet?: (text: string) => void;
   onCreateCanvas?: (folder?: string) => void;
   onOpenInSplit: (relPath: string) => void;
@@ -206,6 +212,8 @@ export const DockPanel = memo(function DockPanel({
   onBookmarkActiveHeading,
   onBookmarkSearch,
   onRunSavedSearch,
+  onSearchVault,
+  indexRevision,
   onInsertSnippet,
   onCreateCanvas,
   onOpenInSplit,
@@ -233,6 +241,7 @@ export const DockPanel = memo(function DockPanel({
   const [bookmarksOpen, setBookmarksOpen] = useState(true);
   const [bmFilter, setBmFilter] = useState("");
   const [bmCursorIdx, setBmCursorIdx] = useState(0);
+  const [openSmartFolders, setOpenSmartFolders] = useState<Set<string>>(() => new Set());
   const [newBmGroupName, setNewBmGroupName] = useState("");
   const [showNewBmGroup, setShowNewBmGroup] = useState(false);
   const [newSavedSearch, setNewSavedSearch] = useState("");
@@ -1267,6 +1276,13 @@ export const DockPanel = memo(function DockPanel({
           (item.query && item.query.toLowerCase().includes(q))
       );
 
+      const toggleSmartFolder = (id: string) =>
+        setOpenSmartFolders((prev) => {
+          const next = new Set(prev);
+          if (!next.delete(id)) next.add(id);
+          return next;
+        });
+
       const activateBookmarkItem = (item: BookmarkItem) => {
         if (item.kind === "note" && item.path) {
           onSelectNote(item.path);
@@ -1275,7 +1291,7 @@ export const DockPanel = memo(function DockPanel({
           onSelectNote(item.path, item.line);
           onFocusEditor();
         } else if (item.kind === "search" && item.query) {
-          onRunSavedSearch?.(item.query);
+          toggleSmartFolder(item.id);
         } else if (item.kind === "snippet" && item.snippet) {
           if (onInsertSnippet) onInsertSnippet(item.snippet);
           else onCopyText(item.snippet);
@@ -1472,8 +1488,8 @@ export const DockPanel = memo(function DockPanel({
                           );
                           const isCursor = flatIdx === effectiveBmCursor;
                           return (
+                            <Fragment key={item.id}>
                             <div
-                              key={item.id}
                               className={`bm-item-row ${isCursor ? "kb-cursor" : ""}`}
                               onClick={() => {
                                 setBmCursorIdx(flatIdx);
@@ -1490,7 +1506,12 @@ export const DockPanel = memo(function DockPanel({
                               <span className="bm-item-icon">
                                 {item.kind === "note" && <FileText size={12} />}
                                 {item.kind === "heading" && <Heading size={12} />}
-                                {item.kind === "search" && <Search size={12} />}
+                                {item.kind === "search" &&
+                                  (openSmartFolders.has(item.id) ? (
+                                    <FolderOpen size={12} />
+                                  ) : (
+                                    <FolderSearch size={12} />
+                                  ))}
                                 {item.kind === "snippet" && <Quote size={12} />}
                               </span>
                               <div className="bm-item-text">
@@ -1513,6 +1534,20 @@ export const DockPanel = memo(function DockPanel({
                                   <Copy size={11} />
                                 </button>
                               )}
+                              {item.kind === "search" && item.query && (
+                                <button
+                                  type="button"
+                                  className="bm-remove-btn"
+                                  title={t("smartFolder.openSearch")}
+                                  aria-label={t("smartFolder.openSearch")}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onRunSavedSearch?.(item.query!);
+                                  }}
+                                >
+                                  <Search size={11} />
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 className="bm-remove-btn"
@@ -1525,6 +1560,18 @@ export const DockPanel = memo(function DockPanel({
                                 <X size={11} />
                               </button>
                             </div>
+                            {item.kind === "search" &&
+                              item.query &&
+                              openSmartFolders.has(item.id) && (
+                                <SavedSearchResults
+                                  query={item.query}
+                                  indexRevision={indexRevision}
+                                  activePath={activePath}
+                                  onSearch={onSearchVault}
+                                  onSelectNote={onSelectNote}
+                                />
+                              )}
+                            </Fragment>
                           );
                         })
                       )}
@@ -1744,6 +1791,61 @@ export const DockPanel = memo(function DockPanel({
       }}
     >
       <div className="dock-toolbar">
+        {config.mode === "tabs" && config.modules.length > 0 ? (
+          <div className="panel-tabs" role="tablist" aria-label={side === "left" ? t("dock.left") : t("dock.right")}>
+            {config.modules.map((mod) => (
+              <div
+                key={mod}
+                role="tab"
+                aria-label={`${MODULE_META[mod].label}${moduleCount(mod)}`}
+                aria-selected={activeTab === mod}
+                tabIndex={activeTab === mod ? 0 : -1}
+                data-drop-mod={mod}
+                onMouseDown={(e) => startModulePointerDrag(e, mod)}
+                className={`panel-tab ${activeTab === mod ? "active" : ""}`}
+                onClick={() => {
+                  if (suppressNextClickRef.current) return;
+                  onUpdateDock((prev) => ({ ...prev, activeTab: mod }));
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onUpdateDock((prev) => ({ ...prev, activeTab: mod }));
+                  }
+                }}
+                title={t("dock.tabTitle", { label: MODULE_META[mod].label })}
+              >
+                {moduleIcon(mod)}
+                {activeTab === mod && (
+                  <>
+                <span className="truncate">
+                  {MODULE_META[mod].label}
+                  {moduleCount(mod)}
+                </span>
+                <span className="tab-mod-actions" onClick={(e) => e.stopPropagation()}>
+                  <button
+                    className="micro-btn"
+                    title={t("dock.moveOtherSide")}
+                    onClick={() =>
+                      onMoveModuleToSide(mod, side, side === "left" ? "right" : "left")
+                    }
+                  >
+                    <ArrowLeftRight size={10} />
+                  </button>
+                  <button
+                    className="micro-btn"
+                    title={t("dock.closePanel")}
+                    onClick={() => closeModule(mod)}
+                  >
+                    <X size={10} />
+                  </button>
+                </span>
+                  </>
+                )}
+              </div>
+            ))}
+          </div>
+        ) : (
         <span
           className="dock-title"
           title={side === "left" ? t("dock.left") : t("dock.right")}
@@ -1757,8 +1859,9 @@ export const DockPanel = memo(function DockPanel({
                 : undefined
           }
         >
-          {side === "left" ? t("dock.left") : t("dock.right")}
+          {t("dock.panels")}
         </span>
+        )}
         <div className="dock-toolbar-actions">
           <button
             className="mini-btn"
@@ -1819,59 +1922,9 @@ export const DockPanel = memo(function DockPanel({
           {t("dock.emptyBefore")}<strong>+</strong>{t("dock.emptyAfter")}
         </div>
       ) : config.mode === "tabs" ? (
-        <>
-          <div className="panel-tabs" role="tablist" aria-label={side === "left" ? t("dock.left") : t("dock.right")}>
-            {config.modules.map((mod) => (
-              <div
-                key={mod}
-                role="tab"
-                aria-selected={activeTab === mod}
-                tabIndex={activeTab === mod ? 0 : -1}
-                data-drop-mod={mod}
-                onMouseDown={(e) => startModulePointerDrag(e, mod)}
-                className={`panel-tab ${activeTab === mod ? "active" : ""}`}
-                onClick={() => {
-                  if (suppressNextClickRef.current) return;
-                  onUpdateDock((prev) => ({ ...prev, activeTab: mod }));
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    onUpdateDock((prev) => ({ ...prev, activeTab: mod }));
-                  }
-                }}
-                title={t("dock.tabTitle", { label: MODULE_META[mod].label })}
-              >
-                {moduleIcon(mod)}
-                <span className="truncate">
-                  {MODULE_META[mod].label}
-                  {moduleCount(mod)}
-                </span>
-                <span className="tab-mod-actions" onClick={(e) => e.stopPropagation()}>
-                  <button
-                    className="micro-btn"
-                    title={t("dock.moveOtherSide")}
-                    onClick={() =>
-                      onMoveModuleToSide(mod, side, side === "left" ? "right" : "left")
-                    }
-                  >
-                    <ArrowLeftRight size={10} />
-                  </button>
-                  <button
-                    className="micro-btn"
-                    title={t("dock.closePanel")}
-                    onClick={() => closeModule(mod)}
-                  >
-                    <X size={10} />
-                  </button>
-                </span>
-              </div>
-            ))}
-          </div>
-          <div className="dock-tab-content">
-            {activeTab && renderModuleBody(activeTab)}
-          </div>
-        </>
+        <div className="dock-tab-content">
+          {activeTab && renderModuleBody(activeTab)}
+        </div>
       ) : (
         <div className="dock-stacked" ref={stackedRef}>
           {config.modules.map((mod, idx) => {

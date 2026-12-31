@@ -22,6 +22,7 @@ MonoMD/
 │   │   ├── html.ts                # Shared HTML escaping, URL trimming & note-key normalization
 │   │   └── structure.ts           # Shared fence, frontmatter, GFM table & heading parsers
 │   ├── hooks/
+│   │   ├── useVaultData.ts        # File tree + vault index state, revision-aware refresh scheduling
 │   │   └── useDismissiblePopover.ts # Reusable outside-click + Escape dismissal hook
 │   ├── components/
 │   │   ├── ui/ModalShell.tsx      # Accessible modal backdrop/dialog with Escape & focus restoration
@@ -30,6 +31,13 @@ MonoMD/
 │   │   ├── QuickModal.tsx         # Quick Switcher (Bookmarks/Recents), Command Palette, Regex Search & Replace
 │   │   ├── PropertiesTableModal.tsx # Multi-filter Dataview table with column picker & keyboard navigation
 │   │   ├── TasksModal.tsx         # Global vault tasks aggregator with direct 1-click checkbox toggle
+│   │   ├── KanbanModal.tsx        # Board of notes by property or tasks by stage
+│   │   ├── AgendaModal.tsx        # Month calendar with due tasks, overdue list & daily notes
+│   │   ├── VaultHealthModal.tsx   # Broken links, orphan notes & duplicate names
+│   │   ├── ImportModal.tsx        # Obsidian / Notion / Markdown import with preview
+│   │   ├── ConflictModal.tsx      # Side-by-side resolution when a note changed on disk
+│   │   ├── SideBySideDiff.tsx     # Shared diff view for history and conflicts
+│   │   ├── SavedSearchResults.tsx # Live results of a smart folder
 │   │   ├── DailyCalendarPopover.tsx # Monthly mini-calendar popover for Daily Notes
 │   │   ├── NoteHistoryModal.tsx   # Per-note Git commit history, visual diff & 1-click restore
 │   │   ├── OrphanAttachmentsModal.tsx # Unreferenced vault asset manager with OS Trash cleanup
@@ -55,6 +63,9 @@ MonoMD/
 │   │   ├── ids.ts                 # Collision-resistant IDs & FNV-1a 32-bit hashing
 │   │   ├── storageKeys.ts         # Centralized localStorage key registry
 │   │   ├── frontmatter.ts         # Typed YAML frontmatter inference & safe serializer
+│   │   ├── saveQueue.ts           # Ordered saves, pending edits & conflict detection
+│   │   ├── kanban.ts / agenda.ts / taskLine.ts # Board columns, calendar days & task line edits
+│   │   ├── vaultHealth.ts         # Broken link, orphan & duplicate checks over the index
 │   │   ├── dataview.ts            # Query block parser & VaultIndex filter/sort execution engine
 │   │   ├── transclusion.ts        # Note, heading (#Heading) & block (#^id) extraction & rendering
 │   │   ├── exportNote.ts          # Lazy-loaded standalone HTML, Print-to-PDF & Clean Markdown export
@@ -68,19 +79,16 @@ MonoMD/
 │
 └── src-tauri/                     # Rust + Tauri 2 backend (release LTO + strip)
     └── src/
-        ├── lib.rs                 # Tauri IPC command wiring & lifecycle setup
-        ├── state.rs               # ActiveVault confinement, VaultIndexState (epoch-guarded RwLock), watcher/self-write state
-        ├── menu.rs                # Localized native macOS/desktop application menus (EN / PT-BR)
-        ├── protocol.rs            # Async ETag-validated vault-asset:// URI protocol handler
-        ├── watcher.rs             # Debounced filesystem watcher with incremental batch index updates
-        ├── util.rs                # Shared image allow-list, MIME types, percent-decoding & PATH helpers
-        ├── vault.rs               # Sandboxed filesystem I/O, safe_resolve, atomic writes, OS Trash deletion
-        ├── indexer.rs             # In-RAM VaultCache (Arc<VaultIndex>), incremental upsert/remove, RAM search/replace, tasks, mentions, orphans
-        ├── related.rs             # 100% offline BM25 + tag IDF + graph co-citation related-notes engine
-        ├── search_query.rs        # Structured query operator parser & evaluator (tag:, folder:, prop:, has:, is:orphan, -exclude)
-        ├── cloud.rs               # Unified CloudStorage/legacy provider detection & safe cloud vault migration
-        ├── git_sync.rs            # Porcelain-v2 Git status, parallel auth detection, per-note history/diff/restore
-        └── quick_capture.rs       # macOS Carbon global hotkey registration for Quick Capture floating window
+        ├── lib.rs             # App builder, plugin setup and command registration
+        ├── state.rs           # VaultSession: active vault confinement, epoch-guarded index, self-writes, watcher
+        ├── commands/          # Thin async IPC commands grouped by area (vault, notes, search, tasks, git, cloud, ...)
+        ├── index/             # In-RAM VaultCache: parallel build, incremental updates, parser, search, tags, tasks, links, related notes
+        ├── import/            # Obsidian / Notion import: plan, naming, link & table conversion, create-only writes
+        ├── semantic/          # Offline search by meaning: note chunks, language detection, macOS word vectors, ranking
+        ├── vault/             # Safe filesystem operations: path guards, atomic writes, tree, attachments, OS Trash
+        ├── git/               # Git status, auth detection, sync with conflict rollback, per-note history
+        ├── platform/          # OS integration: menus, watcher, vault-asset protocol, cloud folders, quick capture
+        └── util/              # Shared media allow-list, percent-decoding, local dates and PATH helpers
 ```
 
 ---
@@ -92,5 +100,6 @@ MonoMD/
 3. **Vault Sandboxing (`vault::safe_resolve`):** Every vault-relative path passed from the frontend is canonicalized and verified to remain strictly inside the active vault root, rejecting `..` traversal, absolute paths, and symlink escapes.
 4. **Async `vault-asset://` Protocol with ETag Validation:** Local vault images are served asynchronously via `register_asynchronous_uri_scheme_protocol` + `spawn_blocking` with strict image extension allow-listing and `ETag` / `304 Not Modified` validation so overwritten images never serve stale cache.
 5. **Safe Deletion & Atomic Persistence:** Notes and application state (`state.json.tmp` → `state.json`) use atomic write-and-rename semantics. Deleting notes, folders, or orphan attachments moves them safely to OS Trash via the native `trash` crate and fails explicitly rather than silently falling back to permanent deletion.
-6. **CodeMirror 6 & React Performance:** Single-pass document structure & block parsing in `livePreview.ts`, `eq()` on all widgets, ref-stabilized IPC callbacks, `React.memo` on preview blocks, `React.lazy` on heavy modals/views, and Vite `manualChunks`.
-7. **Bilingual Parity & Theme Contrast:** Automated Vitest suites enforce 100% EN/PT-BR key parity (`src/i18n/index.test.ts`) and WCAG contrast ratios across all 8 themes (`src/lib/themeContrast.test.ts`).
+6. **Conflict-Aware Saves:** `save_note_file` receives the contents the editor started from. If the file on disk matches none of them, nothing is written and the disk version is returned to the UI. The check and the atomic rename are separate steps, so a write by another process in that short interval is not detected.
+7. **CodeMirror 6 & React Performance:** Single-pass document structure & block parsing in `livePreview.ts`, `eq()` on all widgets, ref-stabilized IPC callbacks, `React.memo` on preview blocks, `React.lazy` on heavy modals/views, and Vite `manualChunks`.
+8. **Bilingual Parity & Theme Contrast:** Automated Vitest suites enforce 100% EN/PT-BR key parity (`src/i18n/index.test.ts`) and WCAG contrast ratios across all 8 themes (`src/lib/themeContrast.test.ts`).

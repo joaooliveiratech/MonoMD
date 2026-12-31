@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { inferFrontmatterFieldKind, serializeFrontmatterBlock } from "./frontmatter";
+import { inferFrontmatterFieldKind, serializeFrontmatterBlock, setFrontmatterScalar } from "./frontmatter";
 
 describe("frontmatter helpers", () => {
   it("infers typed field kinds for tags, lists, booleans, dates, and text", () => {
@@ -28,5 +28,24 @@ describe("frontmatter helpers", () => {
         "---",
       ].join("\n")
     );
+  });
+});
+
+describe("setFrontmatterScalar", () => {
+  it("replaces a value and leaves every other line untouched", () => {
+    const content = "---\n# nota\nStatus: doing\ntags:\n  - a\n---\n# T\nstatus: corpo\n";
+    expect(setFrontmatterScalar(content, "status", "done")).toBe(
+      "---\n# nota\nStatus: done\ntags:\n  - a\n---\n# T\nstatus: corpo\n"
+    );
+  });
+
+  it("replaces list values, inserts missing keys and creates the block", () => {
+    expect(setFrontmatterScalar("---\nstatus:\n  - a\n  - b\nx: 1\n---\n", "status", "c")).toBe(
+      "---\nstatus: c\nx: 1\n---\n"
+    );
+    expect(setFrontmatterScalar("---\r\nx: 1\r\n---\r\nT", "status", "a: b")).toBe(
+      '---\r\nx: 1\r\nstatus: "a: b"\r\n---\r\nT'
+    );
+    expect(setFrontmatterScalar("# T\n", "status", "todo")).toBe("---\nstatus: todo\n---\n# T\n");
   });
 });

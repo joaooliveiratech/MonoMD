@@ -1,3 +1,5 @@
+import { findFrontmatterEnd } from "../markdown/structure";
+
 export interface FrontmatterField {
   key: string;
   values: string[];
@@ -69,4 +71,28 @@ export function serializeFrontmatterBlock(entries: FrontmatterField[]): string {
   }
   lines.push("---");
   return lines.join("\n");
+}
+
+export function setFrontmatterScalar(content: string, key: string, value: string): string {
+  const eol = content.includes("\r\n") ? "\r\n" : "\n";
+  const lines = content.split(/\r?\n/);
+  const end = findFrontmatterEnd(lines);
+  const entry = `${key}: ${formatYamlScalar(value)}`;
+  if (end === null) {
+    return ["---", entry, "---", content].join(eol);
+  }
+  const wanted = key.trim().toLowerCase();
+  const at = lines.findIndex(
+    (line, i) =>
+      i > 0 && i < end && !/^\s/.test(line) && line.split(":")[0].trim().toLowerCase() === wanted
+  );
+  if (at === -1) {
+    lines.splice(end, 0, entry);
+    return lines.join(eol);
+  }
+  let next = at + 1;
+  while (next < end && /^\s*- |^\s+\S/.test(lines[next])) next++;
+  const originalKey = lines[at].slice(0, lines[at].indexOf(":"));
+  lines.splice(at, next - at, `${originalKey}: ${formatYamlScalar(value)}`);
+  return lines.join(eol);
 }

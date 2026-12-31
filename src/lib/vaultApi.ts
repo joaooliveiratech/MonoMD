@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { getLanguage, t } from "../i18n";
+import { createOrderedSaver, type SaveOutcome } from "./saveQueue";
 import type {
   ActiveCloudStatus,
   CloudProviderInfo,
@@ -8,13 +9,15 @@ import type {
   GitProviderAuth,
   GitStatus,
   GitSyncResult,
-  HeadingItem,
+  ImportPreview,
+  ImportResult,
   NoteVersionEntry,
   OrphanAttachment,
   RelatedNote,
   ReplaceResult,
   SearchMatch,
   SearchOptions,
+  SemanticSearchResult,
   TaskItem,
   UnlinkedMention,
   VaultIndex,
@@ -47,20 +50,53 @@ export async function getFileTree(vaultPath: string): Promise<FileNode[]> {
   return invoke<FileNode[]>("get_file_tree", { vaultPath });
 }
 
-export async function getVaultIndex(vaultPath: string): Promise<VaultIndex> {
-  return invoke<VaultIndex>("get_vault_index", { vaultPath });
+export async function getVaultIndex(
+  vaultPath: string,
+  knownRevision?: number
+): Promise<VaultIndex | null> {
+  return invoke<VaultIndex | null>("get_vault_index", {
+    vaultPath,
+    knownRevision: knownRevision ?? null,
+  });
 }
 
 export async function readNoteFile(vaultPath: string, relPath: string): Promise<string> {
   return invoke<string>("read_note_file", { vaultPath, relPath });
 }
 
-export async function saveNoteFile(
+export const saveNoteFile = createOrderedSaver(({ vaultPath, relPath, content }, expected) =>
+  invoke<SaveOutcome>("save_note_file", { vaultPath, relPath, content, expected })
+);
+
+export async function pickImportFolder(): Promise<string | null> {
+  const selected = await open({
+    directory: true,
+    multiple: false,
+    title: t("import.pickTitle"),
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function previewImport(
   vaultPath: string,
-  relPath: string,
-  content: string
-): Promise<number> {
-  return invoke<number>("save_note_file", { vaultPath, relPath, content });
+  sourcePath: string
+): Promise<ImportPreview> {
+  return invoke<ImportPreview>("preview_import", { vaultPath, sourcePath });
+}
+
+export async function runImport(
+  vaultPath: string,
+  sourcePath: string,
+  destination: string
+): Promise<ImportResult> {
+  return invoke<ImportResult>("run_import", { vaultPath, sourcePath, destination });
+}
+
+export async function semanticSearch(
+  vaultPath: string,
+  query: string
+): Promise<SemanticSearchResult> {
+  return invoke<SemanticSearchResult>("semantic_search", { vaultPath, query, limit: null });
 }
 
 export async function setMenuLanguage(lang: string): Promise<void> {
@@ -98,10 +134,6 @@ export async function renameVaultEntry(
 
 export async function deleteVaultEntry(vaultPath: string, relPath: string): Promise<void> {
   return invoke<void>("delete_vault_entry", { vaultPath, relPath });
-}
-
-export async function getNoteHeadings(content: string): Promise<HeadingItem[]> {
-  return invoke<HeadingItem[]>("get_note_headings", { content });
 }
 
 export async function findUnlinkedMentions(

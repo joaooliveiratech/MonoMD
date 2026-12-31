@@ -1,6 +1,6 @@
 [package]
 name = "monomd"
-version = "0.5.0"
+version = "0.6.0"
 description = "MonoMD — Lightweight Second Brain Markdown Editor"
 authors = ["Joao Oliveira"]
 edition = "2021"
@@ -22,8 +22,14 @@ regex = "1"
 dirs = "6"
 trash = "5"
 notify = "7"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [profile.release]
 lto = true
 codegen-units = 1
 strip = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-natural-language = { version = "0.3.2", default-features = false, features = ["std", "NLEmbedding", "NLLanguage"] }

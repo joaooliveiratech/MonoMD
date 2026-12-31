@@ -35,6 +35,9 @@ All workspace and editor shortcuts in MonoMD can be customized under **Settings 
 | Navigation History Back / Forward | `⌘[` / `⌘]` |
 | Toggle Editor Full Width | `⌘⌥W` |
 | Open Vault Tasks Aggregator | `⌘⇧A` |
+| Open Kanban Board | `⌘⌥J` |
+| Open Agenda | `⌘⌥A` |
+| Check Vault Health | `⌘⌥Y` |
 | Open Note Version History (Git Side-by-Side Diff) | `⌘⌥G` |
 | Global Quick Capture Floating Window | `⌘⇧Space` |
 | New Local Canvas Board (`.canvas`) | `⌘⌥N` |
@@ -52,6 +55,11 @@ All workspace and editor shortcuts in MonoMD can be customized under **Settings 
 
 ### Command Palette Power Actions (`⌘K`)
 - **Open Vault Tasks Aggregator** — Global checklist view with direct toggle
+- **Open Kanban Board** — Notes by property or tasks by stage (`⌥←` / `⌥→` moves the focused card)
+- **Open Agenda** — Tasks by due date and daily notes (arrow keys change the day, `Enter` opens its daily note)
+- **Check Vault Health** — Broken links, orphan notes and duplicate names
+- **Import from Obsidian or Notion** — Preview, then import into a new folder
+- **Search by Meaning** — Offline semantic search
 - **Open Note Version History (Git)** — Per-note commit diffs & 1-click restore
 - **Manage Orphan Attachments** — Find and move unreferenced images to Trash
 - **Export as Standalone HTML / PDF / Clean Markdown**

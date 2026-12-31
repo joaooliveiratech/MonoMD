@@ -102,6 +102,7 @@ export interface GraphEdge {
 }
 
 export interface VaultIndex {
+  revision: number;
   notes: NoteMeta[];
   backlinks: Record<string, BacklinkItem[]>;
   tags: Record<string, string[]>;
@@ -115,6 +116,31 @@ export interface SearchMatch {
   name: string;
   line: number;
   snippet: string;
+}
+
+export interface SemanticSearchResult {
+  available: boolean;
+  matches: (SearchMatch & { score: number })[];
+}
+
+export type ImportItemKind = "note" | "canvas" | "table" | "attachment";
+
+export interface ImportPreview {
+  format: "obsidian" | "notion" | "markdown";
+  destination: string;
+  notes: number;
+  tables: number;
+  canvases: number;
+  attachments: number;
+  total_bytes: number;
+  items: { source: string; target: string; kind: ImportItemKind }[];
+  skipped: string[];
+}
+
+export interface ImportResult {
+  destination: string;
+  files_created: number;
+  failures: string[];
 }
 
 export type EditorMode = "live" | "raw" | "preview";

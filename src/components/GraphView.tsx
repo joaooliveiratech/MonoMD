@@ -90,6 +90,25 @@ export interface GraphFilterOptions {
   folder: string;
 }
 
+export interface LabelBox {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+const MAX_GRAPH_LABEL_CHARS = 22;
+
+export function labelsOverlap(a: LabelBox, b: LabelBox): boolean {
+  return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+}
+
+export function shortenGraphLabel(label: string): string {
+  const chars = Array.from(label);
+  if (chars.length <= MAX_GRAPH_LABEL_CHARS) return label;
+  return `${chars.slice(0, MAX_GRAPH_LABEL_CHARS - 1).join("").trimEnd()}…`;
+}
+
 export function filterGraphData(
   nodes: GraphNode[],
   edges: GraphEdge[],
@@ -271,18 +290,19 @@ export const GraphView = memo(function GraphView({
         if (n.y > maxY) maxY = n.y;
       }
       const pad = isModal ? 68 : 34;
+      const usableHeight = isModal ? height : Math.max(height * 0.6, height - 44);
       const spanX = Math.max(90, maxX - minX);
       const spanY = Math.max(90, maxY - minY);
       const zoom = Math.max(
         0.24,
-        Math.min(1.3, Math.min((width - pad * 2) / spanX, (height - pad * 2) / spanY))
+        Math.min(1.3, Math.min((width - pad * 2) / spanX, (usableHeight - pad * 2) / spanY))
       );
       const midX = (minX + maxX) / 2;
       const midY = (minY + maxY) / 2;
       return {
         zoom,
         x: width / 2 - midX * zoom,
-        y: height / 2 - midY * zoom,
+        y: usableHeight / 2 - midY * zoom,
       };
     },
     [isModal]
@@ -862,20 +882,38 @@ export const GraphView = memo(function GraphView({
         }
       }
 
+      labelQueue.sort(
+        (a, b) =>
+          Number(b.isHovered) - Number(a.isHovered) ||
+          Number(b.isActive) - Number(a.isActive) ||
+          b.n.link_count - a.n.link_count
+      );
+      const placedLabels: LabelBox[] = [];
       for (const item of labelQueue) {
         const { n, nx, ny, radius, isActive, isHovered } = item;
+        const label = isHovered ? n.label : shortenGraphLabel(n.label);
         const fontSize = Math.max(9.5, Math.min(12.5, 10.5 * invSqrtZoom));
         ctx.font = `${isActive || isHovered ? "600" : "400"} ${fontSize}px -apple-system, BlinkMacSystemFont, sans-serif`;
         ctx.textAlign = "center";
         const ty = ny + radius + fontSize + 4.5 * invSqrtZoom;
+        const labelWidth = ctx.measureText(label).width;
+        const box = {
+          left: nx - labelWidth / 2,
+          right: nx + labelWidth / 2,
+          top: ty - fontSize,
+          bottom: ty + 2,
+        };
+        if (!isActive && !isHovered && placedLabels.some((p) => labelsOverlap(p, box))) {
+          continue;
+        }
+        placedLabels.push(box);
 
         if (isActive || isHovered) {
-          const metrics = ctx.measureText(n.label);
           const padX = 6.5 * invSqrtZoom;
           const padY = 3 * invSqrtZoom;
-          const bx = nx - metrics.width / 2 - padX;
+          const bx = nx - labelWidth / 2 - padX;
           const by = ty - fontSize + 1 - padY;
-          const bw = metrics.width + padX * 2;
+          const bw = labelWidth + padX * 2;
           const bh = fontSize + padY * 2;
           ctx.fillStyle = bgApp;
           ctx.globalAlpha = 0.92;
@@ -890,7 +928,7 @@ export const GraphView = memo(function GraphView({
 
         ctx.fillStyle = isActive || isHovered ? textCol : mutedCol;
         ctx.globalAlpha = isActive || isHovered ? 1 : 0.82;
-        ctx.fillText(n.label, nx, ty);
+        ctx.fillText(label, nx, ty);
       }
 
       ctx.restore();

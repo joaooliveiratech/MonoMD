@@ -4001,9 +4001,11 @@ const inlineLivePreviewPlugin = ViewPlugin.fromClass(
               Decoration.mark({ class: "cm-md-syntax" }).range(bulletStart, boxEnd)
             );
           }
-          if (isLive && isChecked && boxEnd < line.to) {
+          const taskTextStart =
+            boxEnd + (/^\s*/.exec(line.text.slice(boxEnd - line.from))?.[0].length ?? 0);
+          if (isLive && isChecked && taskTextStart < line.to) {
             decos.push(
-              Decoration.mark({ class: "cm-md-done-task" }).range(boxEnd, line.to)
+              Decoration.mark({ class: "cm-md-done-task" }).range(taskTextStart, line.to)
             );
           }
         } else {

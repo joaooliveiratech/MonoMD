@@ -11,6 +11,7 @@ import {
 import { gitNoteContentAt, gitNoteDiff, gitNoteHistory } from "../lib/vaultApi";
 import { applyHunkRestore, computeSideBySideDiff, type DiffHunk } from "../lib/diff";
 import { getNoteDisplayName } from "../lib/paths";
+import { SideBySideDiff } from "./SideBySideDiff";
 import { ModalShell } from "./ui/ModalShell";
 import type { NoteVersionEntry } from "../types";
 import { t, useLanguage } from "../i18n";
@@ -145,8 +146,6 @@ export function NoteHistoryModal({
     }
   };
 
-  const seenHunks = new Set<number>();
-
   return (
     <ModalShell
       open={open}
@@ -276,96 +275,35 @@ export function NoteHistoryModal({
                     })}
                   </pre>
                 ) : (
-                  <div className="sbs-diff-container">
-                    <div className="sbs-diff-header">
-                      <span>
-                        {t("history.versionColumn", {
-                          hash: selectedEntry?.short_hash || "",
-                        })}
-                      </span>
-                      <span>{t("history.currentColumn")}</span>
-                    </div>
-                    <div className="sbs-diff-rows">
-                      {sideBySide.rows.map((row, idx) => {
-                        const showHunkBar =
-                          row.hunkId !== undefined && !seenHunks.has(row.hunkId);
-                        if (row.hunkId !== undefined) seenHunks.add(row.hunkId);
-                        const hunk =
-                          row.hunkId !== undefined
-                            ? sideBySide.hunks[row.hunkId]
-                            : null;
-                        return (
-                          <div key={idx}>
-                            {showHunkBar && hunk && (
-                              <div className="sbs-hunk-bar">
-                                <span className="sbs-hunk-label">
-                                  {t("history.hunkLabel", { num: hunk.id + 1 })}
-                                </span>
-                                <div className="sbs-hunk-actions">
-                                  {hunk.oldLines.length > 0 && (
-                                    <button
-                                      type="button"
-                                      className="sbs-hunk-btn"
-                                      onClick={() => handleCopyHunk(hunk)}
-                                    >
-                                      <Copy size={11} />
-                                      <span>{t("history.copySnippet")}</span>
-                                    </button>
-                                  )}
-                                  <button
-                                    type="button"
-                                    className="sbs-hunk-btn primary"
-                                    onClick={() => handleRestoreHunk(hunk)}
-                                  >
-                                    <RotateCcw size={11} />
-                                    <span>{t("history.restoreHunk")}</span>
-                                  </button>
-                                </div>
-                              </div>
-                            )}
-                            <div className={`sbs-row sbs-${row.kind}`}>
-                              <div className="sbs-cell sbs-left">
-                                <span className="sbs-ln">
-                                  {row.leftLineNo ?? ""}
-                                </span>
-                                <span className="sbs-code">
-                                  {row.leftTokens
-                                    ? row.leftTokens.map((tok, ti) =>
-                                        tok.changed ? (
-                                          <mark key={ti} className="sbs-word-del">
-                                            {tok.text}
-                                          </mark>
-                                        ) : (
-                                          <span key={ti}>{tok.text}</span>
-                                        )
-                                      )
-                                    : row.leftText || " "}
-                                </span>
-                              </div>
-                              <div className="sbs-cell sbs-right">
-                                <span className="sbs-ln">
-                                  {row.rightLineNo ?? ""}
-                                </span>
-                                <span className="sbs-code">
-                                  {row.rightTokens
-                                    ? row.rightTokens.map((tok, ti) =>
-                                        tok.changed ? (
-                                          <mark key={ti} className="sbs-word-add">
-                                            {tok.text}
-                                          </mark>
-                                        ) : (
-                                          <span key={ti}>{tok.text}</span>
-                                        )
-                                      )
-                                    : row.rightText || " "}
-                                </span>
-                              </div>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
+                  <SideBySideDiff
+                    diff={sideBySide}
+                    leftLabel={t("history.versionColumn", {
+                      hash: selectedEntry?.short_hash || "",
+                    })}
+                    rightLabel={t("history.currentColumn")}
+                    renderHunkActions={(hunk) => (
+                      <>
+                        {hunk.oldLines.length > 0 && (
+                          <button
+                            type="button"
+                            className="sbs-hunk-btn"
+                            onClick={() => handleCopyHunk(hunk)}
+                          >
+                            <Copy size={11} />
+                            <span>{t("history.copySnippet")}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="sbs-hunk-btn primary"
+                          onClick={() => handleRestoreHunk(hunk)}
+                        >
+                          <RotateCcw size={11} />
+                          <span>{t("history.restoreHunk")}</span>
+                        </button>
+                      </>
+                    )}
+                  />
                 )}
               </div>
             </>

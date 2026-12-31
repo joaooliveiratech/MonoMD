@@ -336,20 +336,19 @@
 .panel-tabs {
   display: flex;
   align-items: center;
-  gap: 3px;
-  margin: 6px 8px;
-  padding: 3px;
-  border-radius: 8px;
-  background: var(--bg-app);
-  border: 1px solid var(--border);
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+  margin: 4px 0 4px -4px;
+  text-transform: none;
+  letter-spacing: normal;
   user-select: none;
-  flex-shrink: 0;
 }
 
 .panel-tab {
   position: relative;
-  flex: 1;
-  min-width: 0;
+  flex: 0 1 auto;
+  min-width: 26px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -376,6 +375,11 @@
   box-shadow:
     inset 0 0 0 1px var(--border-strong),
     0 1px 2px rgba(0, 0, 0, 0.22);
+}
+
+.panel-tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .panel-tab.active svg {
@@ -1064,7 +1068,8 @@ kbd {
 }
 
 .dock-toolbar {
-  height: 30px;
+  min-height: 34px;
+  gap: 6px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1418,7 +1423,7 @@ kbd {
   top: calc(100% + 6px);
   right: 0;
   min-width: 210px;
-  max-height: 320px;
+  max-height: min(520px, calc(100vh - 80px));
   overflow-y: auto;
   padding: 5px;
   border-radius: var(--radius-md);
@@ -1835,4 +1840,30 @@ kbd {
 .status-vim-badge.vim-replace {
   background: color-mix(in srgb, var(--status-warn) 20%, transparent);
   color: var(--status-warn);
+}
+
+.tag-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-app);
+  color: var(--text-muted);
+}
+
+.tag-filter-bar:focus-within {
+  border-color: var(--accent);
+}
+
+.tag-filter-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
 }

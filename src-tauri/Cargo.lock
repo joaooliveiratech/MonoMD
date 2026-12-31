@@ -1919,10 +1919,14 @@ dependencies = [
 
 [[package]]
 name = "monomd"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
+ "chrono",
  "dirs 6.0.0",
  "notify",
+ "objc2",
+ "objc2-foundation",
+ "objc2-natural-language",
  "regex",
  "serde",
  "serde_json",
@@ -2194,6 +2198,16 @@ dependencies = [
  "bitflags 2.13.2",
  "objc2",
  "objc2-core-foundation",
+]
+
+[[package]]
+name = "objc2-natural-language"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "43f3395c4eda23486f1ca42da8256021a99cf94ebe3cf189bfafeb7e197f8a6d"
+dependencies = [
+ "objc2",
+ "objc2-foundation",
 ]
 
 [[package]]

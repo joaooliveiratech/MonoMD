@@ -121,6 +121,18 @@ Supported directives: `tag:` / `tags:`, `folder:` / `from:`, `search:`, `<field>
 
 ---
 
+## v0.6.0 Highlights
+
+- **Edit Conflict Protection:** Every save checks that the file on disk is still the version you started from. If another app, a cloud client or a Git pull changed it, nothing is written: a side-by-side comparison opens with **Keep both** (the disk version goes to a `Note (conflict date time).md` copy), **Use my version** and **Use disk version**. If the app closes with an unresolved conflict, your text is saved to a conflict copy.
+- **Kanban Board (`⌘⌥J`):** In **Notes** mode, columns come from the `status` property, or from any property with up to 12 distinct values. In **Tasks** mode, columns are To do, Doing (`#doing` or `#fazendo` on the task line) and Done. Move cards by dragging or with `⌥←` / `⌥→`; `Enter` opens the note.
+- **Agenda (`⌘⌥A`):** Month grid with due tasks and daily notes, plus a side list for the selected day and overdue tasks. Drag a task to a day to change its due date, or double-click a day to open its daily note.
+- **Smart Folders:** Click a saved search in the Bookmarks panel to expand it. Results follow the vault as it changes, and all search operators work.
+- **Vault Health (`⌘⌥Y`):** Lists links that resolve to no note, alias or file, notes without any link (templates and daily notes are ignored), and notes that share a name.
+- **Import from Obsidian or Notion:** Available in the File menu, the **More** menu and `⌘K`. The preview shows the detected format, the counts and the destination of each file. The import always goes to a new folder and never overwrites anything. For Notion, use an unzipped **Markdown & CSV** export: page IDs are removed, links become `[[wikilinks]]`, database rows get frontmatter properties, and each database becomes a table note.
+- **Search by Meaning:** Turn on the sparkle toggle in Global Search (`⌘⇧F`). Notes are compared through the English and Portuguese word vectors that ship with macOS, so it works offline with nothing to download. It is a complement to text search, not a replacement: results are ranked by similarity of topic.
+
+---
+
 ## v0.5.0 Highlights
 
 - **Local Ego-Network Graph (1–3 Hops) & Advanced Filters:** Toggle between **Local** (1, 2, or 3 hops via BFS around the active note) and **Global** views directly in both the dock mini-graph and full modal (`⌘G`), plus **Hide Orphans** and **Folder** filters.

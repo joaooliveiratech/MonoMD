@@ -277,3 +277,7 @@ export function executeDataviewQuery(
     totalMatched: matched.length,
   };
 }
+
+export function hasQueryBlock(content: string): boolean {
+  return /^\s*(`{3,}|~{3,})\s*(query|dataview)\b/im.test(content);
+}

@@ -407,6 +407,10 @@
   contain: layout style;
 }
 
+.cm-md-frontmatter + .cm-line {
+  padding-top: 18px !important;
+}
+
 .preview-readonly .cm-md-frontmatter {
   margin: 4px 0 16px;
 }
@@ -743,13 +747,17 @@
 
 .cm-md-callout-badge {
   display: inline-flex;
-  align-items: center;
+  align-items: baseline;
   gap: 5px;
   font-size: 0.76em;
   font-weight: 700;
   letter-spacing: 0.05em;
-  vertical-align: 1px;
+  vertical-align: baseline;
   color: var(--accent);
+}
+
+.cm-md-callout-badge svg {
+  align-self: center;
 }
 
 .cm-md-callout-badge.has-title {
@@ -939,6 +947,10 @@
   z-index: 4;
   user-select: none;
   -webkit-user-select: none;
+}
+
+.cm-md-table th:last-child .cm-md-table-col-resizer {
+  right: 0;
 }
 
 .cm-md-table-col-resizer::after {

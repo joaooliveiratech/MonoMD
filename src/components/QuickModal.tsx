@@ -1,10 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { BookmarkPlus, Clock, Command, FileCode2, FilePlus, FileText, Replace, Search, Star } from "lucide-react";
+import { BookmarkPlus, Clock, Command, FileCode2, FilePlus, FileText, Replace, Search, Sparkles, Star } from "lucide-react";
 import { fuzzyFilter } from "../lib/fuzzy";
 import { extractSortedFolders } from "../lib/paths";
 import { ModalShell } from "./ui/ModalShell";
 import { t, useLanguage } from "../i18n";
-import type { NoteMeta, ReplaceResult, SearchMatch, SearchOptions } from "../types";
+import type {
+  NoteMeta,
+  ReplaceResult,
+  SearchMatch,
+  SearchOptions,
+  SemanticSearchResult,
+} from "../types";
 
 const MAX_SWITCHER_ITEMS = 120;
 const SEARCH_OPERATOR_CHIPS = [
@@ -35,6 +41,7 @@ export type ModalKind =
 interface QuickModalProps {
   kind: ModalKind;
   initialQuery?: string;
+  initialSemantic?: boolean;
   notes: NoteMeta[];
   allTags?: string[];
   bookmarks?: string[];
@@ -43,6 +50,7 @@ interface QuickModalProps {
   templatesFolder?: string;
   commands: PaletteCommand[];
   onSearchVault: (options: SearchOptions) => Promise<SearchMatch[]>;
+  onSemanticSearch: (query: string) => Promise<SemanticSearchResult>;
   onReplaceInVault?: (options: SearchOptions, replacement: string) => Promise<ReplaceResult>;
   onSaveSearch?: (query: string) => void;
   onSelectNote: (relPath: string, line?: number) => void;
@@ -54,6 +62,7 @@ interface QuickModalProps {
 export function QuickModal({
   kind,
   initialQuery = "",
+  initialSemantic = false,
   notes,
   allTags = [],
   bookmarks = [],
@@ -62,6 +71,7 @@ export function QuickModal({
   templatesFolder = "99 - Templates",
   commands,
   onSearchVault,
+  onSemanticSearch,
   onReplaceInVault,
   onSaveSearch,
   onSelectNote,
@@ -76,6 +86,7 @@ export function QuickModal({
   const [searchError, setSearchError] = useState<string | null>(null);
   const [isSearching, setIsSearching] = useState(false);
   const [useRegex, setUseRegex] = useState(false);
+  const [semantic, setSemantic] = useState(initialSemantic);
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [folderFilter, setFolderFilter] = useState("");
   const [tagFilter, setTagFilter] = useState("");
@@ -136,14 +147,22 @@ export function QuickModal({
     let active = true;
     setIsSearching(true);
     setSearchError(null);
-    const timer = setTimeout(() => {
-      onSearchVault({
+    const runSearch = async () => {
+      if (semantic) {
+        const found = await onSemanticSearch(trimmed);
+        if (!found.available) throw t("semantic.unavailable");
+        return found.matches;
+      }
+      return onSearchVault({
         query: trimmed,
         regex: useRegex,
         case_sensitive: caseSensitive,
         folder: folderFilter || null,
         tag: tagFilter || null,
-      })
+      });
+    };
+    const timer = setTimeout(() => {
+      runSearch()
         .then((res) => {
           if (active) {
             setSearchResults(res);
@@ -158,12 +177,22 @@ export function QuickModal({
             setIsSearching(false);
           }
         });
-    }, 100);
+    }, semantic ? 220 : 100);
     return () => {
       active = false;
       clearTimeout(timer);
     };
-  }, [kind, query, useRegex, caseSensitive, folderFilter, tagFilter, onSearchVault]);
+  }, [
+    kind,
+    query,
+    semantic,
+    useRegex,
+    caseSensitive,
+    folderFilter,
+    tagFilter,
+    onSearchVault,
+    onSemanticSearch,
+  ]);
 
   const bookmarkSet = useMemo(() => new Set(bookmarks), [bookmarks]);
   const recentSet = useMemo(() => new Set(recentNotes), [recentNotes]);
@@ -290,7 +319,9 @@ export function QuickModal({
           ? t("quick.placeholderTemplateInsert", { folder: templatesFolder })
           : kind === "template-new"
             ? t("quick.placeholderTemplateNew", { folder: templatesFolder })
-            : t("quick.placeholderSearch");
+            : semantic
+              ? t("semantic.placeholder")
+              : t("quick.placeholderSearch");
 
   return (
     <ModalShell
@@ -321,6 +352,22 @@ export function QuickModal({
           />
           {kind === "search" && (
             <div className="quick-search-toggles">
+              <button
+                type="button"
+                className={`quick-toggle-btn ${semantic ? "active" : ""}`}
+                aria-pressed={semantic}
+                onClick={() => {
+                  setSemantic((v) => !v);
+                  setShowReplace(false);
+                  inputRef.current?.focus();
+                }}
+                title={t("semantic.toggle")}
+                aria-label={t("semantic.toggle")}
+              >
+                <Sparkles size={12} />
+              </button>
+              {!semantic && (
+                <>
               <button
                 type="button"
                 className={`quick-toggle-btn ${caseSensitive ? "active" : ""}`}
@@ -358,12 +405,14 @@ export function QuickModal({
                   <Replace size={12} />
                 </button>
               )}
+                </>
+              )}
             </div>
           )}
           <kbd className="kbd-hint">ESC</kbd>
         </div>
 
-        {kind === "search" && (
+        {kind === "search" && !semantic && (
           <div className="quick-search-bar">
             <select
               className="dataview-select quick-filter-select"
@@ -399,7 +448,7 @@ export function QuickModal({
           </div>
         )}
 
-        {kind === "search" && !useRegex && (
+        {kind === "search" && !semantic && !useRegex && (
           <div className="quick-operators-bar">
             <span className="quick-op-label">{t("quick.operatorHint")}</span>
             {SEARCH_OPERATOR_CHIPS.map((op) => (

@@ -10,11 +10,11 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.5.0-brightgreen?style=flat-square" alt="Version v0.5.0" />
+  <img src="https://img.shields.io/badge/version-v0.6.0-brightgreen?style=flat-square" alt="Version v0.6.0" />
   <img src="https://img.shields.io/badge/platform-macOS-blue?style=flat-square&logo=apple" alt="macOS" />
   <img src="https://img.shields.io/badge/tauri-2.5-24C8D8?style=flat-square&logo=tauri" alt="Tauri 2.5" />
   <img src="https://img.shields.io/badge/rust-backend-orange?style=flat-square&logo=rust" alt="Rust Backend" />
-  <img src="https://img.shields.io/badge/tests-263%20passed-brightgreen?style=flat-square" alt="263 Tests Passed" />
+  <img src="https://img.shields.io/badge/tests-316%20passed-brightgreen?style=flat-square" alt="316 Tests Passed" />
   <img src="https://img.shields.io/badge/telemetry-zero-success?style=flat-square" alt="Zero Telemetry" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-lightgrey?style=flat-square" alt="MIT License" /></a>
 </p>
@@ -73,8 +73,17 @@ All notes live as standard `.md` files inside any folder on your machine (or any
   <img src="img/properties-table.png" alt="Properties and Notes Dataview Table" width="900" />
 </p>
 
+### Kanban, Agenda & Vault Care
+- **Kanban Board (`⌘⌥J`):** Group notes by `status` (or any other property with a few repeated values) or see tasks as To do / Doing / Done. Dragging a card edits the plain Markdown: the frontmatter value or the task line.
+- **Agenda (`⌘⌥A`):** Month calendar with tasks by due date, overdue tasks and daily notes. Drag a task to another day to reschedule it.
+- **Smart Folders:** Saved searches expand in the Bookmarks panel and list the matching notes live, with every search operator.
+- **Vault Health (`⌘⌥Y`):** Broken links, orphan notes and duplicate names, each one click from the note that needs attention.
+- **Import from Obsidian or Notion:** Preview every file first, then import into a new folder. Notion IDs are removed, links become `[[wikilinks]]`, and databases become notes with properties and tables.
+- **Edit Conflict Protection:** When a note changes on disk while you are typing, MonoMD stops and compares both versions side by side instead of overwriting either one.
+
 ### Advanced Search & Replace, Orphan Attachments & Git Version History
 - **Global Search & Replace with Operators (`⌘⇧F`):** Sub-millisecond in-RAM search with structured operators (`tag:#x`, `folder:y`, `status:active`, `has:open-task`, `is:orphan`, `"phrase"`, `-exclude`), 1-click **Save to Bookmarks**, **Regex (`.*`)**, **Case-Sensitive (`Aa`)**, and vault-wide **Replace All** with explicit confirmation.
+- **Search by Meaning:** An optional toggle in Global Search finds related notes in English and Portuguese using the word vectors built into macOS. No download, no network.
 - **Note Version History (Git):** Inspect per-note commit history (`git log --follow`), color-coded diffs, and 1-click version restoration directly inside MonoMD.
 - **Orphan Attachments Manager:** Find unreferenced images/attachments in the vault with thumbnails and move them safely to macOS Trash (all note/folder deletions also move safely to OS Trash).
 - **Optional Vim & Emacs Keybindings:** Enable official CodeMirror 6 **Vim** (`@replit/codemirror-vim`, lazy-loaded, with a live color-coded `NORMAL`/`INSERT`/`VISUAL`/`REPLACE` status bar indicator) or **Emacs** keybindings in **Settings → Editor**.
@@ -103,6 +112,9 @@ All notes live as standard `.md` files inside any folder on your machine (or any
 | Command Palette | `⌘K` |
 | Global Vault Search & Replace | `⌘⇧F` |
 | Properties / Notes Table (Dataview) | `⌘⇧P` |
+| Kanban Board | `⌘⌥J` |
+| Agenda | `⌘⌥A` |
+| Vault Health | `⌘⌥Y` |
 | Toggle Focus / Typewriter Mode | `⌘⇧Y` |
 | Toggle Zen Mode | `⌘⇧Z` |
 | Toggle Live / Preview Mode | `⌘E` |
@@ -141,7 +153,7 @@ npm install
 # Run in development mode (Vite + Tauri)
 make dev
 
-# Run full test suite (219 Vitest + 44 Rust Cargo tests)
+# Run full test suite (245 Vitest + 71 Rust Cargo tests)
 make test
 
 # Run typecheck and strict Rust Clippy lints

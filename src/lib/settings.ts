@@ -55,6 +55,9 @@ export type ShortcutActionId =
   | "focusMode"
   | "propertiesTable"
   | "openTasks"
+  | "openKanban"
+  | "openAgenda"
+  | "openVaultHealth"
   | "openNoteHistory"
   | "openSettings"
   | "shortcutsHelp"
@@ -236,6 +239,9 @@ export const SHORTCUT_LABELS: Record<ShortcutActionId, string> = {
   get focusMode() { return t("lib.shortcut.focusMode"); },
   get propertiesTable() { return t("lib.shortcut.propertiesTable"); },
   get openTasks() { return t("lib.shortcut.openTasks"); },
+  get openKanban() { return t("lib.shortcut.openKanban"); },
+  get openAgenda() { return t("lib.shortcut.openAgenda"); },
+  get openVaultHealth() { return t("lib.shortcut.openVaultHealth"); },
   get openNoteHistory() { return t("lib.shortcut.openNoteHistory"); },
   get openSettings() { return t("lib.shortcut.openSettings"); },
   get shortcutsHelp() { return t("lib.shortcut.shortcutsHelp"); },
@@ -276,6 +282,9 @@ export const DEFAULT_SHORTCUTS: Record<ShortcutActionId, string> = {
   focusMode: "Mod+Shift+Y",
   propertiesTable: "Mod+Shift+P",
   openTasks: "Mod+Shift+A",
+  openKanban: "Mod+Alt+J",
+  openAgenda: "Mod+Alt+A",
+  openVaultHealth: "Mod+Alt+Y",
   openNoteHistory: "Mod+Alt+G",
   openSettings: "Mod+,",
   shortcutsHelp: "Mod+/",

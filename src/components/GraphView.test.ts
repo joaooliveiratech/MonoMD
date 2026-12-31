@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { filterGraphData } from "./GraphView";
+import { filterGraphData, labelsOverlap, shortenGraphLabel } from "./GraphView";
 import type { GraphEdge, GraphNode } from "../types";
 
 const NODES: GraphNode[] = [
@@ -60,5 +60,18 @@ describe("filterGraphData", () => {
     });
     expect(projectsOnly.filteredNodes.map((n) => n.label)).toEqual(["A", "B"]);
     expect(projectsOnly.filteredEdges).toHaveLength(1);
+  });
+});
+
+describe("graph labels", () => {
+  it("shortens long labels and keeps short ones", () => {
+    expect(shortenGraphLabel("Backlog")).toBe("Backlog");
+    expect(shortenGraphLabel("Notas de Pesquisa em Usabilidade")).toBe("Notas de Pesquisa em…");
+  });
+
+  it("detects overlapping boxes but not touching ones", () => {
+    const box = { left: 0, right: 10, top: 0, bottom: 10 };
+    expect(labelsOverlap(box, { left: 5, right: 15, top: 5, bottom: 15 })).toBe(true);
+    expect(labelsOverlap(box, { left: 10, right: 20, top: 0, bottom: 10 })).toBe(false);
   });
 });

@@ -40,19 +40,16 @@ MonoMD/
 ├── src-tauri/                  # Rust + Tauri 2 backend
 │   ├── src/
 │   │   ├── main.rs             # Binary entrypoint
-│   │   ├── lib.rs              # Tauri IPC commands & app setup
-│   │   ├── state.rs            # ActiveVault confinement, epoch-guarded VaultIndexState, watcher state
-│   │   ├── menu.rs             # Bilingual native menus (EN / PT-BR)
-│   │   ├── protocol.rs         # Async vault-asset:// protocol with ETag & size caps
-│   │   ├── watcher.rs          # Debounced FS watcher with batch index updates
-│   │   ├── util.rs             # Shared media allow-list, percent-decoding & PATH helpers
-│   │   ├── vault.rs            # Safe filesystem operations, path traversal guards, OS Trash, attachments
-│   │   ├── indexer.rs          # In-RAM VaultCache, wikilink/tag/frontmatter parser, graph & rename sync
-│   │   ├── related.rs          # Offline BM25 + tag/graph related-notes engine
-│   │   ├── search_query.rs     # Structured search operator parser & evaluator
-│   │   ├── cloud.rs            # Cloud vault provider detection, migration & safe folder management
-│   │   ├── git_sync.rs         # Git status, auth detection, sync & per-note commit history/diff
-│   │   └── quick_capture.rs    # Global hotkey registration for Quick Capture floating window
+│   │   ├── lib.rs             # App builder, plugin setup and command registration
+│   │   ├── state.rs           # VaultSession: active vault confinement, epoch-guarded index, self-writes, watcher
+│   │   ├── commands/          # Thin async IPC commands grouped by area (vault, notes, search, tasks, git, cloud, ...)
+│   │   ├── index/             # In-RAM VaultCache: parallel build, incremental updates, parser, search, tags, tasks, links, related notes
+│   │   ├── vault/             # Safe filesystem operations: path guards, atomic writes, tree, attachments, OS Trash
+│   │   ├── import/            # Obsidian / Notion import: plan, naming, link & table conversion, create-only writes
+│   │   ├── semantic/          # Offline search by meaning on macOS word vectors
+│   │   ├── git/               # Git status, auth detection, sync with conflict rollback, per-note history
+│   │   ├── platform/          # OS integration: menus, watcher, vault-asset protocol, cloud folders, quick capture
+│   │   └── util/              # Shared media allow-list, percent-decoding, local dates and PATH helpers
 │   ├── capabilities/           # Minimal Tauri v2 window & dialog permissions
 │   ├── icons/                  # App icon assets (.icns, .png, .ico)
 │   ├── Cargo.toml              # Rust crate manifest
@@ -70,7 +67,7 @@ MonoMD/
 2. **Strict Vault Sandboxing**: All filesystem operations in Rust must validate relative paths via `vault::safe_resolve` to reject path traversal (`..`, absolute paths, prefixes). The `vault-asset://` custom protocol must only serve validated image extensions inside the active vault.
 3. **Plain-Text Local-First Data**: Notes remain standard `.md` files with no proprietary database lock-in. App state persists atomically (`state.json.tmp` → `state.json`) under the platform data directory (`com.joaooliveira.monomd`).
 4. **Confirmation Guards for Destructive Actions**: Deleting notes or folders must require explicit confirmation. Renaming notes must refuse to overwrite existing files and automatically update `[[wikilinks]]` across the vault.
-5. **Bilingual Parity (EN / PT-BR)**: Keep English and Portuguese strings in `src/i18n/locales/` and native menu items in `src-tauri/src/menu.rs` in sync. Never leave unused or missing translation keys (verified by `src/i18n/index.test.ts`).
+5. **Bilingual Parity (EN / PT-BR)**: Keep English and Portuguese strings in `src/i18n/locales/` and native menu items in `src-tauri/src/platform/menu.rs` in sync. Never leave unused or missing translation keys (verified by `src/i18n/index.test.ts`).
 6. **Keyboard-First UX**: Every primary workflow must be reachable without a mouse (Quick Switcher, Command Palette, Global Search, Graph, Split View, Zen Mode, customizable shortcuts).
 7. **Semantic Versioning**: Keep `version` synchronized across `package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and `README.md` badges.
 8. **Clean Install Invariant (macOS)**: Always install exclusively to `/Applications/MonoMD.app` via `make install`, terminating running instances, removing duplicates in `~/Applications/`, clearing caches, removing the local `.app` build bundle, and re-registering LaunchServices.
@@ -79,7 +76,7 @@ MonoMD/
 ## Engineering Invariants
 
 1. **CodeMirror 6 Performance**: Keep Live Preview decorations incremental and avoid full-document re-parses or blocking synchronous IPC inside keystroke handlers.
-2. **Frontmatter & Code Fence Hygiene**: `indexer.rs` must ignore wikilinks, tags, and headings inside fenced code blocks and inline code spans, while still indexing YAML frontmatter `tags` and wikilinks without polluting the heading outline.
+2. **Frontmatter & Code Fence Hygiene**: `index/parser.rs` must ignore wikilinks, tags, and headings inside fenced code blocks and inline code spans, while still indexing YAML frontmatter `tags` and wikilinks without polluting the heading outline.
 3. **Zero Regression Testing**: Both frontend (`npm test` / Vitest) and backend (`cargo test`) test suites must pass with zero failures before finishing any change.
 4. **Documentation Sync**: Whenever adding or modifying shortcuts, settings, themes, or Tauri commands, update `README.md` and the corresponding guide in `docs/`.
 
